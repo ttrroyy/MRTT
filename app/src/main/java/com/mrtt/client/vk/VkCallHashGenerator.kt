@@ -12,6 +12,8 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+class VkTokenRejected(message: String) : IllegalStateException(message)
+
 object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
@@ -22,16 +24,32 @@ object VkCallHashGenerator {
             return@withContext Result.failure(IllegalStateException("Сначала войдите в аккаунт VK"))
         }
 
-        val token = obtainAccessToken(context)
+        // The token is kept between connections: asking VK for it each time opened the VK window on every connect.
+        val account = VkAuthWebViewManager.accountId().orEmpty()
+        val cached = cachedToken(context, account)
+        var token = cached ?: obtainAccessToken(context)?.also { saveToken(context, account, it) }
             ?: return@withContext Result.failure(
                 IllegalStateException("Не удалось получить токен VK. Перелогиньтесь в аккаунт VK.")
             )
+        var refreshed = cached == null
 
         val hashes = mutableListOf<String>()
         val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
         repeat(total) { index ->
             if (index > 0) delay(2_000)
-            val joinLink = startCall(token)
+            val joinLink = try {
+                startCall(token)
+            } catch (error: VkTokenRejected) {
+                // A kept token VK no longer accepts: take a fresh one once and repeat this call.
+                if (refreshed) throw error
+                refreshed = true
+                forgetToken(context)
+                token = obtainAccessToken(context)?.also { saveToken(context, account, it) }
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("Не удалось получить токен VK. Перелогиньтесь в аккаунт VK.")
+                    )
+                startCall(token)
+            }
                 ?: return@withContext Result.failure(
                     IllegalStateException("Не удалось создать звонок VK (${index + 1}/$total)")
                 )
@@ -44,6 +62,31 @@ object VkCallHashGenerator {
             hashes.add(hash)
         }
         Result.success(hashes)
+    }
+
+    private const val TOKEN_PREFS = "vk_call_token"
+    // shortcut: a fixed lifetime instead of VK's expires_in; a rejected token is replaced once above.
+    private const val TOKEN_LIFETIME_MS = 12 * 60 * 60 * 1000L
+
+    internal fun tokenUsable(savedAccount: String, savedUntil: Long, account: String, now: Long): Boolean =
+        savedAccount == account && now < savedUntil
+
+    private fun cachedToken(context: Context, account: String): String? {
+        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+        val token = prefs.getString("token", null)?.takeIf { it.isNotBlank() } ?: return null
+        return token.takeIf {
+            tokenUsable(prefs.getString("account", null).orEmpty(), prefs.getLong("until", 0), account, System.currentTimeMillis())
+        }
+    }
+
+    private fun saveToken(context: Context, account: String, token: String) {
+        context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("token", token).putString("account", account)
+            .putLong("until", System.currentTimeMillis() + TOKEN_LIFETIME_MS).apply()
+    }
+
+    fun forgetToken(context: Context) {
+        context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
     private suspend fun obtainAccessToken(context: Context): String? {
@@ -155,7 +198,10 @@ object VkCallHashGenerator {
         val json = JSONObject(body)
         if (json.has("error")) {
             val err = json.getJSONObject("error")
-            throw IllegalStateException(err.optString("error_msg", "VK API error"))
+            val message = err.optString("error_msg", "VK API error")
+            // 5: the token is expired or revoked.
+            if (err.optInt("error_code") == 5) throw VkTokenRejected(message)
+            throw IllegalStateException(message)
         }
         return json.optJSONObject("response")?.optString("join_link")?.takeIf { it.isNotBlank() }
     }
