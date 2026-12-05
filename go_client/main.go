@@ -176,7 +176,8 @@ func main() {
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "account", "авторизация через аккаунт VK")
+	vkAuthMode := flag.String("vk-auth", "account", "авторизация VK: account | teams (VK Teams без аккаунта и ссылки на звонок)")
+	teamsCache := flag.String("teams-cache", "", "файл кэша кредов VK Teams (только -vk-auth teams)")
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
 	personalMAX := flag.Bool("personal-max", false, "TURN личной сессии MAX передаётся локальным UI")
@@ -235,6 +236,12 @@ func main() {
 	}
 
 	hashes := ParseHashes(*vkHash)
+	if activeVkAuthMode == vkAuthModeTeams && binding == nil {
+		setTeamsCacheFile(*teamsCache)
+		// Звонок клиент создаёт сам, переданные ссылки не используются.
+		*vkHash = teamsLinkPlaceholder
+		hashes = []string{teamsLinkPlaceholder}
+	}
 	if binding != nil {
 		hashes = []string{"server-binding-" + binding.provider}
 	}

@@ -29,6 +29,24 @@ class SettingsStore(context: Context) {
         const val MAX_VK_HASHES = 10
         const val VK_ACCOUNT_MAX_WORKERS = MAX_VK_HASHES * WORKERS_PER_VK_GROUP
         internal fun vkCallCount(workers: Int): Int = (workers.coerceIn(1, VK_ACCOUNT_MAX_WORKERS) - 1) / WORKERS_PER_VK_GROUP + 1
+        /**
+         * VK Teams: каждая группа потоков — это отдельный гость и звонок, поэтому
+         * потолок не зависит от аккаунта и держится небольшим (6 звонков).
+         */
+        const val TEAMS_MAX_WORKERS = 6 * WORKERS_PER_VK_GROUP
+
+        /** Стоит вместо хеша звонка там, где он обязателен (go_client/creds_teams.go). */
+        const val TEAMS_LINK_PLACEHOLDER = "vkteams"
+
+        /** Потоков в режиме VK Teams: кратно группе, от одной группы до [TEAMS_MAX_WORKERS]. */
+        fun teamsWorkers(requested: Int): Int =
+            requested.coerceIn(WORKERS_PER_VK_GROUP, TEAMS_MAX_WORKERS) /
+                WORKERS_PER_VK_GROUP * WORKERS_PER_VK_GROUP
+
+        /** Файл кэша кредов VK Teams (флаг -teams-cache Go-клиента). */
+        fun teamsCacheFile(context: Context): java.io.File =
+            java.io.File(context.filesDir, "teams_creds.json")
+
         /** Потолок потоков Go-клиента (go_client/main.go, maxWorkers). */
         const val MAX_TOTAL_WORKERS = 162
 
@@ -97,6 +115,7 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_SOLVE_METHOD = stringPreferencesKey("captcha_solve_method") // "manual" or "auto"
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
+        private val VK_TEAMS_CREDS = booleanPreferencesKey("vk_teams_creds")
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
@@ -509,6 +528,11 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = kotlinx.coroutines.flow.flowOf("account")
+    /**
+     * TURN-креды через VK Teams: без ссылки на звонок и аккаунта VK. Основной
+     * способ; false — свой аккаунт VK.
+     */
+    val vkTeamsCreds: Flow<Boolean> = dataStore.data.map { it[VK_TEAMS_CREDS] ?: true }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -905,6 +929,12 @@ class SettingsStore(context: Context) {
     suspend fun saveCaptchaSolveMethod(method: String) {
         dataStore.edit { prefs ->
             prefs[CAPTCHA_SOLVE_METHOD] = method
+        }
+    }
+
+    suspend fun saveVkTeamsCreds(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[VK_TEAMS_CREDS] = enabled
         }
     }
 

@@ -131,6 +131,8 @@ fun ProfilesTab(
     val scope = rememberCoroutineScope()
     val profilesStore = remember { ProfilesStore(context) }
     val settingsStore = remember { SettingsStore(context) }
+    // VK Teams (основной способ) работает без хешей и входа в VK.
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
 
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle(initialValue = emptyList())
     val groups by profilesStore.groups.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -814,7 +816,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (profile.importedBinding == null && profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && profile.importedBinding == null && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),

@@ -44,6 +44,10 @@ object TunnelManager {
     private var watchdogJob: Job? = null
     private var detailedLogsJob: Job? = null
     
+    /** Текущий запуск идёт через VK Teams (без ссылок и аккаунта VK). */
+    @Volatile
+    private var teamsActive = false
+
     @Volatile
     private var isDetailedLogsEnabled = false
     @Volatile
@@ -412,11 +416,16 @@ object TunnelManager {
                     TurnBindings(appContext).providerForProfile(params.profileId, params.peer)
                 }
                 val personalMax = binding == null && provider == "max"
+                // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
+                val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
+                teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
                 val totalWorkers = binding?.workerCount(requestedWorkers)
-                    ?: requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+                    ?: if (teamsMode) SettingsStore.teamsWorkers(requestedWorkers)
+                    else requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
                 updateLog("config_info", binding?.let { "${it.label}, потоков=$totalWorkers" }
-                    ?: "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
+                    ?: if (teamsMode) "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
+                    else "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
                 if (binding?.hasDnsTunnel == true) {
                     updateLog("mdtt", "[MDTT] Получение TURN через MDTT", 1, false)
                     connectionPipeline.update { it.copy(credsLabel = "MDTT") }
@@ -435,7 +444,7 @@ object TunnelManager {
 
                 withContext(Dispatchers.IO) {
                     ensureTransportStopped(params.port)
-                    if (binding == null) VkCaptchaProfile.writeForGo(appContext)
+                    if (binding == null && !teamsMode) VkCaptchaProfile.writeForGo(appContext)
                 }
 
                 val cmd = mutableListOf(
@@ -457,7 +466,11 @@ object TunnelManager {
                 cmd.add(params.captchaMode)
 
                 cmd.add("-vk-auth")
-                cmd.add("account")
+                cmd.add(if (teamsMode) "teams" else "account")
+                if (teamsMode) {
+                    cmd.addAll(listOf("-teams-cache", SettingsStore.teamsCacheFile(appContext).absolutePath))
+                    updateLog("vk_teams", "[КЛИЕНТ] Креды через VK Teams, ссылки на звонок не нужны", 1, false)
+                }
 
                 cmd.add("-go-dns")
                 cmd.add(params.goDnsArg)
@@ -621,7 +634,10 @@ object TunnelManager {
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
 
-                    try {
+                    if (teamsMode) {
+                        cmd.addAll(listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER))
+                        advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
+                    } else try {
                          val account = if (personalMax) "MAX" else "VK"
                          val credsByHash = if (personalMax) {
                              stats.value = "MAX: получение TURN…"
@@ -937,7 +953,7 @@ object TunnelManager {
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
+                            !teamsActive && (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -1977,7 +1993,7 @@ object TunnelManager {
             appendLine("Протокол: ${p.protocol}")
             appendLine("Воркеров на хеш: ${p.workersPerHash}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
@@ -2011,7 +2027,7 @@ object TunnelManager {
     }
 
     private fun isAccountVkAuthActive(): Boolean =
-        currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
+        !teamsActive && currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
         ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS
@@ -2222,11 +2238,14 @@ object TunnelManager {
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
             lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
-                "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
+                if (teamsActive) "VK исчерпал TURN-слоты — уменьшите число потоков"
+                else "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
             lower.contains("turn allocate") ->
-                "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+                if (teamsActive) "Ошибка TURN relay — VK может резать UDP; попробуйте TURN по TCP"
+                else "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
             lower.contains("rate limit") || lower.contains("flood") || lower.contains("error 29") ->
-                "VK временно ограничил запросы — подождите или смените IP/хеш"
+                if (teamsActive) "VK временно ограничил запросы — подождите или смените IP"
+                else "VK временно ограничил запросы — подождите или смените IP/хеш"
             lower.contains("rtp aead") || lower.contains("auth failed") ->
                 "Ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
             lower.contains("timeout") || lower.contains("deadline") ->

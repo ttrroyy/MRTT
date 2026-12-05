@@ -753,6 +753,12 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	rep.step("turn", diagRun, "Получаем relay…")
 	creds, err := cfg.Creds(ctx, false)
 	if err != nil {
+		if getVkAuthMode() == vkAuthModeTeams {
+			rep.step("turn", diagFail, "VK Teams не выдал доступ к TURN: "+shortErr(err))
+			return diagVerdict{Code: "vk_creds", Sev: "error", Title: "VK Teams не выдал доступ к TURN",
+				Text:  "Приложение не смогло само создать звонок. Проверьте интернет и DNS и повторите через минуту. Если не проходит, в настройках туннеля переключитесь на «Ссылки VK».",
+				Facts: withFact(facts, "error", shortErr(err))}
+		}
 		if callErr, ok := asCallUnavailableError(err); ok {
 			rep.step("turn", diagFail, fmt.Sprintf("VK: ссылка на звонок недействительна (код %d)", callErr.Code))
 			return diagVerdict{Code: "vk_call_invalid", Sev: "error", Title: "Ссылка на звонок VK не работает",
