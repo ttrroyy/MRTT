@@ -47,6 +47,8 @@ data class ManagedServer(
     val manualPortsEnabled: Boolean = false,
     /** TCP-порт API и выдачи TURN на VPS. */
     val apiPort: Int = 56002,
+    /** UDP-порт raw-режима (-listen-raw); 56003 бывает занят, поэтому его можно сменить. */
+    val rawPort: Int = 56003,
     /** Сервер установлен в Docker-контейнер. */
     val docker: Boolean = false,
     /** Домен DNS-туннеля (делегированный на этот VPS), пусто — туннель не ставится. */
@@ -93,6 +95,7 @@ class ServersStore(context: Context) {
         private fun wgPortKey(id: String) = intPreferencesKey("server_wg_port_$id")
         private fun manualPortsKey(id: String) = booleanPreferencesKey("server_manual_ports_$id")
         private fun apiPortKey(id: String) = intPreferencesKey("server_api_port_$id")
+        private fun rawPortKey(id: String) = intPreferencesKey("server_raw_port_$id")
         private fun dockerKey(id: String) = booleanPreferencesKey("server_docker_$id")
     }
 
@@ -136,6 +139,7 @@ class ServersStore(context: Context) {
             wgPort = prefs[wgPortKey(id)] ?: 56001,
             manualPortsEnabled = prefs[manualPortsKey(id)] ?: false,
             apiPort = prefs[apiPortKey(id)] ?: 56002,
+            rawPort = prefs[rawPortKey(id)] ?: 56003,
             docker = prefs[dockerKey(id)] ?: false,
         )
     }
@@ -185,6 +189,7 @@ class ServersStore(context: Context) {
             prefs[wgPortKey(server.id)] = server.wgPort
             prefs[manualPortsKey(server.id)] = server.manualPortsEnabled
             prefs[apiPortKey(server.id)] = server.apiPort
+            prefs[rawPortKey(server.id)] = server.rawPort
             prefs[dockerKey(server.id)] = server.docker
         }
     }
@@ -215,6 +220,7 @@ class ServersStore(context: Context) {
             prefs.remove(wgPortKey(id))
             prefs.remove(manualPortsKey(id))
             prefs.remove(apiPortKey(id))
+            prefs.remove(rawPortKey(id))
             prefs.remove(dockerKey(id))
         }
     }

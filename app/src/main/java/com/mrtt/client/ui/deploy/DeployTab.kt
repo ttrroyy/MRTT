@@ -607,7 +607,7 @@ internal suspend fun performMultiDeploy(
 ) {
     // direct/raw порты — общие глобальные настройки (SettingsStore), не
     // per-server поля ManagedServer, тот же источник, что читает одиночный
-    // деплой (см. effectiveDirectPort/effectiveRawPort выше в этом файле).
+    // деплой (см. effectiveDirectPort выше в этом файле; raw-порт задаётся в форме сервера).
     // Раньше здесь жёстко передавались null — это отключало -listen-raw/
     // -listen-direct на сервере при КАЖДОМ деплое через мультисервер-режим,
     // из-за чего Raw-режим переставал работать после такого деплоя (порт
@@ -615,7 +615,6 @@ internal suspend fun performMultiDeploy(
     // нормально — воркеры регистрировались, но GETCONF_RAW слать было некуда).
     val settingsStore = SettingsStore(context.applicationContext)
     val effectiveDirectPort = settingsStore.serverDirectPort.first().coerceIn(1, 65535)
-    val effectiveRawPort = settingsStore.serverRawPort.first().coerceIn(1, 65535)
 
     for (server in servers) {
         onServerStarted(server.id)
@@ -642,7 +641,7 @@ internal suspend fun performMultiDeploy(
                 adminApiToken = deployToken,
                 dtlsPort = effectiveDtlsPort,
                 directPort = effectiveDirectPort,
-                rawPort = effectiveRawPort.takeIf { it != effectiveDtlsPort && it != server.apiPort },
+                rawPort = server.rawPort.coerceIn(1, 65535).takeIf { it != effectiveDtlsPort },
                 dns1 = server.dns1,
                 dns2 = server.dns2,
                 dnsTunnelDomain = server.dnsDomain,
