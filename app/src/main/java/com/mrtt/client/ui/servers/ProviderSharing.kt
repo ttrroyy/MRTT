@@ -52,8 +52,12 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
                 try {
                     if (!VkAuthWebViewManager.hasVkSessionCookie()) VkAuthWebViewManager.loginOnly(context).getOrThrow()
                     val token = VkAuthWebViewManager.obtainAccessToken(context).getOrThrow()
+                    // VK binds a token to the IP that took it: the VPS takes its own from this session.
+                    val cookies = android.webkit.CookieManager.getInstance().getCookie("https://login.vk.ru/").orEmpty()
+                        .takeIf { "remixsid=" in it && it.length <= 16384 && '\r' !in it && '\n' !in it }.orEmpty()
                     val bytes = JSONObject().put("transport", "vk").put("token", token)
-                        .put("device_id", UUID.randomUUID().toString()).toString().toByteArray()
+                        .put("device_id", UUID.randomUUID().toString())
+                        .apply { if (cookies.isNotEmpty()) put("cookies", cookies) }.toString().toByteArray()
                     try {
                         withContext(Dispatchers.IO) {
                             ManagedServerSSH.connect(context, server).use { it.runRoot(providerImportCommand(idToSave), bytes) }
