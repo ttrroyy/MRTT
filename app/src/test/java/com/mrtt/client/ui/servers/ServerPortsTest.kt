@@ -1,4 +1,4 @@
-package com.mrtt.client.ui.servers
+package com.mrtt.client.ui
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
