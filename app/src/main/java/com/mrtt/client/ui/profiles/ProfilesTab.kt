@@ -353,6 +353,11 @@ fun ProfilesTab(
     var portInput by rememberSaveable { mutableStateOf("9000") }
     var passwordInput by rememberSaveable { mutableStateOf("") }
     var useGlobalHashesInput by rememberSaveable { mutableStateOf(true) }
+    // DNS профиля: "" — как в настройках; custom — свои IP в отдельном поле.
+    var goDnsInput by rememberSaveable { mutableStateOf("") }
+    var goDnsCustomInput by rememberSaveable { mutableStateOf("") }
+    var mdttDnsInput by rememberSaveable { mutableStateOf("") }
+    var mdttDnsCustomInput by rememberSaveable { mutableStateOf("") }
     var showGroupManagement by rememberSaveable { mutableStateOf(false) }
     var showAddSubscriptionDialog by rememberSaveable { mutableStateOf(false) }
     var savingSubscription by remember { mutableStateOf(false) }
@@ -499,6 +504,8 @@ fun ProfilesTab(
         portInput = (profile?.listenPort ?: currentPort).toString()
         passwordInput = profile?.password ?: currentPassword
         useGlobalHashesInput = profile?.useGlobalHashes ?: true
+        profileDnsChoice(profile?.goDns.orEmpty()).let { (choice, custom) -> goDnsInput = choice; goDnsCustomInput = custom }
+        profileDnsChoice(profile?.mdttDns.orEmpty()).let { (choice, custom) -> mdttDnsInput = choice; mdttDnsCustomInput = custom }
         editorVisible = true
     }
 
@@ -520,10 +527,12 @@ fun ProfilesTab(
 
         val currentEditId = editingProfileId
         val useGlobal = useGlobalHashesInput
+        val goDns = profileDnsValue(goDnsInput, goDnsCustomInput)
+        val mdttDns = profileDnsValue(mdttDnsInput, mdttDnsCustomInput)
         scope.launch {
             if (currentEditId == null) {
                 val p = profilesStore.createProfile(name, peer, hashes, workers, port, password, "")
-                profilesStore.saveProfile(p.copy(useGlobalHashes = useGlobal))
+                profilesStore.saveProfile(p.copy(useGlobalHashes = useGlobal, goDns = goDns, mdttDns = mdttDns))
             } else {
                 val existingProfile = profiles.firstOrNull { it.id == currentEditId }
                 val existingTraffic = existingProfile?.trafficMb ?: 0.0
@@ -544,9 +553,13 @@ fun ProfilesTab(
                         // старый ключ больше не подходит.
                         diagKey = existingProfile?.diagKey?.takeIf {
                             PeerAddress.host(existingProfile.peer).equals(PeerAddress.host(peer), ignoreCase = true)
-                        } ?: ""
+                        } ?: "",
+                        goDns = goDns,
+                        mdttDns = mdttDns,
                     )
                 )
+                // Профиль уже выбран: его DNS действуют со следующего подключения.
+                if (settingsStore.currentProfileId.first() == currentEditId) settingsStore.saveProfileDns(goDns, mdttDns)
             }
         }
     }
@@ -575,6 +588,18 @@ fun ProfilesTab(
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(value = passwordInput, onValueChange = { passwordInput = it }, label = { Text("Пароль") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    MrttChoice("DNS", goDnsInput, listOf("" to "Как в настройках", "yandex" to "Яндекс",
+                        "cloudflare" to "Cloudflare", "google" to "Google", "operator" to "Оператор", "custom" to "Свой DNS")) { goDnsInput = it }
+                    if (goDnsInput == "custom") OutlinedTextField(value = goDnsCustomInput, onValueChange = { goDnsCustomInput = it },
+                        label = { Text("IP-адреса DNS через запятую") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Через этот DNS приложение находит адреса VK.", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    MrttChoice("DNS для MDTT", mdttDnsInput, listOf("" to "Как в настройках", "operator" to "Оператор",
+                        "yandex" to "Яндекс", "google" to "Google", "cloudflare" to "Cloudflare", "custom" to "Свой")) { mdttDnsInput = it }
+                    if (mdttDnsInput == "custom") OutlinedTextField(value = mdttDnsCustomInput, onValueChange = { mdttDnsCustomInput = it },
+                        label = { Text("IP-адреса DNS через запятую") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Через эти DNS-серверы MDTT получает TURN. «Оператор» — DNS вашей сети.", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             confirmButton = {
@@ -2188,3 +2213,11 @@ private fun obfuscatePeer(peer: String): String {
     }
     return peer
 }
+
+/** Значение DNS из профиля для формы: пресет и свои IP отдельно ("custom:1.1.1.1" → "custom" и "1.1.1.1"). */
+internal fun profileDnsChoice(value: String): Pair<String, String> =
+    if (value.startsWith("custom:", ignoreCase = true)) "custom" to value.substringAfter(':') else value to ""
+
+/** Значение DNS профиля из формы; свой DNS без пригодных IP — как в настройках. */
+internal fun profileDnsValue(choice: String, custom: String): String =
+    if (choice == "custom") SettingsStore.normalizeGoDnsServers(custom).takeIf(String::isNotBlank)?.let { "custom:$it" }.orEmpty() else choice

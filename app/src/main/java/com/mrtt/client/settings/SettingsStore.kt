@@ -103,6 +103,9 @@ class SettingsStore(context: Context) {
         /** Через какие DNS-серверы MDTT получает TURN: operator/yandex/google/cloudflare/custom. */
         private val MDTT_DNS = stringPreferencesKey("mdtt_dns")
         private val MDTT_DNS_CUSTOM = stringPreferencesKey("mdtt_dns_custom")
+        // DNS выбранного профиля, копируются при его выборе; пусто — как в настройках.
+        private val PROFILE_GO_DNS = stringPreferencesKey("current_profile_go_dns")
+        private val PROFILE_MDTT_DNS = stringPreferencesKey("current_profile_mdtt_dns")
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
         private val GO_DNS_DOH_CUSTOM = stringPreferencesKey("go_dns_doh_custom")
         private val OBFS_MODE = stringPreferencesKey("obfs_mode") // "audio" or "video"
@@ -223,6 +226,35 @@ class SettingsStore(context: Context) {
 
         fun isDohGoDnsPreset(preset: String?): Boolean {
             return normalizeGoDnsPreset(preset).startsWith("doh")
+        }
+
+        fun mdttResolversFor(preset: String, custom: String = ""): String = when (preset) {
+            "yandex" -> "77.88.8.8,77.88.8.1"
+            "google" -> "8.8.8.8,8.8.4.4"
+            "cloudflare" -> "1.1.1.1,1.0.0.1"
+            "custom" -> normalizeGoDnsServers(custom)
+            else -> ""
+        }
+
+        /** DNS MDTT из профиля: operator, yandex, google, cloudflare или custom:IP,IP. */
+        fun profileMdttResolvers(code: String): String {
+            val value = code.trim()
+            return if (value.startsWith("custom:", ignoreCase = true)) normalizeGoDnsServers(value.substringAfter(':'))
+            else mdttResolversFor(value.lowercase())
+        }
+
+        /** DNS для VK из профиля в виде аргумента -go-dns; null — непригодное значение, берётся из настроек. */
+        fun profileGoDnsArg(code: String): String? {
+            val value = code.trim()
+            return when {
+                value.isEmpty() -> null
+                value.startsWith("custom:", ignoreCase = true) ->
+                    normalizeGoDnsServers(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "custom:$it" }
+                value.startsWith("doh:", ignoreCase = true) ->
+                    normalizeGoDnsDohUrls(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "doh:$it" }
+                value.lowercase() in listOf("yandex", "cloudflare", "google", "operator", "doh-yandex", "doh-cloudflare", "doh-google") -> value.lowercase()
+                else -> null
+            }
         }
 
         fun normalizeGoDnsServers(raw: String?): String {
@@ -494,12 +526,18 @@ class SettingsStore(context: Context) {
      * DNS-серверы для MDTT через запятую; пусто — DNS текущей сети и Яндекс
      * (сеть оператора пропускает свой DNS даже в белых списках).
      */
-    suspend fun mdttResolvers(): String = when (mdttDns.first()) {
-        "yandex" -> "77.88.8.8,77.88.8.1"
-        "google" -> "8.8.8.8,8.8.4.4"
-        "cloudflare" -> "1.1.1.1,1.0.0.1"
-        "custom" -> normalizeGoDnsServers(mdttDnsCustom.first())
-        else -> ""
+    suspend fun mdttResolvers(): String {
+        dataStore.data.first()[PROFILE_MDTT_DNS]?.takeIf(String::isNotBlank)?.let { return profileMdttResolvers(it) }
+        return globalMdttResolvers()
+    }
+
+    suspend fun globalMdttResolvers(): String = mdttResolversFor(mdttDns.first(), mdttDnsCustom.first())
+
+    suspend fun saveProfileDns(goDns: String, mdttDns: String) {
+        dataStore.edit { prefs ->
+            if (goDns.isBlank()) prefs.remove(PROFILE_GO_DNS) else prefs[PROFILE_GO_DNS] = goDns.trim()
+            if (mdttDns.isBlank()) prefs.remove(PROFILE_MDTT_DNS) else prefs[PROFILE_MDTT_DNS] = mdttDns.trim()
+        }
     }
     val goDnsDohCustom: Flow<String> = dataStore.data.map { it[GO_DNS_DOH_CUSTOM] ?: "" }
     val obfsMode: Flow<String> = dataStore.data.map { normalizeObfsMode(it[OBFS_MODE]) }
@@ -911,6 +949,12 @@ class SettingsStore(context: Context) {
     }
 
     suspend fun resolveGoDnsArg(): String {
+        dataStore.data.first()[PROFILE_GO_DNS]?.let(::profileGoDnsArg)?.let { return it }
+        return globalGoDnsArg()
+    }
+
+    /** DNS для VK из общих настроек, без выбора профиля. */
+    suspend fun globalGoDnsArg(): String {
         return when (val preset = normalizeGoDnsPreset(goDnsPreset.first())) {
             "custom" -> {
                 val servers = normalizeGoDnsServers(goDnsCustom.first())

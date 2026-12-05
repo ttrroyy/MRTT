@@ -36,6 +36,10 @@ data class ConnectionProfile(
      */
     val serverAccess: String = "",
     @Transient internal val importedBinding: String? = null,
+    /** DNS для VK в этом профиле (аргумент -go-dns); пусто — как в настройках, null — не менять сохранённое. */
+    val goDns: String? = null,
+    /** DNS-серверы MDTT в этом профиле (operator, yandex, google, cloudflare, custom:IP,…); пусто — как в настройках. */
+    val mdttDns: String? = null,
 )
 
 data class ProfileGroup(
@@ -76,6 +80,8 @@ class ProfilesStore(context: Context) {
         private fun groupIdKey(id: String) = stringPreferencesKey("profile_group_id_$id")
         private fun diagKeyKey(id: String) = stringPreferencesKey("profile_diag_key_enc_$id")
         private fun serverAccessKey(id: String) = stringPreferencesKey("profile_server_access_enc_$id")
+        private fun goDnsKey(id: String) = stringPreferencesKey("profile_go_dns_$id")
+        private fun mdttDnsKey(id: String) = stringPreferencesKey("profile_mdtt_dns_$id")
         private fun bindingKey(id: String) = stringPreferencesKey("profile_turn_binding_enc_$id")
 
         private const val GROUPS_IDS_KEY = "groups_ids"
@@ -118,7 +124,8 @@ class ProfilesStore(context: Context) {
                 val useGlobal = prefs[useGlobalHashesKey(id)] ?: true
                 val diagKey = secureStore.decrypt(prefs[diagKeyKey(id)] ?: "") ?: ""
                 val access = secureStore.decrypt(prefs[serverAccessKey(id)] ?: "") ?: ""
-                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey, access))
+                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey, access,
+                    goDns = prefs[goDnsKey(id)] ?: "", mdttDns = prefs[mdttDnsKey(id)] ?: ""))
             }
             list
         }
@@ -376,6 +383,9 @@ class ProfilesStore(context: Context) {
             }
             // Пустое значение не стирает сохранённое: формы правки профиля его не знают.
             if (profile.serverAccess.isNotBlank()) prefs[serverAccessKey(profile.id)] = secureStore.encrypt(profile.serverAccess)
+            // null — форма не знает DNS профиля (импорт, подписка): сохранённый выбор остаётся.
+            profile.goDns?.let { if (it.isBlank()) prefs.remove(goDnsKey(profile.id)) else prefs[goDnsKey(profile.id)] = it }
+            profile.mdttDns?.let { if (it.isBlank()) prefs.remove(mdttDnsKey(profile.id)) else prefs[mdttDnsKey(profile.id)] = it }
         }
         // Ссылка с MDTT: сразу сервис по умолчанию и серверная привязка, без ручной настройки.
         if (profile.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(profile.id) }
@@ -408,6 +418,8 @@ class ProfilesStore(context: Context) {
             prefs.remove(groupIdKey(id))
             prefs.remove(diagKeyKey(id))
             prefs.remove(serverAccessKey(id))
+            prefs.remove(goDnsKey(id))
+            prefs.remove(mdttDnsKey(id))
             prefs.remove(bindingKey(id))
         }
     }
@@ -486,7 +498,8 @@ class ProfilesStore(context: Context) {
         val useGlobal = prefs[useGlobalHashesKey(id)] ?: hashes.isBlank()
         val diagKey = secureStore.decrypt(prefs[diagKeyKey(id)] ?: "") ?: ""
         val access = secureStore.decrypt(prefs[serverAccessKey(id)] ?: "") ?: ""
-        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey, access)
+        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey, access,
+            goDns = prefs[goDnsKey(id)] ?: "", mdttDns = prefs[mdttDnsKey(id)] ?: "")
     }
 
     suspend fun incrementProfileTraffic(id: String, additionalTrafficMb: Double) = withContext(Dispatchers.IO) {
@@ -538,6 +551,7 @@ class ProfilesStore(context: Context) {
         settings.save(peerWithPort, finalHashes, "", p.workersPerHash, "udp", p.listenPort)
         settings.saveConnectionPassword(p.password)
         settings.saveDiagKey(p.diagKey)
+        settings.saveProfileDns(p.goDns.orEmpty(), p.mdttDns.orEmpty())
         settings.saveCurrentProfile(p.id, p.name)
     }
 }
