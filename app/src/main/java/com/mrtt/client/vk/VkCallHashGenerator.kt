@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
-    private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
+    private const val REDIRECT_URI = "https://oauth.vk.ru/blank.html"
 
     suspend fun generateHashes(context: Context, count: Int = 1): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
@@ -111,7 +111,7 @@ object VkCallHashGenerator {
 
     private fun buildAuthorizeUrl(): String {
         val redirect = URLEncoder.encode(REDIRECT_URI, Charsets.UTF_8.name())
-        return "https://oauth.vk.com/authorize" +
+        return "https://oauth.vk.ru/authorize" +
             "?client_id=$VK_CLIENT_ID" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
