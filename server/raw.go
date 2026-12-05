@@ -421,7 +421,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		assignedIP = dev.RawIP
 		routing := db.OwnerAppRouting
 		if !isMainPass {
-			routing = entry.AppRouting
+			routing = effectiveRoutingLocked(entry)
 		}
 		dbMutex.Unlock()
 

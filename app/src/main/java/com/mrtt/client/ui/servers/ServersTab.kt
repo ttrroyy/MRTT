@@ -389,12 +389,14 @@ private fun ServerOverviewScreen(
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (section == 3) ServerCascadeSection(server, servers)
+            else if (section == 4) ServerRoutingSection(server)
+            else if (section == 5) ServerProxySection(server)
             else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
     }
 }
 
-private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад")
+private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Прокси")
 
 @Composable
 private fun ServerActionCard(
