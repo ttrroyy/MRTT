@@ -17,7 +17,7 @@ class VkTokenRejected(message: String) : IllegalStateException(message)
 object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
-    private const val REDIRECT_URI = "https://oauth.vk.ru/blank.html"
+    private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
 
     suspend fun generateHashes(context: Context, count: Int = 1): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
@@ -89,10 +89,46 @@ object VkCallHashGenerator {
         context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
+    // As proxy-turn-vk-android: the web token by cookies without windows, then the OAuth chain, the window last.
     private suspend fun obtainAccessToken(context: Context): String? {
+        runCatching { webToken(context) }.getOrNull()?.let { return it }
         obtainAccessTokenViaHttp(context)?.let { return it }
         return VkAuthWebViewManager.obtainAccessToken(context).getOrNull()
     }
+
+    /** The token of VK's web version, as vk.com itself gets it: POST login.<domain>/?act=web_token with the session cookies. */
+    private fun webToken(context: Context): String? {
+        val ua = WebSettings.getDefaultUserAgent(context)
+        val cm = android.webkit.CookieManager.getInstance()
+        val client = OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+        for (domain in listOf("vk.ru", "vk.com")) {
+            val cookies = cm.getCookie("https://login.$domain/").orEmpty()
+            if (cookies.isBlank()) continue
+            val form = okhttp3.FormBody.Builder()
+                .add("version", "1")
+                .add("app_id", VK_CLIENT_ID)
+                .add("access_token", "")
+                .build()
+            val request = Request.Builder()
+                .url("https://login.$domain/?act=web_token")
+                .header("Cookie", cookies)
+                .header("User-Agent", ua)
+                .header("Origin", "https://$domain")
+                .header("Referer", "https://$domain/")
+                .post(form)
+                .build()
+            val body = client.newCall(request).execute().use { it.body?.string().orEmpty() }
+            val token = webTokenFrom(body)
+            if (token != null) return token
+        }
+        return null
+    }
+
+    internal fun webTokenFrom(body: String): String? =
+        runCatching { JSONObject(body) }.getOrNull()?.optJSONObject("data")?.optString("access_token")?.takeIf { it.isNotBlank() }
 
     private data class HttpHop(val token: String? = null, val nextUrl: String? = null)
 
@@ -154,13 +190,13 @@ object VkCallHashGenerator {
 
     private fun buildAuthorizeUrl(): String {
         val redirect = URLEncoder.encode(REDIRECT_URI, Charsets.UTF_8.name())
-        return "https://oauth.vk.ru/authorize" +
+        return "https://oauth.vk.com/authorize" +
             "?client_id=$VK_CLIENT_ID" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
             "&response_type=token" +
             "&scope=messages" +
-            "&state=mrtt" +
+            "&state=wdtt" +
             "&v=$API_VERSION"
     }
 

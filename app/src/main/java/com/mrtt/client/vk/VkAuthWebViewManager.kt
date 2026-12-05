@@ -882,14 +882,14 @@ object VkAuthWebViewManager {
     }
 
     fun oauthTokenStartUrl(): String {
-        val redirect = java.net.URLEncoder.encode("https://oauth.vk.ru/blank.html", Charsets.UTF_8.name())
-        return "https://oauth.vk.ru/authorize" +
+        val redirect = java.net.URLEncoder.encode("https://oauth.vk.com/blank.html", Charsets.UTF_8.name())
+        return "https://oauth.vk.com/authorize" +
             "?client_id=6287487" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
             "&response_type=token" +
             "&scope=messages" +
-            "&state=mrtt" +
+            "&state=wdtt" +
             "&v=5.199"
     }
 
