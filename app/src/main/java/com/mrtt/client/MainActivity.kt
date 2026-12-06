@@ -240,7 +240,12 @@ class MainActivity : ComponentActivity() {
 
     private fun checkAndRequestBattery() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+        // Спрашиваем один раз: MIUI/HyperOS открывают страницу батареи и продолжают
+        // отвечать false даже при «Нет ограничений», и каждый вход через ярлык или
+        // уведомление снова кидал в настройки.
+        val prefs = getSharedPreferences("mrtt_prompts", MODE_PRIVATE)
+        if (!pm.isIgnoringBatteryOptimizations(packageName) && !prefs.getBoolean("battery_asked", false)) {
+            prefs.edit().putBoolean("battery_asked", true).apply()
             try {
                 val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:$packageName")

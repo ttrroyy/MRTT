@@ -9,7 +9,7 @@
 set -uo pipefail
 readonly UPLOAD_DIR="${MRTT_UPLOAD_DIR:-/tmp}"
 
-readonly SCRIPT_VERSION="1.5"
+readonly SCRIPT_VERSION="1.6"
 readonly LOG_FILE="/var/log/mrtt-install.log"
 readonly DTLS_PORT="${MRTT_DTLS_PORT:-56000}"
 readonly SSH_PORT="${MRTT_SSH_PORT:-22}"

@@ -54,6 +54,10 @@ object SubscriptionImport {
     fun parsePayload(rawText: String): ParsedRemoteSubscription? {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return null
+        // Список ссылок любой подписки (vless, hysteria2, mrtt…): берём только MRTT, остальное пропускаем.
+        if (trimmed.any(Char::isWhitespace) || !trimmed.startsWith(LegacyMrttLink.SCHEME, ignoreCase = true)) {
+            mrttLinks(trimmed)?.let { return it }
+        }
         if (trimmed.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, ignoreCase = true)) {
             return LegacyMrttLink.importSubscription(trimmed)
         }
@@ -69,6 +73,7 @@ object SubscriptionImport {
                 jsonStr = String(decoded, Charsets.UTF_8).trim()
             } catch (_: Exception) {
             }
+            if (!jsonStr.startsWith("[") && !jsonStr.startsWith("{")) mrttLinks(jsonStr)?.let { return it }
         }
 
 
@@ -133,6 +138,22 @@ object SubscriptionImport {
         }
 
         return null
+    }
+
+    /** MRTT-профили из текста со ссылками по строкам; null, если ни одной ссылки MRTT нет. */
+    internal fun mrttLinks(text: String): ParsedRemoteSubscription? {
+        val profiles = mutableListOf<ConnectionProfile>()
+        var name: String? = null
+        for (token in text.split(' ', '\n', '\r', '\t')) {
+            when {
+                token.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, ignoreCase = true) ->
+                    LegacyMrttLink.importSubscription(token)?.let { profiles += it.profiles; name = name ?: it.subscriptionName }
+                token.startsWith(LegacyMrttLink.SCHEME, ignoreCase = true) ->
+                    LegacyMrttLink.importProfile(token)?.let(profiles::add)
+            }
+        }
+        if (profiles.isEmpty()) return null
+        return ParsedRemoteSubscription(profiles = profiles, subscriptionName = name ?: profiles.singleOrNull()?.name)
     }
 
     private fun parseProfileArray(array: JSONArray, fallbackGroupName: String?): List<ConnectionProfile> {

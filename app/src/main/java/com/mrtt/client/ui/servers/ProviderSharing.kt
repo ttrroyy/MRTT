@@ -211,10 +211,20 @@ internal suspend fun bindConfigAccounts(context: Context, server: ManagedServer,
         ManagedServerSSH.connect(context, server).use { ssh ->
             val payload = body.toString().toByteArray()
             try {
-                ssh.runRoot("$accountCommand --turn-bindings /etc/mrtt/turn-bindings.json --issue-turn-binding", payload)
+                ssh.runRoot(issueBindingCommand(accounts.isEmpty()), payload)
             } finally { payload.fill(0) }
         }
     }
+}
+
+/**
+ * Без аккаунтов на сервере нет хранилища (/etc/mrtt/max-accounts), и mrtt-server
+ * падает ещё до разбора запроса. Пустой список только отвязывает конфиг: без
+ * хранилища отвязывать нечего, поэтому команда сразу выходит.
+ */
+internal fun issueBindingCommand(noAccounts: Boolean): String {
+    val issue = "$accountCommand --turn-bindings /etc/mrtt/turn-bindings.json --issue-turn-binding"
+    return if (noAccounts) "if [ ! -d /etc/mrtt/max-accounts ] || [ ! -e /etc/mrtt/max.key ]; then echo '{}'; exit 0; fi; $issue" else issue
 }
 
 /** Какой аккаунт VK/MAX сервер выдаёт каждому конфигу; порядок совпадает с [passwords]. */
