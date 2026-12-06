@@ -1,6 +1,5 @@
 package com.mrtt.client.ui
 
-import com.mrtt.client.ui.servers.issueBindingCommand
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
