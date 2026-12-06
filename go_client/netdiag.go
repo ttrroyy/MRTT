@@ -554,8 +554,8 @@ const diagSameDstGap = 220 * time.Millisecond
 // diagOldServerTitle — итог для сервера, который не умеет отвечать на пробы.
 const diagOldServerTitle = "Старая версия сервера — диагностика недоступна"
 
-// legacyCheckAddr — куда пробовать обычное подключение: порт WG сервера
-// (в режиме WG это и есть адрес профиля, в Raw/Direct — из -diag-ports).
+// legacyCheckAddr — куда пробовать прямое подключение: основной порт DTLS сервера
+// (в режиме MRTT это и есть адрес профиля, в Raw/Direct — из -diag-ports).
 func (cfg *diagConfig) legacyCheckAddr() *net.UDPAddr {
 	if cfg.Listener == "dtls" {
 		return cfg.Peer
@@ -753,6 +753,12 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	rep.step("turn", diagRun, "Получаем relay…")
 	creds, err := cfg.Creds(ctx, false)
 	if err != nil {
+		if getVkAuthMode() == vkAuthModeTeams {
+			rep.step("turn", diagFail, "VK Teams не выдал доступ к TURN: "+shortErr(err))
+			return diagVerdict{Code: "vk_creds", Sev: "error", Title: "VK Teams не выдал доступ к TURN",
+				Text:  "Приложение не смогло само создать звонок. Проверьте интернет и DNS и повторите через минуту. Если не проходит, в настройках туннеля переключитесь на «Ссылки VK».",
+				Facts: withFact(facts, "error", shortErr(err))}
+		}
 		if callErr, ok := asCallUnavailableError(err); ok {
 			rep.step("turn", diagFail, fmt.Sprintf("VK: ссылка на звонок недействительна (код %d)", callErr.Code))
 			return diagVerdict{Code: "vk_call_invalid", Sev: "error", Title: "Ссылка на звонок VK не работает",
@@ -943,11 +949,11 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	}
 
 	// Сервер версии до 1.4.5 на пробы молчит, но подключиться к нему можно.
-	// Пробуем обычное DTLS-рукопожатие на порт WG (он есть у любого сервера),
+	// Пробуем прямое DTLS-рукопожатие на основной порт MRTT (он есть у любого сервера),
 	// как «пинг» профиля, в любом режиме: удалось — сервер рабочий, просто
 	// старый; пароль при этом верный (иначе сервер не принял бы пакеты).
 	if legacyAddr := cfg.legacyCheckAddr(); len(alive) == 0 && legacyAddr != nil {
-		rep.step("legacy", diagRun, fmt.Sprintf("Пробуем обычное подключение (WG, порт %d)…", legacyAddr.Port))
+		rep.step("legacy", diagRun, fmt.Sprintf("Прямое подключение (DTLS, порт %d)…", legacyAddr.Port))
 		lctx, lcancel := context.WithTimeout(ctx, diagLegacyTimeout)
 		ltp := *cfg.TP
 		ltp.NoDTLS, ltp.RawMode = false, false
@@ -958,13 +964,10 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 			if len(others) > 0 {
 				rep.step("ports", diagSkip, "старый сервер — проверить нельзя")
 			}
-			rep.step("legacy", diagOK, fmt.Sprintf("подключение по WG работает, %d мс", rtt))
-			text := fmt.Sprintf("Сервер работает: подключение по WG проходит за %d мс, пароль верный. "+
+			rep.step("legacy", diagOK, fmt.Sprintf("прямое подключение по DTLS работает, %d мс", rtt))
+			text := fmt.Sprintf("Сервер работает: прямое подключение по DTLS проходит за %d мс, пароль верный. "+
 				"Но на нём старая версия сервера MRTT — она не отвечает на диагностические пробы, поэтому подробная проверка недоступна. "+
 				"Обновите сервер, чтобы проверка могла называть причины сбоев.", rtt)
-			if cfg.Listener != "dtls" {
-				text += fmt.Sprintf(" Если режим %s не подключается, переключитесь на WG.", diagListenerTitle(cfg.Listener))
-			}
 			return diagVerdict{Code: "server_old", Sev: "warn", Title: diagOldServerTitle,
 				Text:  text,
 				Facts: withFact(withFact(facts, "rtt_ms", strconv.FormatInt(rtt, 10)), "legacy", "true")}

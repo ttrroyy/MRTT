@@ -30,6 +30,8 @@ type maxAccount struct {
 	ConversationID string            `json:"conversation_id"`
 	GroupID        string            `json:"group_id,omitempty"`
 	LastRepair     int64             `json:"last_repair,omitempty"`
+	// VK only: the session cookies this VPS takes its own token with (see vk_session.go).
+	Cookies string `json:"cookies,omitempty"`
 }
 
 func (a maxAccount) valid() bool {
@@ -37,9 +39,10 @@ func (a maxAccount) valid() bool {
 		return len(a.Token) > 0 && len(a.Token) <= 8192 &&
 			len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
 			(a.ConversationID == "" || maxConversationID.MatchString(a.ConversationID)) &&
-			a.GroupID == "" && len(a.UserAgent) == 0
+			a.GroupID == "" && len(a.UserAgent) == 0 &&
+			len(a.Cookies) <= 16384 && !strings.ContainsAny(a.Cookies, "\r\n")
 	}
-	return (a.Transport == "web" || a.Transport == "app") &&
+	return a.Cookies == "" && (a.Transport == "web" || a.Transport == "app") &&
 		len(a.Token) > 0 && len(a.Token) <= 8192 &&
 		len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
 		len(a.UserAgent) > 0 && len(a.UserAgent) <= 32 &&
@@ -177,6 +180,8 @@ type accountBindingProvider struct {
 	calls string
 	http  *http.Client
 	vkAPI string
+	// Tokens taken here from VK sessions, per account.
+	vkTokens vkSessionTokens
 }
 
 func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {

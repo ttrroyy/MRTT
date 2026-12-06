@@ -37,7 +37,7 @@ object ProfileDiagnostics {
         withContext(Dispatchers.Main) { states[id] = DiagnosticsState(requested = true) }
         val cmd = buildCommand(context, profile, hashes)
         if (cmd == null) {
-            finishWithError(id, "Нет данных для проверки", "Укажите сервер, пароль и VK-хеш профиля.")
+            finishWithError(id, "Нет данных для проверки", "Укажите сервер и пароль профиля (со способом «Аккаунт VK» — ещё и VK-хеш).")
             return -1
         }
 
@@ -111,10 +111,15 @@ object ProfileDiagnostics {
     private suspend fun buildCommand(context: Context, profile: ConnectionProfile, hashes: String): List<String>? {
         val binary = File(context.applicationInfo.nativeLibraryDir, "libclient.so")
         if (!binary.exists()) return null
-        val hashList = hashes.split(Regex("[,\\s\\n]+")).map { it.trim() }.filter { it.isNotEmpty() }
+        val store = SettingsStore(context)
+        val teams = store.vkTeamsCreds.first()
+        val hashList = if (teams) {
+            listOf(SettingsStore.TEAMS_LINK_PLACEHOLDER)
+        } else {
+            hashes.split(Regex("[,\\s\\n]+")).map { it.trim() }.filter { it.isNotEmpty() }
+        }
         if (profile.peer.isBlank() || profile.password.isBlank() || hashList.isEmpty()) return null
 
-        val store = SettingsStore(context)
         // MRTT всегда подключается в raw-режиме (как TunnelService).
         val isRaw = true
         val noDtls = !isRaw && store.noDtlsEnabled.first()
@@ -141,6 +146,9 @@ object ProfileDiagnostics {
             addAll(listOf("-peer", peer))
             addAll(listOf("-vk", hashList.take(SettingsStore.MAX_VK_HASHES).joinToString(",")))
             addAll(listOf("-password", profile.password))
+            if (teams) {
+                addAll(listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath))
+            }
             addAll(listOf("-device-id", androidId))
             addAll(listOf("-mode", if (isRaw) "rawtun" else "vpn"))
             if (noDtls) add("-notls")

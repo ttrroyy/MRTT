@@ -4,6 +4,8 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -34,6 +36,8 @@ object AdminApiClient {
         val diagKey: String = "",
         val rawPort: Int = 0,
         val directPort: Int = 0,
+        /** Группа конфига (её правило маршрутизации), пусто — без группы. */
+        val groupId: String = "",
     )
 
     sealed class Result<out T> {
@@ -116,6 +120,7 @@ object AdminApiClient {
             diagKey = o.optString("diag_key", ""),
             rawPort = o.optInt("raw_port", 0),
             directPort = o.optInt("direct_port", 0),
+            groupId = o.optString("group_id", ""),
         )
     }
 
@@ -299,6 +304,24 @@ object AdminApiClient {
                         return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
                     }
                     Result.Success(Unit)
+                }
+            } catch (e: Exception) {
+                Result.Failure(e.readableMessage())
+            }
+        }
+
+    /** JSON-запрос к разделам управления сервером (группы, правила, прокси); body = null — GET. */
+    suspend fun manage(host: String, port: Int, adminPassword: String, path: String, body: JSONObject? = null): Result<JSONObject> =
+        withContext(Dispatchers.IO) {
+            try {
+                val builder = Request.Builder().url("${baseUrl(host, port)}$path").authorize(adminPassword)
+                if (body == null) builder.get()
+                else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
+                clientForHost(host).newCall(builder.build()).execute().use { resp ->
+                    val text = resp.body?.string()
+                    if (resp.code == 404) return@withContext Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
+                    if (!resp.isSuccessful) return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
+                    Result.Success(JSONObject(text ?: "{}"))
                 }
             } catch (e: Exception) {
                 Result.Failure(e.readableMessage())

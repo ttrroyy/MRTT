@@ -63,6 +63,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     var vkSignedIn by remember { mutableStateOf(false) }
     var vkId by remember { mutableStateOf<String?>(null) }
     var showMaxAuth by remember { mutableStateOf(false) }
+    // VK Teams (основной способ) работает без ссылок и входа в VK.
+    val vkTeamsCreds by store.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
+    val teams = provider == "vk" && !serverSelected && vkTeamsCreds
     // Серверная привязка идёт только через MDTT: без него в ссылке конфига она недоступна.
     val hasMdtt by produceState(false, profileId) {
         value = withContext(Dispatchers.IO) {
@@ -162,9 +165,16 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
         if (provider == "vk" && !serverSelected) {
             AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("VK", style = MaterialTheme.typography.titleMedium)
-                if (vkSignedIn) Text(vkId?.let { "ID: $it" } ?: "Аккаунт привязан",
+                MrttChoice("Способ", if (vkTeamsCreds) "teams" else "account",
+                    listOf("teams" to "VK Teams", "account" to "Аккаунт VK"), enabled) {
+                    scope.launch { store.saveVkTeamsCreds(it == "teams") }
+                }
+                Text(if (vkTeamsCreds) "Ничего настраивать не нужно: ни ссылок на звонки, ни входа в VK."
+                    else "Запасной способ: звонки создаются через ваш аккаунт VK.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Button(enabled = enabled && !loginBusy, modifier = Modifier.fillMaxWidth(), shape = CircleShape, onClick = {
+                if (!vkTeamsCreds && vkSignedIn) Text(vkId?.let { "ID: $it" } ?: "Аккаунт привязан",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!vkTeamsCreds) Button(enabled = enabled && !loginBusy, modifier = Modifier.fillMaxWidth(), shape = CircleShape, onClick = {
                     if (vkSignedIn) {
                         VkAuthWebViewManager.clearVkAuthCookies()
                         vkSignedIn = false
@@ -198,12 +208,19 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
             }
 
             TransportNetworkOptions(store, enabled)
-            key(profileId, provider, serverSelected) {
+            key(profileId, provider, serverSelected, teams) {
                 val savedWorkers = if (provider == "max") state.maxWorkers else state.vkWorkers
-                val limit = binding?.workers ?: if (provider == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS
-                WorkerControls(savedWorkers ?: workers, limit, enabled) { target ->
+                val limit = binding?.workers ?: when {
+                    provider == "max" -> PersonalMax.MAX_WORKERS
+                    teams -> SettingsStore.TEAMS_MAX_WORKERS
+                    else -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                }
+                val shown = (savedWorkers ?: workers).let { if (teams) SettingsStore.teamsWorkers(it) else it }
+                WorkerControls(shown, limit, enabled, step = if (teams) SettingsStore.WORKERS_PER_VK_GROUP else 1) { target ->
                     scope.launch { store.saveTransportWorkers(profileId, provider, target) }
                 }
+                if (teams) Text("Звонков будет создано: ${shown / SettingsStore.WORKERS_PER_VK_GROUP}. Рекомендуем 20–40 потоков.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
         }
@@ -218,9 +235,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WorkerControls(workers: Int, limit: Int, enabled: Boolean, onCommit: (Int) -> Unit) {
+private fun WorkerControls(workers: Int, limit: Int, enabled: Boolean, step: Int = 1, onCommit: (Int) -> Unit) {
     val position = remember(workers, limit) { mutableFloatStateOf(workers.coerceIn(1, limit).toFloat()) }
-    val rounded = position.floatValue.roundToInt()
+    val rounded = (position.floatValue / step).roundToInt().coerceAtLeast(1) * step
     Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
         Text("Потоки", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
         Text(rounded.toString(), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
@@ -231,7 +248,7 @@ private fun WorkerControls(workers: Int, limit: Int, enabled: Boolean, onCommit:
         value = position.floatValue,
         onValueChange = { position.floatValue = it },
         onValueChangeFinished = {
-            val selected = position.floatValue.roundToInt()
+            val selected = (position.floatValue / step).roundToInt().coerceAtLeast(1) * step
             if (selected != workers) onCommit(selected)
         },
         valueRange = 1f..maxOf(2, limit).toFloat(),

@@ -505,6 +505,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     detailsEntry?.let { entry ->
         PasswordDetailsSheet(
             entry = entry,
+            server = server,
             serverId = server.id,
             host = deployIp,
             port = serverPort,
@@ -791,6 +792,7 @@ private fun PasswordFormSheet(
 @Composable
 private fun PasswordDetailsSheet(
     entry: AdminApiClient.AdminPassword,
+    server: ManagedServer,
     serverId: String,
     host: String,
     port: Int,
@@ -887,6 +889,13 @@ private fun PasswordDetailsSheet(
                     value = formatBytes(entry.upBytes + entry.downBytes),
                     modifier = Modifier.weight(1f),
                 )
+            }
+            // Как в MRTT 1.0: сброс трафика и группа с правилом маршрутизации.
+            ConfigManageRows(server, entry) {
+                scope.launch {
+                    (AdminApiClient.listPasswords(host, port, adminPassword) as? AdminApiClient.Result.Success)
+                        ?.value?.firstOrNull { it.password == entry.password }?.let(onEntryUpdated)
+                }
             }
 
             if (entry.deviceIds.isNotEmpty()) {

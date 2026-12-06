@@ -1,0 +1,484 @@
+package main
+
+// Локальный SOCKS5 на VPS, как в MRTT 1.0: трафик клиентов из raw-подсети
+// перехватывается TPROXY и уходит через SOCKS5 выбранного профиля на 127.0.0.1
+// (например, клиент Xray на этом же сервере). Локальные и частные адреса идут как раньше.
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	localProxyPort    = 10666
+	localProxyMark    = "0x4d52"
+	localProxyTable   = "19794"
+	localProxyPref    = "9000"
+	localProxyChain   = "MRTT_LPROXY"
+	localProxyUDPIdle = 60 * time.Second
+	localProxyTCPMax  = 2048
+	localProxyUDPMax  = 2048
+	socksTimeout      = 5 * time.Second
+)
+
+var localProxyBypass = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
+
+type localProxy struct {
+	mu      sync.Mutex
+	profile *localProxyProfile
+	err     string
+	started bool
+	tcp     chan struct{}
+	flows   map[string]*udpFlow
+}
+
+var localProxyRuntime = &localProxy{tcp: make(chan struct{}, localProxyTCPMax), flows: map[string]*udpFlow{}}
+
+func (p *localProxy) lastError() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err
+}
+
+func (p *localProxy) current() *localProxyProfile {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.profile == nil {
+		return nil
+	}
+	copy := *p.profile
+	return &copy
+}
+
+// apply switches the clients' traffic to the profile, or back to the direct exit when it is nil.
+func (p *localProxy) apply(profile *localProxyProfile) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if profile == nil {
+		p.profile, p.err = nil, ""
+		if !noNAT {
+			removeLocalProxyRules()
+		}
+		return nil
+	}
+	if noNAT {
+		return errLocalProxyUnsupported
+	}
+	if !p.started {
+		if err := p.listen(); err != nil {
+			p.err = err.Error()
+			return err
+		}
+		p.started = true
+	}
+	copy := *profile
+	p.profile = &copy
+	if err := installLocalProxyRules(); err != nil {
+		p.profile, p.err = nil, err.Error()
+		removeLocalProxyRules()
+		return err
+	}
+	p.err = ""
+	log.Printf("[LPROXY] Трафик клиентов идёт через SOCKS5 127.0.0.1:%d (%s)", profile.Port, profile.Name)
+	return nil
+}
+
+func transparentControl(recvOrigDst bool) func(string, string, syscall.RawConn) error {
+	return func(_, _ string, c syscall.RawConn) error {
+		var err error
+		c.Control(func(fd uintptr) {
+			if err = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1); err != nil {
+				return
+			}
+			if err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+				return
+			}
+			if recvOrigDst {
+				err = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
+			}
+		})
+		return err
+	}
+}
+
+func (p *localProxy) listen() error {
+	addr := "0.0.0.0:" + strconv.Itoa(localProxyPort)
+	ln, err := (&net.ListenConfig{Control: transparentControl(false)}).Listen(context.Background(), "tcp4", addr)
+	if err != nil {
+		return fmt.Errorf("локальный прокси: TCP %s: %w", addr, err)
+	}
+	pc, err := (&net.ListenConfig{Control: transparentControl(true)}).ListenPacket(context.Background(), "udp4", addr)
+	if err != nil {
+		ln.Close()
+		return fmt.Errorf("локальный прокси: UDP %s: %w", addr, err)
+	}
+	go p.serveTCP(ln)
+	go p.serveUDP(pc.(*net.UDPConn))
+	return nil
+}
+
+func runLocalProxyCommand(args ...string) error {
+	if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %v %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func removeLocalProxyRules() {
+	for i := 0; i < 5; i++ {
+		if exec.Command("iptables", "-t", "mangle", "-D", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain).Run() != nil {
+			break
+		}
+	}
+	exec.Command("iptables", "-t", "mangle", "-F", localProxyChain).Run()
+	exec.Command("iptables", "-t", "mangle", "-X", localProxyChain).Run()
+	for i := 0; i < 5; i++ {
+		if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref).Run() != nil {
+			break
+		}
+	}
+	exec.Command("ip", "-4", "route", "flush", "table", localProxyTable).Run()
+}
+
+func installLocalProxyRules() error {
+	if !commandExists("iptables") {
+		return errors.New("локальный прокси: нужен iptables с модулем TPROXY")
+	}
+	removeLocalProxyRules()
+	port, mark := strconv.Itoa(localProxyPort), localProxyMark+"/"+localProxyMark
+	commands := [][]string{{"iptables", "-t", "mangle", "-N", localProxyChain}}
+	for _, cidr := range localProxyBypass {
+		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})
+	}
+	for _, proto := range []string{"tcp", "udp"} {
+		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-p", proto,
+			"-j", "TPROXY", "--on-port", port, "--tproxy-mark", mark})
+	}
+	commands = append(commands,
+		[]string{"ip", "-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", localProxyTable},
+		[]string{"ip", "-4", "rule", "add", "pref", localProxyPref, "fwmark", mark, "lookup", localProxyTable},
+		[]string{"iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain})
+	for _, args := range commands {
+		if err := runLocalProxyCommand(args...); err != nil {
+			return fmt.Errorf("локальный прокси: %w", err)
+		}
+	}
+	return nil
+}
+
+// fromClient: only the clients' raw subnet may use the interceptor (it listens on 0.0.0.0).
+func fromClient(addr netip.Addr) bool {
+	return rawSubnet.Contains(addr.Unmap())
+}
+
+func (p *localProxy) serveTCP(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		select {
+		case p.tcp <- struct{}{}:
+			go func() {
+				defer func() { <-p.tcp }()
+				p.handleTCP(conn)
+			}()
+		default:
+			conn.Close()
+		}
+	}
+}
+
+func (p *localProxy) handleTCP(conn net.Conn) {
+	defer conn.Close()
+	src := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+	dst := conn.LocalAddr().(*net.TCPAddr).AddrPort()
+	profile := p.current()
+	if profile == nil || !fromClient(src.Addr()) {
+		return
+	}
+	upstream, err := socksDial(profile)
+	if err == nil {
+		_, err = socksRequest(upstream, 1, dst)
+	}
+	if err != nil {
+		if upstream != nil {
+			upstream.Close()
+		}
+		return
+	}
+	defer upstream.Close()
+	upstream.SetDeadline(time.Time{})
+	done := make(chan struct{}, 2)
+	pipe := func(to, from net.Conn) {
+		io.Copy(to, from)
+		if tc, ok := to.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go pipe(upstream, conn)
+	go pipe(conn, upstream)
+	<-done
+	<-done
+}
+
+type udpFlow struct {
+	in   chan []byte
+	once sync.Once
+}
+
+func (p *localProxy) serveUDP(conn *net.UDPConn) {
+	buf := make([]byte, 65535)
+	oob := make([]byte, 128)
+	for {
+		n, oobn, _, src, err := conn.ReadMsgUDPAddrPort(buf, oob)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		dst, ok := originalDestination(oob[:oobn])
+		if !ok || !fromClient(src.Addr()) {
+			continue
+		}
+		src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+		key := src.String() + ">" + dst.String()
+		packet := append([]byte(nil), buf[:n]...)
+		p.mu.Lock()
+		flow := p.flows[key]
+		if flow == nil && p.profile != nil && len(p.flows) < localProxyUDPMax {
+			flow = &udpFlow{in: make(chan []byte, 64)}
+			p.flows[key] = flow
+			go p.runUDPFlow(key, flow, *p.profile, src, dst)
+		}
+		p.mu.Unlock()
+		if flow != nil {
+			select {
+			case flow.in <- packet:
+			default:
+			}
+		}
+	}
+}
+
+func originalDestination(oob []byte) (netip.AddrPort, bool) {
+	messages, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	for _, m := range messages {
+		if m.Header.Level == unix.SOL_IP && m.Header.Type == unix.IP_ORIGDSTADDR && len(m.Data) >= 8 {
+			addr := netip.AddrFrom4([4]byte(m.Data[4:8]))
+			return netip.AddrPortFrom(addr, binary.BigEndian.Uint16(m.Data[2:4])), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+// runUDPFlow opens a SOCKS5 UDP ASSOCIATE for one client→destination pair and answers the client
+// from the destination's address (a transparent socket bound to it and connected to the client).
+func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyProfile, src, dst netip.AddrPort) {
+	defer func() {
+		p.mu.Lock()
+		delete(p.flows, key)
+		p.mu.Unlock()
+	}()
+	control, err := socksDial(&profile)
+	if err != nil {
+		return
+	}
+	defer control.Close()
+	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	if err != nil {
+		return
+	}
+	control.SetDeadline(time.Time{})
+	if relay.Addr().IsUnspecified() {
+		relay = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), relay.Port())
+	}
+	upstream, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(relay))
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	reply, err := (&net.Dialer{LocalAddr: net.UDPAddrFromAddrPort(dst), Control: transparentControl(false)}).
+		Dial("udp4", src.String())
+	if err != nil {
+		return
+	}
+	defer reply.Close()
+	header := make([]byte, 10)
+	header[3] = 1
+	copy(header[4:8], dst.Addr().AsSlice())
+	binary.BigEndian.PutUint16(header[8:10], dst.Port())
+	send := func(payload []byte) { upstream.Write(append(append([]byte(nil), header...), payload...)) }
+	alive := make(chan struct{}, 1)
+	touch := func() {
+		select {
+		case alive <- struct{}{}:
+		default:
+		}
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // packets of the client that the kernel hands straight to the connected socket
+		buf := make([]byte, 65535)
+		for {
+			n, err := reply.Read(buf)
+			if err != nil {
+				return
+			}
+			touch()
+			send(buf[:n])
+		}
+	}()
+	go func() { // answers from the proxy back to the client
+		buf := make([]byte, 65535)
+		for {
+			n, err := upstream.Read(buf)
+			if err != nil {
+				return
+			}
+			if payload, ok := socksUDPPayload(buf[:n]); ok {
+				touch()
+				reply.Write(payload)
+			}
+		}
+	}()
+	go func() { // the proxy closing the control connection ends the association
+		io.Copy(io.Discard, control)
+		upstream.Close()
+	}()
+	idle := time.NewTimer(localProxyUDPIdle)
+	defer idle.Stop()
+	for {
+		select {
+		case packet := <-flow.in:
+			send(packet)
+			touch()
+		case <-alive:
+			idle.Reset(localProxyUDPIdle)
+		case <-idle.C:
+			return
+		}
+	}
+}
+
+func socksUDPPayload(packet []byte) ([]byte, bool) {
+	if len(packet) < 4 || packet[2] != 0 {
+		return nil, false
+	}
+	switch packet[3] {
+	case 1:
+		if len(packet) >= 10 {
+			return packet[10:], true
+		}
+	case 4:
+		if len(packet) >= 22 {
+			return packet[22:], true
+		}
+	case 3:
+		if len(packet) >= 5 && len(packet) >= 7+int(packet[4]) {
+			return packet[7+int(packet[4]):], true
+		}
+	}
+	return nil, false
+}
+
+// socksDial connects to the profile's SOCKS5 and authenticates.
+func socksDial(profile *localProxyProfile) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(profile.Port)), socksTimeout)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetDeadline(time.Now().Add(socksTimeout))
+	greeting := []byte{5, 1, 0}
+	if profile.Username != "" {
+		greeting = []byte{5, 1, 2}
+	}
+	reply := make([]byte, 2)
+	if _, err = conn.Write(greeting); err == nil {
+		_, err = io.ReadFull(conn, reply)
+	}
+	if err == nil && (reply[0] != 5 || reply[1] != greeting[2]) {
+		err = errors.New("SOCKS5: метод входа не принят")
+	}
+	if err == nil && profile.Username != "" {
+		auth := append([]byte{1, byte(len(profile.Username))}, profile.Username...)
+		auth = append(append(auth, byte(len(profile.Password))), profile.Password...)
+		if _, err = conn.Write(auth); err == nil {
+			_, err = io.ReadFull(conn, reply)
+		}
+		if err == nil && reply[1] != 0 {
+			err = errors.New("SOCKS5: неверный логин или пароль")
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// socksRequest sends CONNECT (1) or UDP ASSOCIATE (3) and returns the bound address.
+func socksRequest(conn net.Conn, command byte, target netip.AddrPort) (netip.AddrPort, error) {
+	request := []byte{5, command, 0, 1, 0, 0, 0, 0, 0, 0}
+	copy(request[4:8], target.Addr().Unmap().AsSlice())
+	binary.BigEndian.PutUint16(request[8:], target.Port())
+	head := make([]byte, 4)
+	if _, err := conn.Write(request); err != nil {
+		return netip.AddrPort{}, err
+	}
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return netip.AddrPort{}, err
+	}
+	if head[0] != 5 || head[1] != 0 {
+		return netip.AddrPort{}, fmt.Errorf("SOCKS5: отказ %d", head[1])
+	}
+	var size int
+	switch head[3] {
+	case 1:
+		size = 4
+	case 4:
+		size = 16
+	case 3:
+		length := make([]byte, 1)
+		if _, err := io.ReadFull(conn, length); err != nil {
+			return netip.AddrPort{}, err
+		}
+		size = int(length[0])
+	default:
+		return netip.AddrPort{}, errors.New("SOCKS5: неизвестный тип адреса")
+	}
+	rest := make([]byte, size+2)
+	if _, err := io.ReadFull(conn, rest); err != nil {
+		return netip.AddrPort{}, err
+	}
+	port := binary.BigEndian.Uint16(rest[size:])
+	addr, ok := netip.AddrFromSlice(rest[:size])
+	if !ok || head[3] == 3 {
+		addr = netip.IPv4Unspecified()
+	}
+	return netip.AddrPortFrom(addr.Unmap(), port), nil
+}

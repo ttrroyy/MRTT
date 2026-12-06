@@ -114,6 +114,7 @@ type adminPasswordView struct {
 	DownBytes     int64    `json:"down_bytes"`
 	UpBytes       int64    `json:"up_bytes"`
 	ActiveDevices int      `json:"active_devices"`
+	GroupID       string   `json:"group_id,omitempty"`
 	// Старые версии приложения эти поля игнорируют.
 	DiagKey    string `json:"diag_key,omitempty"`
 	RawPort    int    `json:"raw_port,omitempty"`
@@ -148,6 +149,7 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 		DownBytes:     entry.DownBytes,
 		UpBytes:       entry.UpBytes,
 		ActiveDevices: active,
+		GroupID:       entry.GroupID,
 		DiagKey:       serverDiag.Token(),
 		RawPort:       serverDiag.Port("raw"),
 		DirectPort:    serverDiag.Port("direct"),
@@ -533,4 +535,5 @@ func registerAdminAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/passwords/delete", handleAdminDeletePassword)
 	mux.HandleFunc("/admin/passwords/update", handleAdminUpdatePassword)
 	mux.HandleFunc("/admin/passwords/unbind-device", handleAdminUnbindDevice)
+	registerManageAPIRoutes(mux)
 }

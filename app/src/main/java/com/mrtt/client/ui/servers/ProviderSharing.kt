@@ -52,8 +52,12 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
                 try {
                     if (!VkAuthWebViewManager.hasVkSessionCookie()) VkAuthWebViewManager.loginOnly(context).getOrThrow()
                     val token = VkAuthWebViewManager.obtainAccessToken(context).getOrThrow()
+                    // VK binds a token to the IP that took it: the VPS takes its own from this session.
+                    val cookies = android.webkit.CookieManager.getInstance().getCookie("https://login.vk.ru/").orEmpty()
+                        .takeIf { "remixsid=" in it && it.length <= 16384 && '\r' !in it && '\n' !in it }.orEmpty()
                     val bytes = JSONObject().put("transport", "vk").put("token", token)
-                        .put("device_id", UUID.randomUUID().toString()).toString().toByteArray()
+                        .put("device_id", UUID.randomUUID().toString())
+                        .apply { if (cookies.isNotEmpty()) put("cookies", cookies) }.toString().toByteArray()
                     try {
                         withContext(Dispatchers.IO) {
                             ManagedServerSSH.connect(context, server).use { it.runRoot(providerImportCommand(idToSave), bytes) }
@@ -207,10 +211,20 @@ internal suspend fun bindConfigAccounts(context: Context, server: ManagedServer,
         ManagedServerSSH.connect(context, server).use { ssh ->
             val payload = body.toString().toByteArray()
             try {
-                ssh.runRoot("$accountCommand --turn-bindings /etc/mrtt/turn-bindings.json --issue-turn-binding", payload)
+                ssh.runRoot(issueBindingCommand(accounts.isEmpty()), payload)
             } finally { payload.fill(0) }
         }
     }
+}
+
+/**
+ * Без аккаунтов на сервере нет хранилища (/etc/mrtt/max-accounts), и mrtt-server
+ * падает ещё до разбора запроса. Пустой список только отвязывает конфиг: без
+ * хранилища отвязывать нечего, поэтому команда сразу выходит.
+ */
+internal fun issueBindingCommand(noAccounts: Boolean): String {
+    val issue = "$accountCommand --turn-bindings /etc/mrtt/turn-bindings.json --issue-turn-binding"
+    return if (noAccounts) "if [ ! -d /etc/mrtt/max-accounts ] || [ ! -e /etc/mrtt/max.key ]; then echo '{}'; exit 0; fi; $issue" else issue
 }
 
 /** Какой аккаунт VK/MAX сервер выдаёт каждому конфигу; порядок совпадает с [passwords]. */

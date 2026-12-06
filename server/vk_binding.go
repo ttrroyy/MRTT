@@ -12,9 +12,26 @@ import (
 func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (bindingLease, error) {
 	const origin = "https://vk.ru"
 	var lease bindingLease
-	reply, err := p.postProviderForm(ctx, p.vkAPI, origin, "messages.getCallToken", url.Values{
-		"env": {"production"}, "access_token": {account.Token},
-	})
+	token := account.Token
+	if account.Cookies != "" {
+		var err error
+		if token, err = p.vkSessionToken(ctx, grant.Account, account.Cookies, false); err != nil {
+			return lease, err
+		}
+	}
+	callToken := func() (map[string]json.RawMessage, error) {
+		return p.postProviderForm(ctx, p.vkAPI, origin, "messages.getCallToken", url.Values{
+			"env": {"production"}, "access_token": {token},
+		})
+	}
+	reply, err := callToken()
+	if err != nil && account.Cookies != "" {
+		// The cached session token expired or was revoked: one fresh one from the session.
+		if fresh, e := p.vkSessionToken(ctx, grant.Account, account.Cookies, true); e == nil {
+			token = fresh
+			reply, err = callToken()
+		}
+	}
 	if err != nil {
 		return lease, err
 	}
@@ -23,7 +40,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 		API   string `json:"api_base_url"`
 	}
 	if json.Unmarshal(reply["response"], &authorization) != nil ||
-		authorization.Token == "" || authorization.Token == account.Token || len(authorization.Token) > 8192 {
+		authorization.Token == "" || authorization.Token == token || len(authorization.Token) > 8192 {
 		return lease, errors.New("VK: authenticated call authorization missing")
 	}
 	endpoint := p.calls

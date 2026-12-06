@@ -265,6 +265,13 @@ func main() {
 	if removed := cleanupExpiredPasswords(); removed > 0 {
 		log.Printf("[DB] Удалено истёкших паролей при старте: %d", removed)
 	}
+	if !noNAT {
+		dbMutex.Lock()
+		if err := localProxyRuntime.apply(db.LocalProxy.active()); err != nil {
+			log.Printf("[LPROXY] %v", err)
+		}
+		dbMutex.Unlock()
+	}
 	if *desired != "" {
 		if err := desiredState.reload(); err != nil {
 			log.Fatalf("[DESIRED] %v", err)

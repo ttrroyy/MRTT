@@ -44,6 +44,7 @@ type PasswordEntry struct {
 	VkHash        string      `json:"vk_hash,omitempty"`
 	Ports         string      `json:"ports,omitempty"` // "dtls,wg,tun"
 	IsDeactivated bool        `json:"is_deactivated,omitempty"`
+	GroupID       string      `json:"group_id,omitempty"`
 }
 
 func passwordEntryHasDevice(entry *PasswordEntry, deviceID string) bool {
@@ -281,6 +282,9 @@ type Database struct {
 	MainPassword    string                    `json:"-"`
 	Passwords       map[string]*PasswordEntry `json:"passwords"`
 	Devices         map[string]*ClientDevice  `json:"devices"`
+	Groups          []clientGroup             `json:"groups,omitempty"`
+	RoutingRules    []routingRule             `json:"routing_rules,omitempty"`
+	LocalProxy      *localProxyState          `json:"local_proxy,omitempty"`
 }
 
 var (

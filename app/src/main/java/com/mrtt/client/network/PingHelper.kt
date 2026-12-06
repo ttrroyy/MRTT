@@ -41,7 +41,8 @@ object PingHelper {
             val binding = if (provider == null) bindings.forProfile(profile.id, peerWithPort) else
                 bindings.options(profile.id, peerWithPort)?.grants?.firstOrNull { it.provider == provider } ?: return@withContext -1L
 
-            val goDnsArg = store.resolveGoDnsArg()
+            // DNS выбранного в профиле, иначе из настроек (пингуется не обязательно текущий профиль).
+            val goDnsArg = profile.goDns?.let(SettingsStore::profileGoDnsArg) ?: store.globalGoDnsArg()
             val cmd = mutableListOf(
                 binaryPath,
                 "-ping-only",
@@ -57,6 +58,9 @@ object PingHelper {
                 val file = VkAuthWebViewManager.writeCredsFile(context, mapOf(PersonalMax.TURN_KEY to creds), temporary = true)
                 credsFile = file
                 cmd += listOf("-personal-max", "-vk", PersonalMax.TURN_KEY, "-vk-creds-file", file.absolutePath)
+            } else if (binding == null && store.vkTeamsCreds.first()) {
+                cmd += listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER, "-vk-auth", "teams",
+                    "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
             } else if (binding == null) {
                 if (!vkPingMutex.tryLock()) return@withContext -1L
                 try {
@@ -80,7 +84,8 @@ object PingHelper {
             val env = processBuilder.environment()
             env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
             binding?.applyTo(env, context.applicationInfo.nativeLibraryDir)
-            if (binding?.hasDnsTunnel == true) SettingsStore(context).mdttResolvers().takeIf(String::isNotBlank)
+            if (binding?.hasDnsTunnel == true) (profile.mdttDns?.takeIf(String::isNotBlank)?.let(SettingsStore::profileMdttResolvers)
+                    ?: SettingsStore(context).globalMdttResolvers()).takeIf(String::isNotBlank)
                 ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
 
             val pingProcess = processBuilder.start()
