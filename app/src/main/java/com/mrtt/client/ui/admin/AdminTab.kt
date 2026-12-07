@@ -425,10 +425,14 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             is AdminApiClient.Result.Success -> {
                                 val entry = result.value
                                 try {
-                                    if (accounts.isNotEmpty()) bindConfigAccounts(context, server, accounts, lifetime, entry.password)
                                     if (exit.isNotEmpty()) setConfigExit(context, server, entry.password, exit)
-                                    setConfigDefaultProvider(context, server, entry.password, provider)
-                                    for ((provider, workers) in limits) setConfigWorkerLimit(context, server, entry.password, provider, workers)
+                                    if (accounts.isNotEmpty()) {
+                                        bindConfigAccounts(context, server, accounts, lifetime, entry.password)
+                                        setConfigDefaultProvider(context, server, entry.password, provider)
+                                        for ((service, workers) in limits) {
+                                            setConfigWorkerLimit(context, server, entry.password, service, workers)
+                                        }
+                                    }
                                 } catch (e: Exception) {
                                     withContext(kotlinx.coroutines.NonCancellable) {
                                         AdminApiClient.deletePassword(deployIp, serverPort, deployMainPassword, entry.password)
@@ -486,10 +490,12 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             bindConfigAccounts(context, server, accounts, days ?: remaining, entry.password)
                         }
                         if (exit != exitState.configs[entry.password].orEmpty()) setConfigExit(context, server, entry.password, exit)
-                        if (provider != workerLimits.defaults[entry.password]) setConfigDefaultProvider(context, server, entry.password, provider)
-                        val previousLimits = workerLimits.configs[entry.password].orEmpty()
-                        for ((provider, workers) in limits) if (workers != (previousLimits[provider] ?: 0)) {
-                            setConfigWorkerLimit(context, server, entry.password, provider, workers)
+                        if (accounts.isNotEmpty()) {
+                            if (provider != workerLimits.defaults[entry.password]) setConfigDefaultProvider(context, server, entry.password, provider)
+                            val previousLimits = workerLimits.configs[entry.password].orEmpty()
+                            for ((service, workers) in limits) if (workers != (previousLimits[service] ?: 0)) {
+                                setConfigWorkerLimit(context, server, entry.password, service, workers)
+                            }
                         }
                         editEntry = null
                         refresh()
@@ -760,9 +766,10 @@ private fun PasswordFormSheet(
                 AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
                 MrttChoice("Выходной IP", exit, listOf("" to "Как на сервере", EXIT_DIRECT to "Этот сервер") +
                     exits.map { it.id to it.name }, !saving) { exit = it }
-                // Не больше лимита аккаунта: сервер всё равно выдаст меньшее из двух.
-                WorkerLimitSlider("Потоки VK", limits["vk"] ?: 0, !saving) { limits = limits + ("vk" to it) }
-                WorkerLimitSlider("Потоки MAX", limits["max"] ?: 0, !saving) { limits = limits + ("max" to it) }
+                if (accounts.isNotEmpty()) {
+                    WorkerLimitSlider("Потоки VK", limits["vk"] ?: 0, !saving) { limits = limits + ("vk" to it) }
+                    WorkerLimitSlider("Потоки MAX", limits["max"] ?: 0, !saving) { limits = limits + ("max" to it) }
+                }
                 if (isEdit && accounts.isNotEmpty()) Text("Для выбранных аккаунтов будет создана новая ссылка.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

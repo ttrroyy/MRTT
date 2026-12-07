@@ -212,8 +212,8 @@ func main() {
 		log.Fatal(err)
 	}
 	activeTurnBinding = binding
-	if *vkAuthMode != "account" {
-		log.Fatal("[VK] Подключение без авторизации отключено")
+	if *vkAuthMode != "account" && *vkAuthMode != vkAuthModeTeams {
+		log.Fatal("[VK] Ошибка: допустимы режимы авторизации account и teams")
 	}
 	if binding != nil && (*host != "" || *port != "" || *checkHashes) {
 		log.Fatal("[TURN] Серверная привязка несовместима с переопределением TURN или проверкой VK-хешей")

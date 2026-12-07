@@ -41,14 +41,19 @@ object VkCallHashGenerator {
                 startCall(token)
             } catch (error: VkTokenRejected) {
                 // A kept token VK no longer accepts: take a fresh one once and repeat this call.
+                forgetToken(context)
                 if (refreshed) throw error
                 refreshed = true
-                forgetToken(context)
                 token = obtainAccessToken(context)?.also { saveToken(context, account, it) }
                     ?: return@withContext Result.failure(
                         IllegalStateException("Не удалось получить токен VK. Перелогиньтесь в аккаунт VK.")
                     )
-                startCall(token)
+                try {
+                    startCall(token)
+                } catch (rejected: VkTokenRejected) {
+                    forgetToken(context)
+                    throw rejected
+                }
             }
                 ?: return@withContext Result.failure(
                     IllegalStateException("Не удалось создать звонок VK (${index + 1}/$total)")

@@ -22,9 +22,16 @@ class SubscriptionLinksTest {
     fun mixedSubscriptionKeepsOnlyMrttProfiles() {
         val mrtt = link("connect?v=2&host=vpn.example&peer=46000&password=example")
         val text = "vless://uuid@1.2.3.4:443?type=tcp#VLESS\r\nhysteria2://pw@5.6.7.8:443#HY2\n$mrtt\n\n"
-        val parsed = SubscriptionImport.mrttLinks(text)!!
-        assertEquals(1, parsed.profiles.size)
-        assertEquals("example", parsed.profiles[0].password)
-        assertNull(SubscriptionImport.mrttLinks("vless://uuid@1.2.3.4:443#only-foreign"))
+        for (payload in listOf(text, Base64.getEncoder().encodeToString(text.toByteArray()),
+            Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray()),
+            """{"profiles":[{"protocol":"qwdtt","peer":"vpn.example:443","password":"foreign"},"wdtt://ignored",{"uri":"$mrtt"}]}""",
+            """{"payload":{"uri":"$mrtt"}}""",
+            "proxies:\n  - \"vless://ignored\"\n  - \"$mrtt\"\n",
+            """["qwdtt://ignored","$mrtt"]""")) {
+            val parsed = SubscriptionImport.parsePayload(payload)!!
+            assertEquals(1, parsed.profiles.size)
+            assertEquals("example", parsed.profiles[0].password)
+        }
+        assertNull(SubscriptionImport.parsePayload("vless://uuid@1.2.3.4:443#only-foreign"))
     }
 }

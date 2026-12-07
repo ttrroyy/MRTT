@@ -1,11 +1,13 @@
 package com.mrtt.client
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Base64
 import java.util.UUID
 
 data class ParsedRemoteSubscription(
@@ -19,6 +21,7 @@ data class ParsedRemoteSubscription(
 )
 
 object SubscriptionImport {
+    private val mrttURI = Regex("""(?i)(?<![\w./:-])(?:mrttsub|mrtt)://[a-z0-9+/_-]+={0,2}(?=$|[\s"',;\]})<>])""")
 
     suspend fun fetch(url: String): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
         try {
@@ -33,118 +36,69 @@ object SubscriptionImport {
                 setRequestProperty("Accept", "application/json, text/plain, */*")
                 setRequestProperty("User-Agent", "MRTT-Subscription/1.1")
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
+            val body = try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    return@withContext Result.failure(IllegalStateException("HTTP $code"))
+                }
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } finally {
                 conn.disconnect()
-                return@withContext Result.failure(IllegalStateException("HTTP $code"))
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
             val parsed = parsePayload(body)
-                ?: return@withContext Result.failure(IllegalArgumentException("Неверный формат подписки"))
-            if (parsed.profiles.isEmpty()) {
-                return@withContext Result.failure(IllegalArgumentException("В подписке нет профилей"))
-            }
+                ?: return@withContext Result.failure(IllegalArgumentException("В подписке нет совместимых профилей MRTT"))
             Result.success(parsed)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
     fun parsePayload(rawText: String): ParsedRemoteSubscription? {
-        val trimmed = rawText.trim()
-        if (trimmed.isEmpty()) return null
-        // Список ссылок любой подписки (vless, hysteria2, mrtt…): берём только MRTT, остальное пропускаем.
-        if (trimmed.any(Char::isWhitespace) || !trimmed.startsWith(LegacyMrttLink.SCHEME, ignoreCase = true)) {
-            mrttLinks(trimmed)?.let { return it }
-        }
-        if (trimmed.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, ignoreCase = true)) {
-            return LegacyMrttLink.importSubscription(trimmed)
-        }
-        if (trimmed.startsWith(LegacyMrttLink.SCHEME, ignoreCase = true)) {
-            val profile = LegacyMrttLink.importProfile(trimmed) ?: return null
-            return ParsedRemoteSubscription(profiles = listOf(profile), subscriptionName = profile.name)
-        }
-
-        var jsonStr = trimmed
-        if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
-            try {
-                val decoded = android.util.Base64.decode(trimmed, android.util.Base64.DEFAULT)
-                jsonStr = String(decoded, Charsets.UTF_8).trim()
-            } catch (_: Exception) {
-            }
-            if (!jsonStr.startsWith("[") && !jsonStr.startsWith("{")) mrttLinks(jsonStr)?.let { return it }
-        }
-
-
-        var description = ""
-        var trafficUsed = 0.0
-        var trafficLimit = 0.0
-        var updatedAt = ""
-        var version = 0
-        var suggestedName: String? = null
-
-        if (jsonStr.startsWith("{")) {
-            try {
-                val root = JSONObject(jsonStr)
-                suggestedName = root.optString("subscriptionName", root.optString("groupName", "")).ifBlank { null }
-                description = root.optString("description", root.optString("info", ""))
-                trafficUsed = root.optDouble("trafficUsedMb", root.optDouble("trafficMb", 0.0))
-                trafficLimit = root.optDouble("trafficLimitMb", root.optDouble("trafficLimit", 0.0))
-                updatedAt = root.optString("updatedAt", root.optString("updated", ""))
-                version = root.optInt("version", 0)
-
-                val array = root.optJSONArray("profiles") ?: root.optJSONArray("servers")
-                if (array != null) {
-                    val profiles = parseProfileArray(array, suggestedName)
-                    if (profiles.isNotEmpty()) {
-                        return ParsedRemoteSubscription(
-                            profiles = profiles,
-                            subscriptionName = suggestedName,
-                            description = description,
-                            trafficUsedMb = trafficUsed,
-                            trafficLimitMb = trafficLimit,
-                            updatedAt = updatedAt,
-                            version = version
-                        )
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        if (jsonStr.startsWith("[")) {
-            try {
-                val array = JSONArray(jsonStr)
-                if (array.length() > 0) {
-                    val first = array.optJSONObject(0)
-                    val gName = first?.optString("groupName", "") ?: ""
-                    if (gName.isNotBlank()) suggestedName = gName
-                }
-                val profiles = parseProfileArray(array, suggestedName)
-                if (profiles.isNotEmpty()) {
-                    return ParsedRemoteSubscription(
-                        profiles = profiles,
-                        subscriptionName = suggestedName,
-                        description = description,
-                        trafficUsedMb = trafficUsed,
-                        trafficLimitMb = trafficLimit,
-                        updatedAt = updatedAt,
-                        version = version
-                    )
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        return null
+        val text = rawText.trim().removePrefix("\uFEFF").trim()
+        parseDocument(text)?.let { return it }
+        val encoded = text.filterNot(Char::isWhitespace)
+        val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+            ?: runCatching { Base64.getUrlDecoder().decode(encoded) }.getOrNull()
+            ?: return null
+        return parseDocument(bytes.toString(Charsets.UTF_8).trim().removePrefix("\uFEFF").trim())
     }
 
-    /** MRTT-профили из текста со ссылками по строкам; null, если ни одной ссылки MRTT нет. */
+    private fun parseDocument(text: String): ParsedRemoteSubscription? = when {
+        text.startsWith("{") -> runCatching {
+            val root = JSONObject(text)
+            val profiles = listOf("profiles", "servers", "links", "connections", "outbounds").flatMap { key ->
+                val array = root.optJSONArray(key) ?: return@flatMap emptyList()
+                parseProfileArray(array, allowLegacy = key == "profiles" || key == "servers")
+            }
+            if (profiles.isEmpty()) null else ParsedRemoteSubscription(
+                profiles = profiles,
+                subscriptionName = root.optString("subscriptionName", root.optString("groupName")).ifBlank { null },
+                description = root.optString("description", root.optString("info")),
+                trafficUsedMb = root.optDouble("trafficUsedMb", root.optDouble("trafficMb", 0.0)),
+                trafficLimitMb = root.optDouble("trafficLimitMb", root.optDouble("trafficLimit", 0.0)),
+                updatedAt = root.optString("updatedAt", root.optString("updated")),
+                version = root.optInt("version", 0)
+            )
+        }.getOrNull() ?: mrttLinks(text)
+        text.startsWith("[") -> runCatching {
+            val array = JSONArray(text)
+            val profiles = parseProfileArray(array, allowLegacy = true)
+            if (profiles.isEmpty()) null else ParsedRemoteSubscription(
+                profiles = profiles,
+                subscriptionName = array.optJSONObject(0)?.optString("groupName")?.ifBlank { null }
+            )
+        }.getOrNull()
+        else -> mrttLinks(text)
+    }
+
+    /** MRTT-профили из ссылок в тексте, в том числе в кавычках и списках. */
     internal fun mrttLinks(text: String): ParsedRemoteSubscription? {
         val profiles = mutableListOf<ConnectionProfile>()
         var name: String? = null
-        for (token in text.split(' ', '\n', '\r', '\t')) {
+        for (match in mrttURI.findAll(text)) {
+            val token = match.value
             when {
                 token.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, ignoreCase = true) ->
                     LegacyMrttLink.importSubscription(token)?.let { profiles += it.profiles; name = name ?: it.subscriptionName }
@@ -156,16 +110,26 @@ object SubscriptionImport {
         return ParsedRemoteSubscription(profiles = profiles, subscriptionName = name ?: profiles.singleOrNull()?.name)
     }
 
-    private fun parseProfileArray(array: JSONArray, fallbackGroupName: String?): List<ConnectionProfile> {
+    private fun parseProfileArray(array: JSONArray, allowLegacy: Boolean): List<ConnectionProfile> {
         val list = mutableListOf<ConnectionProfile>()
         for (i in 0 until array.length()) {
-            val link = array.opt(i) as? String
-            if (link != null) {
-                LegacyMrttLink.importProfile(link)?.let(list::add)
-                continue
+            when (val item = array.opt(i)) {
+                is String -> mrttLinks(item)?.profiles?.let(list::addAll)
+                is JSONObject -> {
+                    val link = listOf("link", "uri", "url").firstNotNullOfOrNull { key ->
+                        mrttLinks(item.optString(key))
+                    }
+                    if (link != null) {
+                        list.addAll(link.profiles)
+                    } else {
+                        val protocol = item.optString("protocol").ifBlank { item.optString("type") }
+                        if (protocol.equals("mrtt", ignoreCase = true) ||
+                            (protocol.isEmpty() && allowLegacy && !item.has("link") && !item.has("uri") && !item.has("url"))) {
+                            parseProfileObject(item)?.let(list::add)
+                        }
+                    }
+                }
             }
-            val jsonObj = array.optJSONObject(i) ?: continue
-            parseProfileObject(jsonObj)?.let { list.add(it) }
         }
         return list
     }

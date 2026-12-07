@@ -33,6 +33,9 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 		}
 	}
 	if err != nil {
+		if account.Cookies == "" && strings.Contains(strings.ToLower(err.Error()), "another ip address") {
+			return lease, errors.New("VK: token belongs to another IP, sign in again and import the VK session")
+		}
 		return lease, err
 	}
 	var authorization struct {

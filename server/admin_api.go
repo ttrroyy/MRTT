@@ -169,7 +169,9 @@ func handleAdminListPasswords(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dbMutex.Lock()
-	cleanupExpiredPasswordsLocked()
+	if cleanupExpiredPasswordsLocked() > 0 {
+		saveDB()
+	}
 	views := make([]adminPasswordView, 0, len(db.Passwords))
 	for pass, entry := range db.Passwords {
 		if entry == nil {
@@ -177,7 +179,6 @@ func handleAdminListPasswords(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, toAdminPasswordView(pass, entry))
 	}
-	saveDB()
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, map[string]interface{}{"passwords": views})

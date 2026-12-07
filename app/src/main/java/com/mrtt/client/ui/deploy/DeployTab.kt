@@ -414,7 +414,7 @@ internal class ManagedServerSSH private constructor(private val session: Session
         val usePassword = server.sshLogin != "root" && server.sshPassword.isNotEmpty()
         val script = when {
             server.sshLogin == "root" -> "exec bash -c ${shellQuote(command)}"
-            usePassword -> "IFS= read -r pw && sudo -S -p '' -v <<< \"\$pw\" && exec sudo -n bash -c ${shellQuote(command)}"
+            usePassword -> "IFS= read -r pw && sudo -S -p '' -v <<< \"\$pw\" && sudo -n bash -c ${shellQuote(command)}; exit \$?"
             else -> "exec sudo -n bash -c ${shellQuote(command)}"
         }
         val input = if (usePassword) (server.sshPassword + "\n").toByteArray() + stdin else stdin

@@ -207,6 +207,7 @@ fun ProfilesTab(
                         val jsonArray = JSONArray()
                         profiles.forEach { p ->
                             val obj = JSONObject()
+                            obj.put("protocol", "mrtt")
                             obj.put("id", p.id)
                             obj.put("name", p.name)
                             obj.put("peer", p.peer)
