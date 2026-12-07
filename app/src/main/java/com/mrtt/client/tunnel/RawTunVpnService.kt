@@ -25,7 +25,7 @@ class RawTunVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Управляет TunnelManager; сервис — просто держатель VpnService.
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -68,6 +68,13 @@ class RawTunVpnService : VpnService() {
             diag("Builder.addAddress($ip/32) OK")
         }.onFailure { diag("Builder.addAddress($ip/32) FAILED: ${it}", isError = true) }
 
+        // Блокируем утечку IPv6 мимо туннеля: заводим IPv6 в TUN (go_client отбрасывает не-IPv4 пакеты).
+        runCatching {
+            builder.addAddress("fd77:0:0:0::2", 128)
+            builder.addRoute("::", 0)
+            diag("Builder IPv6 blackhole route (fd77::2/128, ::/0) OK")
+        }.onFailure { diag("Builder IPv6 blackhole route skipped: $it") }
+
         // setMetered() тоже НЕ вызывается — оставляем минимальный набор
         // Builder-вызовов.
         // allowBypass() НЕ вызывается — намеренно. Он разрешает системе/
@@ -108,9 +115,21 @@ class RawTunVpnService : VpnService() {
                 excluded.filter(::isInstalled).forEach { builder.addDisallowedApplication(it) }
             }
             val routes = BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
-            routes.split(',').forEach {
-                val route = it.trim()
-                builder.addRoute(route.substringBefore('/'), route.substringAfter('/').toInt())
+            var added = 0
+            for (entry in routes.split(',')) {
+                val cidr = entry.trim()
+                if (cidr.isEmpty()) continue
+                val slash = cidr.indexOf('/')
+                if (slash <= 0) continue
+                val address = cidr.substring(0, slash).trim()
+                val prefixLen = cidr.substring(slash + 1).trim().toIntOrNull() ?: continue
+                if (address.isEmpty()) continue
+                if (runCatching { builder.addRoute(address, prefixLen) }.isSuccess) {
+                    added++
+                }
+            }
+            if (added == 0) {
+                runCatching { builder.addRoute("0.0.0.0", 0) }
             }
             BypassRoutes.noteAppliedAllowedIps(routes)
         }

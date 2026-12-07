@@ -2,6 +2,8 @@ package com.mrtt.client
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.Uri
+import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -9,6 +11,7 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -41,6 +44,23 @@ object CaptchaWebViewManager {
     private const val CAPTCHA_TIMEOUT_MS = 10_000L
     private const val WV_CREATE_TIMEOUT_MS = 3000L
     const val ERROR_SLIDER_DETECTED = "slider_detected"
+
+    private val ALLOWED_CAPTCHA_HOSTS = setOf(
+        "vk.com",
+        "vk.ru",
+        "id.vk.com",
+        "id.vk.ru",
+        "oauth.vk.com",
+        "m.vk.com",
+        "m.vk.ru",
+    )
+
+    internal fun isAllowedVkCaptchaUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        return host in ALLOWED_CAPTCHA_HOSTS
+    }
 
     // Рандомизируемые параметры viewport (чтобы VK не видел одинаковый size)
     private val VIEWPORT_WIDTHS = intArrayOf(356, 358, 360, 362, 364, 366, 368)
@@ -151,6 +171,9 @@ object CaptchaWebViewManager {
     // ═══════════════════════════════════════════════════════════════
 
     suspend fun solveCaptchaAsync(redirectUri: String, sessionToken: String, onStep: (String) -> Unit = {}): String {
+        if (!isAllowedVkCaptchaUrl(redirectUri)) {
+            throw IllegalArgumentException("Недопустимый URL капчи")
+        }
         if (!isTunnelActive) throw IllegalStateException("WV не готов — туннель не активен")
         val ctx = appContext ?: throw IllegalStateException("WV не готов — контекст null")
 
@@ -267,6 +290,14 @@ object CaptchaWebViewManager {
                                     }, pageLoadDelay)
                                 }
                             }
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: SslErrorHandler?,
+                            error: SslError?
+                        ) {
+                            handler?.cancel()
                         }
 
                     }

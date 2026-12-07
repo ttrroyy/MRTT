@@ -1,6 +1,8 @@
 package com.mrtt.client
 
 import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import org.json.JSONArray
 import java.net.InetSocketAddress
@@ -168,7 +170,12 @@ internal class TurnBindings(context: Context) {
     }
 
     fun ownMax(profileId: String, peer: String): TurnBindingConfig? = values.getString("own-max:$profileId", null)?.let {
-        TurnBindingConfig.parse(checkNotNull(secrets.decrypt(it))).takeIf { config -> config.peer == peer }
+        val plain = secrets.decrypt(it)
+        if (plain == null) {
+            Log.w(TAG, "Failed to decrypt own-max binding for profile $profileId")
+            return null
+        }
+        runCatching { TurnBindingConfig.parse(plain) }.getOrNull()?.takeIf { config -> config.peer == peer }
     }
 
     suspend fun options(profileId: String, peer: String): ProfileTurnBindings? =
@@ -185,8 +192,15 @@ internal class TurnBindings(context: Context) {
             check(!values.contains(peer)) { "Переимпортируйте прежнюю серверную привязку в этот профиль." }
             return null
         }
-        val plain = checkNotNull(secrets.decrypt(encrypted)) { "Ключ привязки недоступен. Импортируйте его снова." }
-        return ProfileTurnBindings.parse(plain)
+        val plain = secrets.decrypt(encrypted)
+        if (plain == null) {
+            Log.w(TAG, "Failed to decrypt stored binding for profile $profileId")
+            return null
+        }
+        return runCatching { ProfileTurnBindings.parse(plain) }.getOrElse { e ->
+            Log.w(TAG, "Failed to parse stored binding for profile $profileId", e)
+            null
+        }
     }
 
     suspend fun save(profileId: String, peer: String, text: String, expectedProvider: String): TurnBindingConfig {
@@ -236,7 +250,11 @@ internal class TurnBindings(context: Context) {
         if (access.optString("dns") == domain || access.optString("dk").isBlank()) return
         profiles.saveProfile(profile.copy(serverAccess = access.put("dns", domain).toString()))
         val encrypted = profiles.encryptedBinding(profileId) ?: return
-        val options = ProfileTurnBindings.parse(checkNotNull(secrets.decrypt(encrypted)))
+        val plain = secrets.decrypt(encrypted) ?: run {
+            Log.w(TAG, "Failed to decrypt binding in followDnsDomain for profile $profileId")
+            return
+        }
+        val options = ProfileTurnBindings.parse(plain)
         val moved = options.copy(grants = options.grants.map { if (it.hasDnsTunnel) it.withDnsDomain(domain) else it })
         profiles.updateBinding(profileId, secrets.encrypt(moved.encode()))
     }
@@ -265,9 +283,21 @@ internal class TurnBindings(context: Context) {
 
     suspend fun remove(profileId: String, peer: String) {
         check(values.edit().remove("profile:$profileId").remove(peer).commit())
-        profiles.updateBinding(profileId, null)
+        if (profiles.getProfileOnce(profileId) != null) {
+            try {
+                profiles.updateBinding(profileId, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Profile $profileId already deleted when removing binding", e)
+            }
+        }
     }
 
     suspend fun hasBinding(profileId: String, peer: String): Boolean =
         profiles.encryptedBinding(profileId) != null || values.contains("profile:$profileId") || values.contains(peer)
+
+    companion object {
+        private const val TAG = "TurnBindings"
+    }
 }

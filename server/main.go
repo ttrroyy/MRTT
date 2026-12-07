@@ -77,6 +77,18 @@ func main() {
 			}
 		}
 	}
+	explicitConfigDir := false
+	flag.Visit(func(f *flag.Flag) {
+		explicitConfigDir = explicitConfigDir || f.Name == "config-dir"
+	})
+	if *instance != "" {
+		if !instanceNamePattern.MatchString(*instance) {
+			log.Fatal("[CONFIG] --instance: имя [a-zA-Z0-9_-], требуется --no-nat, --listen-raw не поддерживается")
+		}
+		if !explicitConfigDir {
+			*configDir = filepath.Join(*configDir, "instances", *instance)
+		}
+	}
 	if *manageLimitsFlag {
 		reply, err := manageWorkerLimits(filepath.Join(*configDir, "worker-limits.json"), os.Stdin)
 		if err != nil {
@@ -162,16 +174,9 @@ func main() {
 			log.Fatalf("[TURN] %v", err)
 		}
 	}
-	explicitConfigDir := false
-	flag.Visit(func(f *flag.Flag) {
-		explicitConfigDir = explicitConfigDir || f.Name == "config-dir"
-	})
 	if *instance != "" {
-		if !instanceNamePattern.MatchString(*instance) || !noNAT || *listenRaw != "" {
+		if !noNAT || *listenRaw != "" {
 			log.Fatal("[CONFIG] --instance: имя [a-zA-Z0-9_-], требуется --no-nat, --listen-raw не поддерживается")
-		}
-		if !explicitConfigDir {
-			*configDir = filepath.Join(*configDir, "instances", *instance)
 		}
 		if *iface == "" {
 			*iface = "mrtt1"

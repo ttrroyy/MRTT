@@ -117,6 +117,14 @@ func WorkerGroup(
 		// MAX выдаёт TURN на сессию звонка: каждой группе свой набор, иначе упрёмся в квоту одного набора.
 		hash += "#" + strconv.Itoa(groupID)
 	}
+	if allowed := withinWorkerLimit(workerIDs); len(allowed) == 0 {
+		log.Printf("[ГРУППА #%d] Сервер разрешает этому конфигу %d потоков: группа не запускается", groupID, bindingWorkerLimit.Load())
+		if signalReady != nil {
+			close(signalReady)
+		}
+		return
+	}
+
 	shortHash := hash
 	if len(shortHash) > 8 {
 		shortHash = shortHash[:8]
@@ -253,8 +261,20 @@ func WorkerGroup(
 					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
 				}
 				var cc chan<- string
+				var onConfigDone func(bool)
 				if getConf {
 					cc = configCh
+					var released atomic.Bool
+					onConfigDone = func(delivered bool) {
+						if !released.CompareAndSwap(false, true) {
+							return
+						}
+						if delivered {
+							atomic.StoreInt32(&configSent, 1)
+						} else {
+							atomic.CompareAndSwapInt32(&configRequestInFlight, 1, 0)
+						}
+					}
 				}
 
 				credsMu.RLock()
@@ -264,16 +284,12 @@ func WorkerGroup(
 
 				sessStarted := time.Now()
 				configDelivered, sessErr := RunSession(ctx, &workerTransport, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C, onConfigDone)
 
 				quotaRetry := false
 				fastRetry := false
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
+				if onConfigDone != nil {
+					onConfigDone(configDelivered)
 				}
 
 				if sessErr != nil {

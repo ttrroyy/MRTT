@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -22,7 +23,10 @@ import (
 // первая попытка почти всегда получала connection refused. Инверсия убирает
 // гонку полностью — go_client уже слушает задолго до того, как Android вообще
 // начнёт establish().
-func recvTunFD(sockPath string) (*os.File, error) {
+func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rawDiagf("recvTunFD: listen unix %q", sockPath)
 	addr, err := net.ResolveUnixAddr("unix", sockPath)
 	if err != nil {
@@ -35,20 +39,34 @@ func recvTunFD(sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock listen: %w", err)
 	}
 	defer ln.Close()
+	stopLn := context.AfterFunc(ctx, func() {
+		_ = ln.Close()
+	})
+	defer stopLn()
 	rawDiagf("recvTunFD: listening, waiting for Android to connect...")
 
 	uc, err := ln.AcceptUnix()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rawDiagf("recvTunFD: AcceptUnix FAILED: %v", err)
 		return nil, fmt.Errorf("tun-fd-sock accept: %w", err)
 	}
 	defer uc.Close()
+	stopUC := context.AfterFunc(ctx, func() {
+		_ = uc.Close()
+	})
+	defer stopUC()
 	rawDiagf("recvTunFD: accept OK, waiting for SCM_RIGHTS...")
 
 	buf := make([]byte, 4)
 	oob := make([]byte, unix.CmsgSpace(4))
 	_, oobn, _, _, err := uc.ReadMsgUnix(buf, oob)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rawDiagf("recvTunFD: ReadMsgUnix FAILED: %v", err)
 		return nil, fmt.Errorf("tun-fd-sock read: %w", err)
 	}

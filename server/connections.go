@@ -76,6 +76,9 @@ func (c *directConn) Read(b []byte) (int, error) {
 	for {
 		n, _, err := c.pc.ReadFrom(b)
 		if err != nil {
+			if errors.Is(err, errDiagnosticProbe) || errors.Is(err, net.ErrClosed) {
+				return 0, err
+			}
 			var netErr net.Error
 			if errors.As(err, &netErr) {
 				return 0, err

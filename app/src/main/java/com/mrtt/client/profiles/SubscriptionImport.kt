@@ -5,7 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.Base64
 import java.util.UUID
@@ -21,8 +24,49 @@ data class ParsedRemoteSubscription(
 )
 
 object SubscriptionImport {
+    private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB
+
     internal fun isRemoteURL(text: String): Boolean = text.none(Char::isWhitespace) &&
         (text.startsWith("http://", true) || text.startsWith("https://", true))
+
+    private fun readBoundedUtf8(input: InputStream, maxBytes: Int): String {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalStateException("Ответ подписки превышает лимит ${maxBytes / (1024 * 1024)} МБ")
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray().toString(Charsets.UTF_8)
+    }
+
+    private fun isValidPeer(peer: String): Boolean {
+        if (peer.isBlank() || peer.length > 256 || peer.any { it.isWhitespace() || it.isISOControl() }) return false
+        val withPort = if (PeerAddress.hasExplicitPort(peer)) {
+            val explicitPort = PeerAddress.port(peer) ?: return false
+            if (explicitPort !in 1..65535) return false
+            peer
+        } else {
+            val bare = peer.removeSurrounding("[", "]")
+            if (bare.isEmpty()) return false
+            val formatted = if (':' in bare) "[$bare]" else bare
+            "$formatted:56000"
+        }
+        return runCatching {
+            val uri = URI("udp://$withPort")
+            !uri.host.isNullOrBlank() &&
+                uri.port in 1..65535 &&
+                uri.rawUserInfo == null &&
+                uri.rawPath.isNullOrEmpty() &&
+                uri.rawQuery == null &&
+                uri.rawFragment == null
+        }.getOrDefault(false)
+    }
 
     private val mrttURI = Regex("""(?i)(?<![\w./:-])(?:mrttsub|mrtt)://[a-z0-9+/_-]+={0,2}(?=$|[\s"',;\]})<>])""")
 
@@ -44,7 +88,13 @@ object SubscriptionImport {
                 if (code !in 200..299) {
                     return@withContext Result.failure(IllegalStateException("HTTP $code"))
                 }
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val contentLength = conn.contentLengthLong
+                if (contentLength > MAX_RESPONSE_BYTES) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Ответ подписки превышает лимит ${MAX_RESPONSE_BYTES / (1024 * 1024)} МБ")
+                    )
+                }
+                val body = conn.inputStream.use { readBoundedUtf8(it, MAX_RESPONSE_BYTES) }
                 val result = parsePayload(body)
                     ?: return@withContext Result.failure(IllegalArgumentException("В подписке нет совместимых профилей MRTT"))
                 val title = conn.getHeaderField("Profile-Title")?.let { header ->
@@ -144,14 +194,15 @@ object SubscriptionImport {
     }
 
     private fun parseProfileObject(jsonObj: JSONObject): ConnectionProfile? {
-        val name = jsonObj.optString("name", "Imported")
-        val peer = jsonObj.optString("peer", "")
-        if (peer.isBlank()) return null
+        val name = jsonObj.optString("name", "Imported").trim().ifBlank { "Imported" }.take(100)
+        val peer = jsonObj.optString("peer", "").trim()
+        if (!isValidPeer(peer)) return null
         val hashes = jsonObj.optString("hashes", jsonObj.optString("vkHashes", ""))
-        val workers = jsonObj.optInt("workers", jsonObj.optInt("workersPerHash", 9))
-        val port = jsonObj.optInt("port", jsonObj.optInt("listenPort", 9000))
+        val workers = jsonObj.optInt("workers", jsonObj.optInt("workersPerHash", 9)).coerceIn(1, 100)
+        val port = jsonObj.optInt("port", jsonObj.optInt("listenPort", 9000)).takeIf { it in 1..65535 } ?: 9000
         val pass = jsonObj.optString("password", jsonObj.optString("pass", ""))
-        val traffic = jsonObj.optDouble("trafficMb", jsonObj.optDouble("trafficUsedMb", 0.0))
+        val rawTraffic = jsonObj.optDouble("trafficMb", jsonObj.optDouble("trafficUsedMb", 0.0))
+        val traffic = if (rawTraffic.isNaN() || rawTraffic.isInfinite()) 0.0 else rawTraffic.coerceAtLeast(0.0)
         return ConnectionProfile(
             id = UUID.randomUUID().toString(),
             name = name,
@@ -160,7 +211,7 @@ object SubscriptionImport {
             workersPerHash = workers,
             listenPort = port,
             password = pass,
-            trafficMb = traffic.coerceAtLeast(0.0),
+            trafficMb = traffic,
             groupId = "",
             useGlobalHashes = hashes.isBlank(),
             diagKey = jsonObj.optString("diagKey", jsonObj.optString("dk", "")).trim()

@@ -6,4 +6,8 @@
     <string name="shortcut_start_long">Подключить MRTT</string>
     <string name="shortcut_stop_short">Отключить</string>
     <string name="shortcut_stop_long">Отключить MRTT</string>
+    <string name="widget_status_dot_desc">Индикатор состояния</string>
+    <string name="widget_status_disconnected">MRTT: Отключён</string>
+    <string name="widget_tap_to_connect">Нажмите для подключения</string>
+    <string name="widget_toggle_button_desc">Подключить или отключить туннель</string>
 </resources>

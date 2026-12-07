@@ -8,10 +8,22 @@ service=mrtt-cascade.service
 unit=/etc/systemd/system/$service
 dropin=/etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf
 args=(mrttraw0 mrttexit0 56010 10560)
+action=${1:-}
+mkdir -p /run/lock
 exec 9>/run/lock/mrtt-cascade-deploy
 flock -x 9
 
-case "$1" in
+validate_peer() {
+    local p=$1 port
+    if [[ $p =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([1-9][0-9]{0,4})$ ]]; then
+        port=${BASH_REMATCH[2]}
+        (( port >= 1 && port <= 65535 ))
+        return
+    fi
+    return 1
+}
+
+case "$action" in
     status)
         if systemctl is-active --quiet "$service" &&
            ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
@@ -32,8 +44,9 @@ case "$1" in
             old_ingress=$(sed -nE 's#^ExecStartPre=/etc/mrtt-cascade/route guard (wdtt0|wdttraw0|mrttraw0) mrttexit0 56010 10560$#\1#p' "$dropin")
             "${dir}/route" remove "${old_ingress:-${args[0]}}" "${args[@]:1}"
         fi
-        rm -f -- "$unit" "$dropin" "$dir/password" "$dir/route" "$dir/client" "$dir/up" "$dir/peer"
-        if [[ -d $dir ]]; then rmdir -- "$dir"; fi
+        rm -f -- "$unit" "$dropin"
+        rmdir -- "${dropin%/*}" 2>/dev/null || true
+        rm -rf -- "$dir"
         systemctl daemon-reload
         exit
         ;;
@@ -41,12 +54,12 @@ case "$1" in
     *) exit 2 ;;
 esac
 
-staging=$2
-peer=$3
-device=$4
-[[ $staging =~ ^/etc/\.mrtt-cascade\.[A-Za-z0-9]{8}$ && -d $staging && ! -L $staging ]]
-[[ $peer =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]
-[[ $device =~ ^mrtt-cascade-[a-f0-9]{32}$ ]]
+staging=${2:-}
+peer=${3:-}
+device=${4:-}
+[[ $staging =~ ^/etc/\.mrtt-cascade\.[A-Za-z0-9]{8}$ && -d $staging && ! -L $staging ]] || exit 2
+validate_peer "$peer" || exit 2
+[[ $device =~ ^mrtt-cascade-[a-f0-9]{32}$ ]] || exit 2
 systemctl is-active --quiet mrtt
 ip link show mrttraw0 >/dev/null
 command -v iptables >/dev/null
@@ -86,6 +99,7 @@ After=network-online.target
 [Service]
 ExecStartPre=$dir/route guard ${args[*]}
 ExecStart=$dir/client -peer $peer -device-id $device -cascade-tun mrttexit0 -cascade-hook $dir/up -cascade-password-file $dir/password
+ExecStopPost=$dir/route down ${args[*]}
 Restart=on-failure
 RestartSec=5s
 UMask=0077

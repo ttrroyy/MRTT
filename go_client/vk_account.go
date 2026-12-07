@@ -23,6 +23,7 @@ type injectedTurnCreds struct {
 }
 
 type turnCredsPayload struct {
+	Link string   `json:"-"`
 	User string   `json:"u"`
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
@@ -178,6 +179,7 @@ func handleTurnCredsStdinLine(line string) {
 		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
 		return
 	}
+	payload.Link = link
 	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
 	normalized := turnURLsToAddresses(payload.URLs)
 	payload.URLs = cloneStringSlice(normalized)
@@ -205,18 +207,24 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	select {
-	case payload := <-TurnCredsResultChan:
-		if payload.User == "" {
-			return "", "", nil, fmt.Errorf("VK account auth cancelled")
+	for {
+		select {
+		case payload := <-TurnCredsResultChan:
+			if payload.User == "" {
+				return "", "", nil, fmt.Errorf("VK account auth cancelled")
+			}
+			if payload.Link != "" && payload.Link != link {
+				log.Printf("[STREAM %d] [VK Auth] Ignoring TURN_CREDS for different link (%s... != %s...)", streamID, shortLink(payload.Link), shortLink(link))
+				continue
+			}
+			injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+			if u, p, urls, ok := getInjectedTurnCreds(link); ok {
+				return u, p, urls, nil
+			}
+			return payload.User, payload.Pass, turnURLsToAddresses(payload.URLs), nil
+		case <-waitCtx.Done():
+			return "", "", nil, fmt.Errorf("VK account auth timeout: %w", waitCtx.Err())
 		}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		if u, p, urls, ok := getInjectedTurnCreds(link); ok {
-			return u, p, urls, nil
-		}
-		return payload.User, payload.Pass, turnURLsToAddresses(payload.URLs), nil
-	case <-waitCtx.Done():
-		return "", "", nil, fmt.Errorf("VK account auth timeout: %w", waitCtx.Err())
 	}
 }
 

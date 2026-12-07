@@ -70,6 +70,8 @@ type downlinkWorker struct {
 	deviceID string
 	sendCh   chan []byte
 	done     chan struct{}
+	mu       sync.Mutex
+	closed   bool
 }
 
 func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
@@ -99,17 +101,33 @@ func (w *downlinkWorker) run() {
 // записи, отставший relay не должен задерживать остальных или копить
 // неограниченную очередь просроченных данных.
 func (w *downlinkWorker) enqueue(pkt []byte) bool {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		putBuf2048(pkt)
+		return false
+	}
 	select {
 	case w.sendCh <- pkt:
+		w.mu.Unlock()
 		return true
 	default:
+		w.mu.Unlock()
 		putBuf2048(pkt)
 		return false
 	}
 }
 
 func (w *downlinkWorker) stop() {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		<-w.done
+		return
+	}
+	w.closed = true
 	close(w.sendCh)
+	w.mu.Unlock()
 	<-w.done
 }
 
@@ -315,6 +333,10 @@ func (r *rawRouter) writeUplink(pkt []byte) error {
 	return err
 }
 
+func isValidDeviceID(deviceID string) bool {
+	return deviceID != "" && len(deviceID) <= 128 && deviceID != "multi" && !strings.ContainsAny(deviceID, "\r\n\x00")
+}
+
 // handleConnRaw обслуживает клиента в raw-IP режиме: сначала GETCONF_RAW
 // (пароль + deviceID), выдаём IP/DNS/MTU, дальше просто перекачиваем сырые
 // IP-пакеты между activeConn и общим TUN-роутером. Никакого WireGuard.
@@ -353,16 +375,20 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	} else {
 		parts = strings.Split(strings.TrimSpace(strings.TrimPrefix(first, "AUTH:")), "|")
 	}
-	deviceID := "unknown"
+	deviceID := ""
 	password := ""
 	if len(parts) > 0 {
-		deviceID = parts[0]
+		deviceID = strings.TrimSpace(parts[0])
 	}
 	if len(parts) > 1 {
 		password = parts[1]
 	}
 	if !connectionCredentialMatches(clientConn, password) {
 		clientConn.Write([]byte("DENIED:wrong_password"))
+		return
+	}
+	if !isValidDeviceID(deviceID) {
+		clientConn.Write([]byte("DENIED:device_mismatch"))
 		return
 	}
 
@@ -375,16 +401,6 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		isMainPass := password != "" && password == db.MainPassword
 		entry, isGenPass := db.Passwords[password]
 		valid := isMainPass || (isGenPass && !isPasswordExpired(entry))
-		if !isMainPass && valid && isGenPass && entry.IsDeactivated {
-			dbMutex.Unlock()
-			clientConn.Write([]byte("DENIED:deactivated"))
-			return
-		}
-		if !isMainPass && valid && isGenPass && !entry.canConnectAndBind(deviceID) {
-			dbMutex.Unlock()
-			clientConn.Write([]byte("DENIED:device_mismatch"))
-			return
-		}
 		if !valid {
 			dbMutex.Unlock()
 			if isGenPass && isPasswordExpired(entry) {
@@ -394,30 +410,51 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			}
 			return
 		}
-		if isGenPass {
-			saveDB()
+		if !isMainPass && isGenPass && entry.IsDeactivated {
+			dbMutex.Unlock()
+			clientConn.Write([]byte("DENIED:deactivated"))
+			return
+		}
+		if !authorizeDeviceOwnerLocked(deviceID, password, isMainPass, entry) {
+			dbMutex.Unlock()
+			clientConn.Write([]byte("DENIED:device_mismatch"))
+			return
+		}
+		if !isMainPass && isGenPass && !entry.wouldBindDevice(deviceID) {
+			dbMutex.Unlock()
+			clientConn.Write([]byte("DENIED:device_mismatch"))
+			return
 		}
 
 		dev, exists := db.Devices[deviceID]
+		var nextIP string
+		if exists && isRawClientIP(dev.RawIP) {
+			nextIP = dev.RawIP
+		} else {
+			nextIP = getNextRawIP()
+		}
+		if nextIP == "" {
+			dbMutex.Unlock()
+			clientConn.Write([]byte("NOCONF"))
+			return
+		}
+
+		if !isMainPass && isGenPass && !entry.canConnectAndBind(deviceID) {
+			dbMutex.Unlock()
+			clientConn.Write([]byte("DENIED:device_mismatch"))
+			return
+		}
 		if !exists {
-			dev = &ClientDevice{DeviceID: deviceID, RawIP: getNextRawIP()}
+			dev = &ClientDevice{DeviceID: deviceID, RawIP: nextIP}
 			setDeviceOwner(dev, password)
 			dev.RawOwnerID = wrapKeyID(password)
 			db.Devices[deviceID] = dev
-			saveDB()
 		} else {
-			changed := false
 			setDeviceOwner(dev, password)
 			dev.RawOwnerID = wrapKeyID(password)
-			changed = true
-			if !isRawClientIP(dev.RawIP) {
-				dev.RawIP = getNextRawIP()
-				changed = true
-			}
-			if changed {
-				saveDB()
-			}
+			dev.RawIP = nextIP
 		}
+		saveDB()
 		assignedIP = dev.RawIP
 		routing := db.OwnerAppRouting
 		if !isMainPass {
@@ -425,10 +462,6 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 		dbMutex.Unlock()
 
-		if assignedIP == "" {
-			clientConn.Write([]byte("NOCONF"))
-			return
-		}
 		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
 		if len(parts) == 3 && parts[2] == "app-routing2" {
 			if comment := routing.wireComment(); comment != "" {
@@ -445,32 +478,37 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		valid := isMainPass || (isGenPass && !isPasswordExpired(entry) && !entry.IsDeactivated)
 		bound := isMainPass
 		if !isMainPass && valid && isGenPass {
-			bound = entry.DeviceID == deviceID
-			if !bound {
-				for _, id := range entry.DeviceIDs {
-					if id == deviceID {
-						bound = true
-						break
-					}
-				}
-			}
+			bound = passwordEntryHasDevice(entry, deviceID)
 		}
-		if !valid || !bound {
+		if !valid || !bound || !authorizeDeviceOwnerLocked(deviceID, password, isMainPass, entry) {
 			dbMutex.Unlock()
 			clientConn.Write([]byte("DENIED:device_mismatch"))
 			return
 		}
 		dev, exists := db.Devices[deviceID]
 		if exists {
-			setDeviceOwner(dev, password)
-			dev.RawOwnerID = wrapKeyID(password)
-		}
-		if exists && !isRawClientIP(dev.RawIP) {
-			dev.RawIP = getNextRawIP()
-			saveDB()
-		}
-		if exists {
-			assignedIP = dev.RawIP
+			changed := false
+			expectedOwner := wrapKeyID(password)
+			if dev.OwnerID != expectedOwner {
+				setDeviceOwner(dev, password)
+				changed = true
+			}
+			if dev.RawOwnerID != expectedOwner {
+				dev.RawOwnerID = expectedOwner
+				changed = true
+			}
+			if !isRawClientIP(dev.RawIP) {
+				if nextIP := getNextRawIP(); nextIP != "" {
+					dev.RawIP = nextIP
+					changed = true
+				}
+			}
+			if changed {
+				saveDB()
+			}
+			if isRawClientIP(dev.RawIP) {
+				assignedIP = dev.RawIP
+			}
 		}
 		dbMutex.Unlock()
 

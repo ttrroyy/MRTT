@@ -65,10 +65,18 @@ validate_dns_servers() {
 C_GREEN=''; C_YELLOW=''; C_RED=''
 C_CYAN='';  C_BOLD='';      C_NC=''
 
-log_info()  { echo -e "${C_GREEN}[✓]${C_NC} $*" | tee -a "$LOG_FILE"; }
-log_warn()  { echo -e "${C_YELLOW}[!]${C_NC} $*" | tee -a "$LOG_FILE"; }
-log_error() { echo -e "${C_RED}[✗]${C_NC} $*" | tee -a "$LOG_FILE"; }
-log_step()  { echo -e "${C_CYAN}[►]${C_NC} ${C_BOLD}$*${C_NC}" | tee -a "$LOG_FILE"; }
+log_line() {
+    local msg="$1"
+    echo -e "$msg"
+    if [ -w "$LOG_FILE" ] || { [ ! -e "$LOG_FILE" ] && [ -w "$(dirname "$LOG_FILE")" ]; }; then
+        echo -e "$msg" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+log_info()  { log_line "${C_GREEN}[✓]${C_NC} $*"; }
+log_warn()  { log_line "${C_YELLOW}[!]${C_NC} $*"; }
+log_error() { log_line "${C_RED}[✗]${C_NC} $*"; }
+log_step()  { log_line "${C_CYAN}[►]${C_NC} ${C_BOLD}$*${C_NC}"; }
 
 die() { log_error "$*"; exit 1; }
 
@@ -164,7 +172,7 @@ check_install_inputs() {
     [ -s "$UPLOAD_DIR/mrtt-server" ] || die "Серверный бинарник не загружен. Повторите установку из нового приложения."
     [ -s "$UPLOAD_DIR/mrtt-admin.token" ] || die "Токен панели не загружен."
     [ -s "$UPLOAD_DIR/mrtt-main.password" ] || die "Пароль владельца не загружен."
-    if [ -e "$MRTT_CONFIG_DIR/max-accounts" ] || [ -e "$MRTT_CONFIG_DIR/max.key" ]; then
+    if ! is_mrtt10_installed && { [ -e "$MRTT_CONFIG_DIR/max-accounts" ] || [ -e "$MRTT_CONFIG_DIR/max.key" ]; }; then
         [ -d "$MRTT_CONFIG_DIR/max-accounts" ] && [ -s "$MRTT_CONFIG_DIR/max.key" ] &&
             [ -s "$MRTT_CONFIG_DIR/turn-bindings.json" ] ||
             die "Для MAX нужны max-accounts, max.key и turn-bindings.json в $MRTT_CONFIG_DIR."
@@ -234,12 +242,18 @@ mirror_existing_firewall_ports_to_iptables() {
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         log_info "UFW активен: переношу разрешённые tcp/udp порты в iptables"
-        ufw status 2>/dev/null | sed -nE 's#^([0-9]{1,5})/(tcp|udp)[[:space:]].*ALLOW IN.*#\2 \1 ufw#p' >> "$tmp" || true
+        LC_ALL=C ufw status 2>/dev/null | sed -nE 's#^([0-9]{1,5})/(tcp|udp)[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere[[:space:]]*$#\2 \1 ufw#p' >> "$tmp" || true
     fi
 
     if command -v nft >/dev/null 2>&1; then
         local nft_ports
-        nft_ports="$(nft -a list ruleset 2>/dev/null | sed -nE 's/.*(tcp|udp) dport ([0-9]{1,5}).*accept.*/\1 \2 nft/p' | sort -u || true)"
+        nft_ports="$(nft -a list ruleset 2>/dev/null | awk '
+            /^[[:space:]]*chain[[:space:]]+/ { skip_chain = 0; next }
+            /hook[[:space:]]+(output|forward|prerouting|postrouting)/ { skip_chain = 1; next }
+            skip_chain { next }
+            /(^|[[:space:]])saddr[[:space:]]/ || /(^|[[:space:]])iif(name)?[[:space:]]+"?lo"?([[:space:]]|$)/ || /(^|[[:space:]])daddr[[:space:]]+(127\.|::1)/ { next }
+            /(tcp|udp)[[:space:]]+dport[[:space:]]+[0-9]{1,5}[[:space:]].*accept/ { print }
+        ' | sed -nE 's/.*(tcp|udp)[[:space:]]+dport[[:space:]]+([0-9]{1,5})[[:space:]].*accept.*/\1 \2 nft/p' | sort -u || true)"
         if [ -n "$nft_ports" ]; then
             log_info "nftables найден: переношу простые accept dport правила в iptables"
             printf '%s\n' "$nft_ports" >> "$tmp"
@@ -273,6 +287,12 @@ detect_firewall() {
 }
 
 # ─── Firewall-абстракция ─────────────────────────────────────────────────────
+ensure_nft_mrtt() {
+    nft add table inet mrtt 2>/dev/null || true
+    nft add chain inet mrtt input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
+    nft add chain inet mrtt forward '{ type filter hook forward priority 0; policy accept; }' 2>/dev/null || true
+}
+
 fw_add_input_udp() {
     local port="$1"
     case "$FW_BACKEND" in
@@ -604,6 +624,7 @@ setup_mrtt_binary() {
 
     if [ -f "$UPLOAD_DIR/mrtt-server" ]; then
         install -m 0755 "$UPLOAD_DIR/mrtt-server" /usr/local/bin/mrtt-server || die "Не удалось установить бинарник"
+        rm -f "$UPLOAD_DIR/mrtt-server"
         echo "✓ mrtt-server установлен"
     elif [ -f /usr/local/bin/mrtt-server ]; then
         echo "✓ mrtt-server уже установлен"
@@ -651,7 +672,12 @@ remove_dns_tunnel() {
     rm -f /usr/local/bin/mdtt-server
 }
 
+MDTT_CONFIGURED=0
+MDTT_ADDRESS=""
+
 setup_dns_tunnel() {
+    MDTT_CONFIGURED=0
+    MDTT_ADDRESS=""
     if [ -z "$DNS_TUNNEL_DOMAIN" ]; then
         remove_dns_tunnel
         rm -rf /etc/mdtt
@@ -669,7 +695,7 @@ setup_dns_tunnel() {
     address=$(ip -4 -o addr show dev "$wan" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
     [ -n "$address" ] || { echo "MRTT_DNS_ERROR|Не найден IPv4-адрес сервера"; return 0; }
     # Слушаем только внешний адрес: системный резолвер на 127.0.0.53 не трогаем.
-    if ss -H -lnu "sport = :53" | awk '{print $4}' | grep -Eq "^(0\.0\.0\.0|\*|\[::\]|${address//./\.}):53$" &&
+    if ss -H -lnu "sport = :53" | awk '{print $4}' | grep -Eq "^(0\.0\.0\.0|\*|\[::\]|${address//./\.})(%[^:]+)?:53$" &&
        ! systemctl is-active --quiet mdtt; then
         echo "MRTT_DNS_ERROR|Порт 53/udp на ${address} занят другим DNS-сервером"
         return 0
@@ -677,7 +703,7 @@ setup_dns_tunnel() {
     install -d -m 0700 /etc/mdtt
     install -m 0755 "$UPLOAD_DIR/mdtt-server" /usr/local/bin/mdtt-server
     rm -f "$UPLOAD_DIR/mdtt-server"
-    # 32 hex-символа — ключ AES-256-GCM; сохраняется между переустановками.
+    # 32 hex-символа (16 байт / 128 бит энтропии; MDTT выводит из них 256-битный ключ AES-256-GCM через SHA-256); сохраняется между переустановками.
     if [[ ! "$(cat /etc/mdtt/encrypt_key.txt 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
         (umask 077; openssl rand -hex 16 | tr -d '\n' > /etc/mdtt/encrypt_key.txt)
     fi
@@ -727,15 +753,21 @@ WantedBy=multi-user.target
 DNSSVC
     systemctl daemon-reload
     systemctl enable mdtt >/dev/null 2>&1 || true
+    MDTT_CONFIGURED=1
+    MDTT_ADDRESS="$address"
+}
+
+start_dns_tunnel() {
+    [ "$MDTT_CONFIGURED" = 1 ] || return 0
     systemctl restart mdtt || true
     sleep 2
     if ! systemctl is-active --quiet mdtt; then
         echo "MRTT_DNS_ERROR|MDTT не запустился: $(journalctl -u mdtt -n 1 --no-pager -o cat 2>/dev/null | cut -c1-160)"
         return 0
     fi
-    echo "✓ MDTT запущен на ${address}:53/udp"
+    echo "✓ MDTT запущен на ${MDTT_ADDRESS}:53/udp"
     echo "MRTT_DNS_KEY|$(cat /etc/mdtt/encrypt_key.txt)"
-    echo "MRTT_DNS_ADDRESS|${address}"
+    echo "MRTT_DNS_ADDRESS|${MDTT_ADDRESS}"
 }
 
 # ─── Systemd-сервис MRTT ─────────────────────────────────────────────────────
@@ -777,7 +809,7 @@ Wants=network-online.target${unit_deps}
 
 [Service]
 Type=simple${docker_lines}
-ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
+ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C FORWARD -i ${MRTT_IFACE} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I FORWARD -i ${MRTT_IFACE} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C FORWARD -o ${MRTT_IFACE} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I FORWARD -o ${MRTT_IFACE} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
 ExecStart=${exec_start}
 Restart=always
 RestartSec=5
@@ -810,6 +842,10 @@ start_mrtt() {
     local status
     status=$(systemctl is-active mrtt 2>/dev/null || echo "unknown")
 
+    if [ "$status" = "active" ]; then
+        start_dns_tunnel
+    fi
+
     prog 1.0 "Готово!"
 
     echo ""
@@ -835,6 +871,31 @@ start_mrtt() {
     echo ""
 }
 
+cleanup_cascade_and_exit_firewall() {
+    command -v iptables >/dev/null 2>&1 || return 0
+    delete_marked_rules_everywhere MRTT_CASCADE
+    local table chain numbers number custom_chain
+    for table in filter nat mangle; do
+        for chain in INPUT FORWARD PREROUTING POSTROUTING OUTPUT; do
+            numbers=$(iptables -t "$table" -S "$chain" 2>/dev/null | awk -v table="$table" -v c="$chain" '
+                $1 == "-A" && $2 == c {
+                    n++
+                    if ($0 ~ /--comment MRTT_EXIT_/ || (table == "nat" && $0 ~ /-j (MRTTCASCADE|MRTTX[0-9a-f]+)([[:space:]]|$)/)) {
+                        hit[++h] = n
+                    }
+                }
+                END { for (i = h; i >= 1; i--) print hit[i] }') || continue
+            for number in $numbers; do
+                iptables -t "$table" -D "$chain" "$number" 2>/dev/null || true
+            done
+        done
+    done
+    for custom_chain in $(iptables -t nat -S 2>/dev/null | awk '$1 == "-N" && ($2 == "MRTTCASCADE" || $2 ~ /^MRTTX[0-9a-f]+$/) { print $2 }'); do
+        iptables -t nat -F "$custom_chain" 2>/dev/null || true
+        iptables -t nat -X "$custom_chain" 2>/dev/null || true
+    done
+}
+
 # ─── Команда: uninstall ──────────────────────────────────────────────────────
 do_uninstall() {
     log_step "Удаление MRTT..."
@@ -847,6 +908,8 @@ do_uninstall() {
     fi
     rm -rf "$DOCKER_DIR"
     rm -f /etc/systemd/system/mrtt.service
+    rm -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf
+    rmdir /etc/systemd/system/mrtt.service.d 2>/dev/null || true
     systemctl daemon-reload
 
     ip link show "$MRTT_IFACE" >/dev/null 2>&1 && ip link del "$MRTT_IFACE" 2>/dev/null || true
@@ -857,11 +920,20 @@ do_uninstall() {
         systemctl disable --now "$(basename "$unit")" 2>/dev/null || true
         rm -f "$unit"
     done
+    while ip -4 rule del pref 10560 2>/dev/null; do :; done
+    ip -4 route flush table 56010 2>/dev/null || true
     while ip -4 rule del pref 10600 2>/dev/null; do :; done
+    local table_file exit_table
+    for table_file in /etc/mrtt-exit/*/table; do
+        [ -r "$table_file" ] || continue
+        exit_table=$(cat "$table_file" 2>/dev/null || true)
+        [ -n "$exit_table" ] && ip -4 route flush table "$exit_table" 2>/dev/null || true
+    done
     rm -rf /etc/mrtt-exit /etc/mrtt-cascade
     systemctl daemon-reload
 
     fw_cleanup_mrtt_rules
+    cleanup_cascade_and_exit_firewall
 
     remove_dns_tunnel
     rm -rf /etc/mdtt
@@ -904,10 +976,11 @@ main() {
     echo "╚══════════════════════════════════════════════════════════════╝"
 
     local action="${1:-install}"
-    check_root
+    check_root "$@"
     if [ "$UPLOAD_DIR" != /tmp ] && { [[ ! "$UPLOAD_DIR" =~ ^/tmp/mrtt-deploy\.[a-zA-Z0-9]{8}$ ]] || [ ! -d "$UPLOAD_DIR" ] || [ -L "$UPLOAD_DIR" ]; }; then
         die "Некорректный временный каталог установки"
     fi
+    mkdir -p /run/lock
     exec 9>/run/lock/mrtt-deploy.lock || die "Не удалось создать блокировку установки"
     flock -n 9 || die "На этом сервере уже выполняется установка"
     trap 'rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"' EXIT
@@ -931,15 +1004,14 @@ main() {
     mkdir -p "$(dirname "$LOG_FILE")"
     echo "=== MRTT Installer v${SCRIPT_VERSION} — $(date) ===" >> "$LOG_FILE"
 
-    detect_os
-    install_prerequisites
-    require_runtime_tools
-    detect_firewall
-
     case "$action" in
         status|--status|-s)       do_status ;;
         uninstall|--uninstall|-u) do_uninstall ;;
         install|--install|-i|*)
+            detect_os
+            install_prerequisites
+            require_runtime_tools
+            detect_firewall
             mrtt_cleanup
             setup_sysctl
             setup_nat_and_firewall

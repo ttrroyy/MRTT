@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,7 +81,10 @@ import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.PeerAddress
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.MRTTColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.material3.DropdownMenuItem
@@ -131,6 +135,10 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     var subscriptionsSelected by rememberSaveable { mutableStateOf(false) }
     var createSubscriptionOnEntry by remember { mutableStateOf(false) }
     var showCreateMenu by remember { mutableStateOf(false) }
+    var refreshJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(Unit) {
+        onDispose { refreshJob?.cancel() }
+    }
     val back = {
         when {
             providerAction == "accounts" -> providerAction = ""
@@ -148,25 +156,55 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     }
 
     fun refresh() {
-        if (deployIp.isBlank() || deployMainPassword.isBlank() || adminCertPin.isBlank()) return
+        refreshJob?.cancel()
+        if (deployIp.isBlank() || deployMainPassword.isBlank() || adminCertPin.isBlank()) {
+            refreshJob = null
+            isLoading = false
+            return
+        }
         isLoading = true
         errorMessage = null
-        scope.launch {
-            when (val result = AdminApiClient.listPasswords(deployIp, serverPort, deployMainPassword)) {
-                is AdminApiClient.Result.Success -> {
-                    passwords = result.value
-                    errorMessage = null
-                    val list = result.value.map { it.password }
-                    bindings = runCatching { list.zip(configBindings(context, server, list)).toMap() }.getOrDefault(bindings)
-                    exitState = runCatching { loadExits(context, server, list) }.getOrDefault(exitState)
-                    workerLimits = runCatching { loadWorkerLimits(context, server, list) }.getOrDefault(workerLimits)
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                when (val result = AdminApiClient.listPasswords(deployIp, serverPort, deployMainPassword)) {
+                    is AdminApiClient.Result.Success -> {
+                        if (!isActive || refreshJob !== job) return@launch
+                        passwords = result.value
+                        errorMessage = null
+                        val list = result.value.map { it.password }
+                        try {
+                            val loadedBindings = list.zip(configBindings(context, server, list)).toMap()
+                            if (isActive && refreshJob === job) bindings = loadedBindings
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {}
+                        try {
+                            val loadedExits = loadExits(context, server, list)
+                            if (isActive && refreshJob === job) exitState = loadedExits
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {}
+                        try {
+                            val loadedLimits = loadWorkerLimits(context, server, list)
+                            if (isActive && refreshJob === job) workerLimits = loadedLimits
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {}
+                    }
+                    is AdminApiClient.Result.Failure -> {
+                        if (isActive && refreshJob === job) {
+                            errorMessage = result.message
+                        }
+                    }
                 }
-                is AdminApiClient.Result.Failure -> {
-                    errorMessage = result.message
+            } finally {
+                if (refreshJob === job) {
+                    isLoading = false
                 }
             }
-            isLoading = false
         }
+        refreshJob = job
     }
 
     LaunchedEffect(deployIp, deployMainPassword, adminCertPin, serverPort) {
@@ -471,7 +509,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 failure = ""
                 scope.launch {
                     try {
-                    val remaining = ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                    val remaining = remainingBindingDays(entry.expiresAt)
                     val result = AdminApiClient.updatePassword(
                         host = deployIp,
                         port = serverPort,
@@ -817,14 +855,17 @@ private fun PasswordDetailsSheet(
     var qrBitmap by remember(entry.password) { mutableStateOf<android.graphics.Bitmap?>(null) }
     var unbindingDeviceId by remember(entry.password) { mutableStateOf<String?>(null) }
 
-    val link by produceState<String?>(null, entry, host, peerPort) {
+    val linkResult by produceState<Result<String>?>(null, entry, host, peerPort, access) {
         value = withContext(Dispatchers.IO) {
-            accessProfileLink(entry, host, peerPort, access)
+            runCatching { accessProfileLink(entry, host, peerPort, access) }
         }
     }
-    val mrttLink = link ?: return
+    val mrttLink = linkResult?.getOrNull()
+    val linkError = linkResult?.exceptionOrNull()
     LaunchedEffect(mrttLink) {
-        qrBitmap = withContext(Dispatchers.Default) { generateQrCode(mrttLink, 600) }
+        qrBitmap = mrttLink?.let { link ->
+            withContext(Dispatchers.Default) { runCatching { generateQrCode(link, 600) }.getOrNull() }
+        }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -846,36 +887,48 @@ private fun PasswordDetailsSheet(
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                val bmp = qrBitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "QR-код для подключения",
-                        modifier = Modifier
-                            .size(220.dp)
-                            .background(Color.White, RoundedCornerShape(16.dp))
-                            .padding(12.dp),
+            if (linkError != null) {
+                AppSectionCard(color = MaterialTheme.colorScheme.errorContainer) {
+                    Text(
+                        "Не удалось сформировать ссылку подключения: ${linkError.message ?: "некорректные данные профиля"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
                     )
-                } else {
-                    Box(modifier = Modifier.size(220.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val bmp = qrBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "QR-код для подключения",
+                            modifier = Modifier
+                                .size(220.dp)
+                                .background(Color.White, RoundedCornerShape(16.dp))
+                                .padding(12.dp),
+                        )
+                    } else {
+                        Box(modifier = Modifier.size(220.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
                     }
                 }
-            }
 
-            LinkRow(
-                label = "Ссылка подключения",
-                value = mrttLink,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(mrttLink))
-                },
-            )
+                if (mrttLink != null) {
+                    LinkRow(
+                        label = "Ссылка подключения",
+                        value = mrttLink,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(mrttLink))
+                        },
+                    )
+                }
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -1026,6 +1079,10 @@ internal fun exitLabel(state: ExitState, password: String): String {
     return "Через ${exit.name}"
 }
 
+private fun remainingBindingDays(expiresAt: Long): Int =
+    if (expiresAt <= 0L) 365
+    else ((expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+
 /** Один выбор аккаунтов VK/MAX и сервиса по умолчанию для всех конфигов сервера сразу. */
 @Composable
 private fun ApplyAccountsToAllCard(server: ManagedServer, configs: List<AdminApiClient.AdminPassword>, onApplied: () -> Unit) {
@@ -1043,7 +1100,7 @@ private fun ApplyAccountsToAllCard(server: ManagedServer, configs: List<AdminApi
             scope.launch {
                 message = try {
                     for (entry in configs) {
-                        val days = ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                        val days = remainingBindingDays(entry.expiresAt)
                         bindConfigAccounts(context, server, accounts, days, entry.password)
                         setConfigDefaultProvider(context, server, entry.password, provider)
                     }

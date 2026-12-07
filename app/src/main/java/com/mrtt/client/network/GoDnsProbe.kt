@@ -26,6 +26,12 @@ object GoDnsProbe {
     private const val DNS_PORT = 53
     private val dnsMessageType = "application/dns-message".toMediaType()
 
+    private val dohClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .build()
+    }
+
     data class Result(
         val reachable: Boolean,
         val title: String,
@@ -176,8 +182,7 @@ object GoDnsProbe {
             val txId = Random.nextInt(0, 0x10000)
             val query = buildDnsQuery(txId, PROBE_HOST)
             val timeout = timeoutMs.coerceIn(500, 5000).toLong()
-            val client = OkHttpClient.Builder()
-                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            val client = dohClient.newBuilder()
                 .connectTimeout(timeout, TimeUnit.MILLISECONDS)
                 .readTimeout(timeout, TimeUnit.MILLISECONDS)
                 .writeTimeout(timeout, TimeUnit.MILLISECONDS)

@@ -27,13 +27,19 @@ func unbindDevices(entry *PasswordEntry, targetDeviceID string) {
 		}
 		entry.DeviceIDs = nil
 	} else {
+		removed := false
 		if entry.DeviceID == targetDeviceID {
 			entry.DeviceID = ""
+			removeDeviceFromSystem(targetDeviceID)
+			removed = true
 		}
 		newIDs := []string{}
 		for _, id := range entry.DeviceIDs {
 			if id == targetDeviceID {
-				removeDeviceFromSystem(id)
+				if !removed {
+					removeDeviceFromSystem(id)
+					removed = true
+				}
 			} else {
 				newIDs = append(newIDs, id)
 			}
@@ -171,10 +177,7 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxDevs := entry.MaxDevices
-	if maxDevs <= 0 {
-		maxDevs = 1
-	}
+	maxDevs := entry.deviceLimit()
 
 	boundDevices := len(entry.DeviceIDs)
 	if boundDevices == 0 && entry.DeviceID != "" {

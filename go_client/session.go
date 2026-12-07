@@ -141,6 +141,7 @@ func RunSession(
 	deviceID, password string,
 	stats *Stats,
 	allocateGate <-chan time.Time,
+	onConfigDone func(delivered bool),
 ) (bool, error) {
 	configDelivered := false
 	var firstWrapUp uint32
@@ -228,10 +229,11 @@ func RunSession(
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
 
 	// Keepalive goroutine (TURN binding request)
 	var sessionWg sync.WaitGroup
+	defer sessionWg.Wait()
+	defer sessCancel()
 	sessionWg.Add(1)
 	go func() {
 		defer sessionWg.Done()
@@ -365,6 +367,13 @@ func RunSession(
 			}
 		}()
 
+		defer func() {
+			sessCancel()
+			_ = relay.SetDeadline(time.Now())
+			_ = pipeA.SetDeadline(time.Now())
+			relayWg.Wait()
+		}()
+
 		// DTLS с поддержкой Connection ID (без SNI)
 		cert, err := selfsign.GenerateSelfSigned()
 		if err != nil {
@@ -469,6 +478,9 @@ func RunSession(
 			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
 		}
 	}
+	if getConfig && configCh != nil && onConfigDone != nil {
+		onConfigDone(configDelivered)
+	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
 
@@ -490,23 +502,6 @@ func RunSession(
 		_ = activeConn.SetDeadline(time.Now())
 	})
 	defer stopConn()
-
-	if tp.RawMode {
-		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
-		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
-		// намеренном отключении, чтобы сервер сразу освободил слот в
-		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
-		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
-		// при быстром переподключении того же устройства.
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
-			}
-		}()
-	}
 
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
@@ -604,7 +599,16 @@ func RunSession(
 			// сокет-буфер ОС, плохая сеть) держала бы Writer колом полчаса,
 			// пока очередь SendCh/PrioCh этого воркера копится и/или дропается
 			// диспетчером выше (см. readLoop в dispatcher.go).
+			if sessCtx.Err() != nil {
+				putPktBuf(pkt)
+				return
+			}
 			_ = activeConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if sessCtx.Err() != nil {
+				_ = activeConn.SetWriteDeadline(time.Now())
+				putPktBuf(pkt)
+				return
+			}
 			if atomic.CompareAndSwapUint32(&firstWireWrite, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt))
 			}
@@ -627,7 +631,14 @@ func RunSession(
 		defer sessCancel()
 		b := make([]byte, 2000)
 		for {
+			if sessCtx.Err() != nil {
+				return
+			}
 			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+			if sessCtx.Err() != nil {
+				_ = activeConn.SetReadDeadline(time.Now())
+				return
+			}
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
 				if sessCtx.Err() != nil {
@@ -679,6 +690,18 @@ func RunSession(
 	}()
 
 	proxyWg.Wait()
+	stopConn()
+	if tp.RawMode && ctx.Err() != nil {
+		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
+		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
+		// намеренном отключении, чтобы сервер сразу освободил слот в
+		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
+		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
+		// при быстром переподключении того же устройства.
+		// Writer уже завершился (proxyWg.Wait), activeConn и relay ещё открыты.
+		_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+	}
 	sessCancel()
 	relayWg.Wait()
 	sessionWg.Wait()
@@ -766,9 +789,6 @@ func RunPing(
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
 
-	var relayWg sync.WaitGroup
-	relayWg.Add(2)
-
 	useWrap := len(tp.WrapKey) == wrapKeyLen
 	var obfsCfg *ObfsConfig
 	var obfsWriteState *ObfsState
@@ -782,6 +802,15 @@ func RunPing(
 			return 0, fmt.Errorf("RTP-obfs state: %w", err)
 		}
 	}
+
+	stopRelay := context.AfterFunc(sessCtx, func() {
+		_ = relay.SetDeadline(time.Now())
+		_ = pipeA.SetDeadline(time.Now())
+	})
+	defer stopRelay()
+
+	var relayWg sync.WaitGroup
+	relayWg.Add(2)
 
 	// relay → pipeA
 	go func() {
@@ -809,7 +838,9 @@ func RunPing(
 				}
 				payload = plain[:m]
 			}
-			_, _ = pipeA.WriteTo(payload, peer)
+			if _, err := pipeA.WriteTo(payload, peer); err != nil {
+				return
+			}
 		}
 	}()
 
@@ -831,8 +862,17 @@ func RunPing(
 				}
 				out = wrapped
 			}
-			_, _ = relay.WriteTo(out, peer)
+			if _, err := relay.WriteTo(out, peer); err != nil {
+				return
+			}
 		}
+	}()
+
+	defer func() {
+		sessCancel()
+		_ = relay.SetDeadline(time.Now())
+		_ = pipeA.SetDeadline(time.Now())
+		relayWg.Wait()
 	}()
 
 	cert, err := selfsign.GenerateSelfSigned()

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -69,6 +70,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -78,6 +80,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -334,6 +337,12 @@ object VkAuthWebViewManager {
                 withTimeout(AUTH_TIMEOUT_MS) {
                     deferred.await()
                 }
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(Exception("Таймаут входа в аккаунт VK"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
             } finally {
                 pendingLoginResult.set(null)
                 pendingIntentToStart = null
@@ -455,6 +464,7 @@ object VkAuthWebViewManager {
         fun destroyWebView() {
             autoJoinJob?.cancel()
             autoJoinJob = null
+            autoJoinScope.cancel()
             val wv = webViewRef
             webViewRef = null
             if (wv == null) return
@@ -572,9 +582,16 @@ object VkAuthWebViewManager {
         val latch = CountDownLatch(1)
         val createAction = Runnable {
             try {
-                val wv = WebView(context)
+                val wv = object : WebView(context) {
+                    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
+                    override fun onTouchEvent(event: MotionEvent?): Boolean = false
+                }
                 webViewRef = wv
                 wv.apply {
+                    isClickable = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    setOnTouchListener { _, _ -> false }
                     applyAuthWebSettings(this, context, 0)
                     addJavascriptInterface(object {
                         @JavascriptInterface
@@ -628,12 +645,7 @@ object VkAuthWebViewManager {
                             handler: SslErrorHandler?,
                             error: SslError?
                         ) {
-                            val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                            if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                handler?.proceed()
-                            } else {
-                                handler?.cancel()
-                            }
+                            handler?.cancel()
                         }
                     }
                     webChromeClient = WebChromeClient()
@@ -643,7 +655,7 @@ object VkAuthWebViewManager {
                     if (host != null) {
                         val lp = FrameLayout.LayoutParams(360, 640)
                         alpha = 0.01f
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                         host.addView(this, lp)
                     } else {
                         measure(
@@ -815,6 +827,12 @@ object VkAuthWebViewManager {
                 withTimeout(AUTH_TIMEOUT_MS) {
                     deferred.await()
                 }
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(Exception("Таймаут получения токена VK"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
             } finally {
                 pendingTokenResult.set(null)
                 pendingIntentToStart = null
@@ -883,13 +901,14 @@ object VkAuthWebViewManager {
 
     fun oauthTokenStartUrl(): String {
         val redirect = java.net.URLEncoder.encode("https://oauth.vk.com/blank.html", Charsets.UTF_8.name())
+        val state = UUID.randomUUID().toString()
         return "https://oauth.vk.com/authorize" +
             "?client_id=6287487" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
             "&response_type=token" +
             "&scope=messages" +
-            "&state=wdtt" +
+            "&state=$state" +
             "&v=5.199"
     }
 
@@ -1371,12 +1390,7 @@ class VkAuthActivity : ComponentActivity() {
                                                 handler: SslErrorHandler?,
                                                 error: SslError?
                                             ) {
-                                                val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                                    handler?.proceed()
-                                                } else {
-                                                    handler?.cancel()
-                                                }
+                                                handler?.cancel()
                                             }
                                         }
                                         webChromeClient = object : WebChromeClient() {
@@ -1584,6 +1598,7 @@ class VkAuthActivity : ComponentActivity() {
 
     override fun onDestroy() {
         autoJoinJob?.cancel()
+        autoJoinScope.cancel()
         super.onDestroy()
         if (VkAuthWebViewManager.activeActivity === this) {
             VkAuthWebViewManager.activeActivity = null

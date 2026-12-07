@@ -393,17 +393,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Слушаем локально (SO_REUSEADDR — быстрый перезапуск без «address already in use»)
-	localConn, err := listenUDP(*listen)
-	if err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка слушателя %s: %v", *listen, err)
+	var localConn net.PacketConn
+	if activeConnMode != "rawtun" {
+		// Слушаем локально (SO_REUSEADDR — быстрый перезапуск без «address already in use»)
+		var err error
+		localConn, err = listenUDP(*listen)
+		if err != nil {
+			log.Fatalf("[КЛИЕНТ] Ошибка слушателя %s: %v", *listen, err)
+		}
+		if uc, ok := localConn.(*net.UDPConn); ok {
+			_ = uc.SetReadBuffer(socketBufSize)
+			_ = uc.SetWriteBuffer(socketBufSize)
+		}
+		stopLocalConn := context.AfterFunc(ctx, func() { _ = localConn.Close() })
+		defer stopLocalConn()
 	}
-	if uc, ok := localConn.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(socketBufSize)
-		_ = uc.SetWriteBuffer(socketBufSize)
-	}
-	stopLocalConn := context.AfterFunc(ctx, func() { _ = localConn.Close() })
-	defer stopLocalConn()
 
 	_, localPort, _ := net.SplitHostPort(*listen)
 	if localPort == "" {
@@ -498,9 +502,13 @@ func main() {
 				attempt := 0
 				for {
 					attempt++
-					tunFile, fdErr = recvTunFD(*tunFdSock)
+					tunFile, fdErr = recvTunFD(ctx, *tunFdSock)
 					if fdErr == nil {
 						break
+					}
+					if ctx.Err() != nil {
+						rawDiagf("recvTunFD: ctx отменён, прекращаю попытки")
+						return
 					}
 					rawDiagf("recvTunFD попытка #%d неудачна: %v (повтор через 200мс)", attempt, fdErr)
 					select {

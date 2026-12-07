@@ -10,6 +10,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class VkTokenRejected(message: String) : IllegalStateException(message)
@@ -18,6 +19,26 @@ object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
     private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
+
+    private val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val webTokenHttpClient: OkHttpClient by lazy {
+        sharedHttpClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val noRedirectHttpClient: OkHttpClient by lazy {
+        sharedHttpClient.newBuilder()
+            .followRedirects(false)
+            .build()
+    }
 
     suspend fun generateHashes(context: Context, count: Int = 1): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
@@ -97,7 +118,7 @@ object VkCallHashGenerator {
     // As proxy-turn-vk-android: the web token by cookies without windows, then the OAuth chain, the window last.
     private suspend fun obtainAccessToken(context: Context): String? {
         runCatching { webToken(context) }.getOrNull()?.let { return it }
-        obtainAccessTokenViaHttp(context)?.let { return it }
+        runCatching { obtainAccessTokenViaHttp(context) }.getOrNull()?.let { return it }
         return VkAuthWebViewManager.obtainAccessToken(context).getOrNull()
     }
 
@@ -105,10 +126,7 @@ object VkCallHashGenerator {
     private fun webToken(context: Context): String? {
         val ua = WebSettings.getDefaultUserAgent(context)
         val cm = android.webkit.CookieManager.getInstance()
-        val client = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .build()
+        val client = webTokenHttpClient
         for (domain in listOf("vk.ru", "vk.com")) {
             val cookies = cm.getCookie("https://login.$domain/").orEmpty()
             if (cookies.isBlank()) continue
@@ -141,11 +159,7 @@ object VkCallHashGenerator {
         val cookieHeader = VkAuthWebViewManager.buildVkCookieHeader()
         if (cookieHeader.isBlank()) return null
 
-        val client = OkHttpClient.Builder()
-            .followRedirects(false)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .build()
+        val client = noRedirectHttpClient
         val ua = WebSettings.getDefaultUserAgent(context)
         var url = buildAuthorizeUrl()
 
@@ -187,7 +201,7 @@ object VkCallHashGenerator {
         val fromHref = extractAccessToken(href)
         if (fromHref != null) return HttpHop(token = fromHref)
 
-        val grantUrl = Regex("""(https://login\.vk\.com/\?act=grant_access[^"'\\s<]+)""")
+        val grantUrl = Regex("""(https://login\.vk\.com/\?act=grant_access[^"'\s<]+)""")
             .find(body)?.groupValues?.getOrNull(1)
             ?.replace("&amp;", "&")
         return HttpHop(nextUrl = grantUrl)
@@ -195,13 +209,14 @@ object VkCallHashGenerator {
 
     private fun buildAuthorizeUrl(): String {
         val redirect = URLEncoder.encode(REDIRECT_URI, Charsets.UTF_8.name())
+        val state = UUID.randomUUID().toString()
         return "https://oauth.vk.com/authorize" +
             "?client_id=$VK_CLIENT_ID" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
             "&response_type=token" +
             "&scope=messages" +
-            "&state=wdtt" +
+            "&state=$state" +
             "&v=$API_VERSION"
     }
 
@@ -227,10 +242,7 @@ object VkCallHashGenerator {
             .addQueryParameter("v", API_VERSION)
             .build()
 
-        val client = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .build()
+        val client = sharedHttpClient
 
         val body = client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
             response.body?.string().orEmpty()

@@ -13,8 +13,19 @@ id=${2:-}
 dir=/etc/mrtt-exit/$id
 iface=mrtx$id
 unit=mrtt-exit-$id.service
+mkdir -p /run/lock
 exec 9>/run/lock/mrtt-exit-deploy
 flock -x 9
+
+validate_peer() {
+    local p=$1 port
+    if [[ $p =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([1-9][0-9]{0,4})$ ]]; then
+        port=${BASH_REMATCH[2]}
+        (( port >= 1 && port <= 65535 ))
+        return
+    fi
+    return 1
+}
 
 table_of() { cat "$dir/table" 2>/dev/null || true; }
 
@@ -60,9 +71,9 @@ esac
 staging=${3:-}
 peer=${4:-}
 device=${5:-}
-[[ $staging =~ ^/etc/\.mrtt-exit\.[A-Za-z0-9]{8}$ && -d $staging && ! -L $staging ]]
-[[ $peer =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]
-[[ $device =~ ^mrtt-exit-[a-f0-9]{32}$ ]]
+[[ $staging =~ ^/etc/\.mrtt-exit\.[A-Za-z0-9]{8}$ && -d $staging && ! -L $staging ]] || { echo "error: bad staging" >&2; exit 2; }
+validate_peer "$peer" || { echo "error: bad peer" >&2; exit 2; }
+[[ $device =~ ^mrtt-exit-[a-f0-9]{32}$ ]] || { echo "error: bad device" >&2; exit 2; }
 systemctl is-active --quiet mrtt || { echo "error: MRTT на этом сервере не запущен" >&2; exit 3; }
 test -c /dev/net/tun
 test -x "$staging/client" && test -s "$staging/password"
@@ -72,7 +83,9 @@ table=$(table_of)
 if [[ -z $table ]]; then
     used=$(cat /etc/mrtt-exit/*/table 2>/dev/null || true)
     table=2001
-    while grep -qx "$table" <<< "$used"; do table=$((table + 1)); done
+    while grep -qx "$table" <<< "$used" || [[ -n $(ip -4 route show table "$table" 2>/dev/null || true) ]]; do
+        table=$((table + 1))
+    done
 fi
 install -d -m 0700 "$dir"
 mv -fT -- "$staging/client" "$dir/client"
@@ -82,6 +95,7 @@ printf '%s\n' "$peer" > "$dir/peer"
 
 cat > "$dir/pre" <<PRE
 #!/bin/sh
+set -e
 sysctl -qw net.ipv4.ip_forward=1
 ip -4 route replace blackhole default metric 32767 table $table
 iptables -t nat -N MRTTX$id 2>/dev/null || true
@@ -98,10 +112,21 @@ PRE
 # (it may equal a client of this server), traffic is SNATed to it instead.
 cat > "$dir/up" <<UP
 #!/bin/sh
-case "\$2" in *[!0-9.]*|"") echo "bad exit address" >&2; exit 1 ;; esac
+set -e
+addr=\${2:-}
+case "\$addr" in ''|.*|*.|*..*|*[!0-9.]*) echo "bad exit address" >&2; exit 1 ;; esac
+old_ifs=\$IFS
+IFS=.
+set -- \$addr
+IFS=\$old_ifs
+[ \$# -eq 4 ] || { echo "bad exit address" >&2; exit 1; }
+for octet in "\$1" "\$2" "\$3" "\$4"; do
+    case "\$octet" in ''|0[0-9]*|*[!0-9]*) echo "bad exit address" >&2; exit 1 ;; esac
+    [ "\$octet" -le 255 ] || { echo "bad exit address" >&2; exit 1; }
+done
 sysctl -qw net.ipv4.conf.$iface.rp_filter=2
 iptables -t nat -F MRTTX$id
-iptables -t nat -A MRTTX$id -j SNAT --to-source "\$2"
+iptables -t nat -A MRTTX$id -j SNAT --to-source "\$addr"
 ip -4 route replace default dev $iface metric 10 table $table
 UP
 cat > "$dir/down" <<DOWN

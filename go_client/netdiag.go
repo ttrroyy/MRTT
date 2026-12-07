@@ -832,20 +832,31 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	}
 	sort.Slice(others, func(i, j int) bool { return others[i].Port < others[j].Port })
 
+	otherCtx, cancelOthers := context.WithCancel(ctx)
+	var otherWg sync.WaitGroup
+	defer func() {
+		cancelOthers()
+		otherWg.Wait()
+	}()
+
 	mainCh := make(chan diagProbeResult, 1)
 	go func() {
 		mainCh <- relay.probeAnyKey(ctx, cfg.Peer, passID, cfg.DeviceID, 0, 0)
 	}()
 	otherCh := make(chan portResult, len(others))
 	for _, l := range others {
+		otherWg.Add(1)
 		go func(l diagListener) {
+			defer otherWg.Done()
 			dst := &net.UDPAddr{IP: cfg.Peer.IP, Port: l.Port, Zone: cfg.Peer.Zone}
-			otherCh <- portResult{l: l, res: relay.probeAnyKey(ctx, dst, passID, cfg.DeviceID, 0, 0)}
+			otherCh <- portResult{l: l, res: relay.probeAnyKey(otherCtx, dst, passID, cfg.DeviceID, 0, 0)}
 		}(l)
 	}
 	main := <-mainCh
 
 	if main.ok {
+		cancelOthers()
+		otherWg.Wait()
 		rep.step("server", diagOK, fmt.Sprintf("%s, порт %d ответил за %d мс", targetName, cfg.Peer.Port, main.rtt.Milliseconds()))
 		facts["rtt_ms"] = strconv.FormatInt(main.rtt.Milliseconds(), 10)
 		facts["reply_key"] = main.key
@@ -956,7 +967,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 		rep.step("legacy", diagRun, fmt.Sprintf("Прямое подключение (DTLS, порт %d)…", legacyAddr.Port))
 		lctx, lcancel := context.WithTimeout(ctx, diagLegacyTimeout)
 		ltp := *cfg.TP
-		ltp.NoDTLS, ltp.RawMode = false, false
+		ltp.NoDTLS, ltp.RawMode, ltp.NativeSRTP = false, false, ""
 		rtt, lerr := RunPing(lctx, &ltp, legacyAddr, creds)
 		lcancel()
 		if lerr == nil {

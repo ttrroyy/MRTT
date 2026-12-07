@@ -405,15 +405,18 @@ internal class ManagedServerSSH private constructor(private val session: Session
     companion object {
         fun connect(context: Context, server: ManagedServer): ManagedServerSSH {
             val auth = buildSshAuth(server.sshUseKey, server.sshPassword, server.sshPrivateKey, server.sshKeyPassphrase)
-            return ManagedServerSSH(createSSHSession(context, server.ip, server.sshLogin, server.sshPort.toInt(), auth), server)
+            val login = server.sshLogin.trim().ifBlank { "root" }
+            val port = server.sshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 22
+            return ManagedServerSSH(createSSHSession(context, server.ip, login, port, auth), server)
         }
     }
 
     fun runRoot(command: String, stdin: ByteArray = byteArrayOf(), timeoutMs: Long = 60_000): String {
         val channel = session.openChannel("exec") as ChannelExec
-        val usePassword = server.sshLogin != "root" && server.sshPassword.isNotEmpty()
+        val login = server.sshLogin.trim().ifBlank { "root" }
+        val usePassword = login != "root" && server.sshPassword.isNotEmpty()
         val script = when {
-            server.sshLogin == "root" -> "exec bash -c ${shellQuote(command)}"
+            login == "root" -> "exec bash -c ${shellQuote(command)}"
             usePassword -> "IFS= read -r pw && sudo -S -p '' -v <<< \"\$pw\" && sudo -n bash -c ${shellQuote(command)}; exit \$?"
             else -> "exec sudo -n bash -c ${shellQuote(command)}"
         }
@@ -448,8 +451,8 @@ internal class ManagedServerSSH private constructor(private val session: Session
 
 private fun rootCommand(command: String): String {
     val quoted = shellQuote(command)
-    return "if command -v sudo >/dev/null 2>&1; then sudo bash -c $quoted; " +
-        "elif [ \"\$(id -u)\" = \"0\" ]; then bash -c $quoted; " +
+    return "if [ \"\$(id -u)\" -eq 0 ]; then bash -c $quoted; " +
+        "elif command -v sudo >/dev/null 2>&1; then sudo bash -c $quoted; " +
         "else echo 'error: root privileges required and sudo not found'; exit 1; fi"
 }
 
@@ -620,7 +623,7 @@ internal suspend fun performMultiDeploy(
         onServerStarted(server.id)
         try {
             DeployManager.startDeploy()
-            val effectiveLogin = server.sshLogin.ifBlank { "root" }
+            val effectiveLogin = server.sshLogin.trim().ifBlank { "root" }
             val effectiveDtlsPort = if (server.manualPortsEnabled) server.dtlsPort.coerceIn(1, 65535) else 56000
             val sshAuth = buildSshAuth(
                 useKey = server.sshUseKey,
@@ -633,7 +636,7 @@ internal suspend fun performMultiDeploy(
                 context = context,
                 host = server.ip,
                 user = effectiveLogin,
-                port = server.sshPort.toIntOrNull() ?: 22,
+                port = server.sshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 22,
                 sshAuth = sshAuth,
                 mainPass = server.adminPassword,
                 adminId = "",

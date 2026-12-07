@@ -29,9 +29,12 @@ import kotlinx.coroutines.flow.collectLatest
 
 private const val TUNNEL_NOTIFICATION_CHANNEL_ID = NotificationHelper.TUNNEL_CHANNEL_ID
 private const val TUNNEL_NOTIFICATION_ID = 1
+private const val WAKELOCK_TIMEOUT_MS = 60 * 60 * 1000L
+private const val WAKELOCK_RENEW_INTERVAL_MS = 45 * 60 * 1000L
 
 class TunnelService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastWakeLockRenewMs = 0L
     private var wifiLock: WifiManager.WifiLock? = null
     private var updateJob: Job? = null
     private var lastNotificationText: String? = null
@@ -46,10 +49,13 @@ class TunnelService : Service() {
     private var wakeGraceUntilMs = 0L
     private var screenOffAtMs = 0L
     private var deviceWasInteractive = true
+    private val networkStateLock = Any()
     private val activeNetworks = mutableSetOf<Network>()
     private val networkFingerprints = mutableMapOf<Network, String>()
     private var lastUnderlyingFingerprint = ""
+    @Volatile
     private var isTunnelPaused = false
+    @Volatile
     private var recoveringFromNetworkLoss = false
     private var lastVpnReconnectAttemptMs = 0L
     private var wasOnWifi = false
@@ -82,11 +88,24 @@ class TunnelService : Service() {
                         SettingsStore.awaitMigrations(appContext)
                         val basePeer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() } ?: store.peer.first()
                         val manualPortsEnabled = store.manualPortsEnabled.first()
-                        val connectionMode = SettingsStore.CONNECTION_MODE_RAWTUN
+                        val storedMode = SettingsStore.normalizeConnectionMode(
+                            intent.getStringExtra("connection_mode")?.takeIf { it.isNotEmpty() }
+                                ?: store.connectionMode.first()
+                        )
+                        val connectionMode = if (storedMode == SettingsStore.CONNECTION_MODE_SOCKS) {
+                            SettingsStore.CONNECTION_MODE_SOCKS
+                        } else {
+                            SettingsStore.CONNECTION_MODE_RAWTUN
+                        }
+                        val noDtls = connectionMode != SettingsStore.CONNECTION_MODE_RAWTUN && store.noDtlsEnabled.first()
                         val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
                         val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
                         val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
-                        val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                        val peerWithPort = when {
+                            basePeer.isBlank() -> basePeer
+                            noDtls -> PeerAddress.withPort(basePeer, serverDirectPort)
+                            else -> PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                        }
                         val vkAnonPath = SettingsStore.normalizeVkAnonPath(
                             intent.getStringExtra("vk_anon_path")?.takeIf { it.isNotEmpty() }
                                 ?: store.vkAnonPath.first()
@@ -132,6 +151,7 @@ class TunnelService : Service() {
                             socksAuthEnabled = socksAuthEnabled,
                             socksUsername = socksUsername,
                             socksPassword = socksPassword,
+                            noDtls = noDtls,
                             nativeSrtp = store.nativeSrtpMode.first(),
                             turnTransport = store.turnTransport.first(),
                             turnHosts = store.turnHosts.first(),
@@ -185,10 +205,21 @@ class TunnelService : Service() {
                 SettingsStore.awaitMigrations(appContext)
                 val basePeer = store.peer.first()
                 val manualPortsEnabled = store.manualPortsEnabled.first()
+                val storedMode = SettingsStore.normalizeConnectionMode(store.connectionMode.first())
+                val connectionMode = if (storedMode == SettingsStore.CONNECTION_MODE_SOCKS) {
+                    SettingsStore.CONNECTION_MODE_SOCKS
+                } else {
+                    SettingsStore.CONNECTION_MODE_RAWTUN
+                }
+                val noDtls = connectionMode != SettingsStore.CONNECTION_MODE_RAWTUN && store.noDtlsEnabled.first()
                 val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
                 val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
                 val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
-                val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                val peerWithPort = when {
+                    basePeer.isBlank() -> basePeer
+                    noDtls -> PeerAddress.withPort(basePeer, serverDirectPort)
+                    else -> PeerAddress.ensurePort(basePeer, serverDtlsPort)
+                }
                 val params = TunnelParams(
                     peer = peerWithPort,
                     profileId = store.currentProfileId.first(),
@@ -204,11 +235,12 @@ class TunnelService : Service() {
                     vkAnonPath = SettingsStore.normalizeVkAnonPath(store.vkAnonPath.first()),
                     goDnsArg = store.resolveGoDnsArg(),
                     obfsMode = SettingsStore.normalizeObfsMode(store.obfsMode.first()),
-                    connectionMode = SettingsStore.CONNECTION_MODE_RAWTUN,
+                    connectionMode = connectionMode,
                     socksPort = SettingsStore.normalizeSocksPort(store.socksPort.first()),
                     socksAuthEnabled = store.socksAuthEnabled.first(),
                     socksUsername = store.socksUsername.first(),
                     socksPassword = store.socksPassword.first(),
+                    noDtls = noDtls,
                     nativeSrtp = store.nativeSrtpMode.first(),
                     turnTransport = store.turnTransport.first(),
                     turnHosts = store.turnHosts.first(),
@@ -236,6 +268,8 @@ class TunnelService : Service() {
     }
 
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false) {
+        isTunnelPaused = false
+        recoveringFromNetworkLoss = false
         // Учитываем и невалидированный Wi‑Fi: иначе через секунду VALIDATED
         // выглядит как «переход на Wi‑Fi» и стоп по опции убивает ручной старт.
         wasOnWifi = isUnderlyingWifiActive() || isUnderlyingWifiPresent()
@@ -279,6 +313,10 @@ class TunnelService : Service() {
     }
 
     private fun stopTunnel() {
+        isTunnelPaused = false
+        recoveringFromNetworkLoss = false
+        networkRecoveryJob?.cancel()
+        wakeRecoveryJob?.cancel()
         updateJob?.cancel()
 
         // Уничтожаем текущий WebView (если капча решается) и чистим контекст
@@ -307,13 +345,19 @@ class TunnelService : Service() {
 
     private fun setupNetworkCallback() {
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        activeNetworks.clear()
+        synchronized(networkStateLock) {
+            activeNetworks.clear()
+            networkFingerprints.clear()
+        }
         
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
-                val wasEmpty = activeNetworks.isEmpty()
-                activeNetworks.add(network)
+                val wasEmpty = synchronized(networkStateLock) {
+                    val empty = activeNetworks.isEmpty()
+                    activeNetworks.add(network)
+                    empty
+                }
                 rememberNetworkFingerprint(network)
                 checkWifiStopOnTransition()
                 if (wasEmpty) {
@@ -333,10 +377,13 @@ class TunnelService : Service() {
 
             override fun onLost(network: Network) {
                 super.onLost(network)
-                activeNetworks.remove(network)
-                networkFingerprints.remove(network)
+                val isNowEmpty = synchronized(networkStateLock) {
+                    activeNetworks.remove(network)
+                    networkFingerprints.remove(network)
+                    activeNetworks.isEmpty()
+                }
                 checkWifiStopOnTransition()
-                if (activeNetworks.isEmpty() && TunnelManager.running.value && !isTunnelPaused) {
+                if (isNowEmpty && TunnelManager.running.value && !isTunnelPaused) {
                     isTunnelPaused = true
                     recoveringFromNetworkLoss = true
                     lastUnderlyingFingerprint = ""
@@ -350,8 +397,10 @@ class TunnelService : Service() {
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 super.onCapabilitiesChanged(network, networkCapabilities)
-                if (network !in activeNetworks) return
-                val prev = networkFingerprints[network]
+                val prev = synchronized(networkStateLock) {
+                    if (network !in activeNetworks) return
+                    networkFingerprints[network]
+                }
                 val next = rememberNetworkFingerprint(network)
                 checkWifiStopOnTransition()
                 if (prev != null && prev != next) {
@@ -361,7 +410,8 @@ class TunnelService : Service() {
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 super.onLinkPropertiesChanged(network, linkProperties)
-                if (network !in activeNetworks) return
+                val tracked = synchronized(networkStateLock) { network in activeNetworks }
+                if (!tracked) return
                 checkWifiStopOnTransition()
                 noteUnderlyingNetworkChange()
             }
@@ -384,7 +434,8 @@ class TunnelService : Service() {
      */
     private fun isUnderlyingWifiActive(): Boolean {
         val cm = connectivityManager ?: return false
-        return activeNetworks.any { network ->
+        val networks = synchronized(networkStateLock) { activeNetworks.toList() }
+        return networks.any { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@any false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -395,7 +446,8 @@ class TunnelService : Service() {
     /** Wi‑Fi уже всплыл, но ещё может быть без VALIDATED (момент перед стопом). */
     private fun isUnderlyingWifiPresent(): Boolean {
         val cm = connectivityManager ?: return false
-        return activeNetworks.any { network ->
+        val networks = synchronized(networkStateLock) { activeNetworks.toList() }
+        return networks.any { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@any false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -418,13 +470,16 @@ class TunnelService : Service() {
         val cm = connectivityManager ?: return ""
         val caps = cm.getNetworkCapabilities(network) ?: return ""
         val fingerprint = networkCapabilityFingerprint(caps)
-        networkFingerprints[network] = fingerprint
+        synchronized(networkStateLock) {
+            networkFingerprints[network] = fingerprint
+        }
         return fingerprint
     }
 
     private fun activeUnderlyingFingerprint(): String {
         val cm = connectivityManager ?: return ""
-        return activeNetworks.mapNotNull { network ->
+        val networks = synchronized(networkStateLock) { activeNetworks.toList() }
+        return networks.mapNotNull { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return@mapNotNull null
             "$network:${networkCapabilityFingerprint(caps)}"
@@ -507,7 +562,8 @@ class TunnelService : Service() {
 
     private fun hasValidatedUnderlyingNetwork(): Boolean {
         val cm = connectivityManager ?: return false
-        return activeNetworks.any { network ->
+        val networks = synchronized(networkStateLock) { activeNetworks.toList() }
+        return networks.any { network ->
             cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         }
     }
@@ -587,15 +643,21 @@ class TunnelService : Service() {
 
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+        val existing = wakeLock
+        if (existing != null) {
+            runCatching { existing.acquire(WAKELOCK_TIMEOUT_MS) }
+            lastWakeLockRenewMs = System.currentTimeMillis()
+            return
+        }
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "mrtt:tunnel_cpu"
-        ).apply { 
+        ).apply {
             setReferenceCounted(false)
-            acquire() 
+            acquire(WAKELOCK_TIMEOUT_MS)
         }
+        lastWakeLockRenewMs = System.currentTimeMillis()
     }
 
     @Suppress("DEPRECATION")
@@ -665,6 +727,9 @@ class TunnelService : Service() {
                         // Туннель полностью остановлен (не на паузе) — убиваем сервис
                         stopSelf()
                         break
+                    }
+                    if (System.currentTimeMillis() - lastWakeLockRenewMs >= WAKELOCK_RENEW_INTERVAL_MS) {
+                        acquireWakeLock()
                     }
                     if (!isTunnelPaused && !TunnelManager.isReconnecting.value) {
                         updateNotification(buildTunnelNotificationText())

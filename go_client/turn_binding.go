@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -27,6 +28,14 @@ type turnBinding struct {
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
+
+	reqSlot chan struct{}
+
+	cacheMu    sync.RWMutex
+	cachedUser string
+	cachedPass string
+	cachedURLs []string
+	cachedExp  time.Time
 }
 
 var activeTurnBinding *turnBinding
@@ -88,7 +97,36 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 		client.Timeout = 90 * time.Second // the first request also waits for the DNS session
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, client: client, dns: dns}, nil
+	return &turnBinding{
+		provider: provider,
+		endpoint: endpoint,
+		grant:    grant,
+		peer:     peer,
+		client:   client,
+		dns:      dns,
+		reqSlot:  make(chan struct{}, 1),
+	}, nil
+}
+
+func (b *turnBinding) invalidate() {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.cachedUser = ""
+	b.cachedPass = ""
+	b.cachedURLs = nil
+	b.cachedExp = time.Time{}
+	b.cacheMu.Unlock()
+}
+
+func (b *turnBinding) cachedCredentials() (string, string, []string, bool) {
+	b.cacheMu.RLock()
+	defer b.cacheMu.RUnlock()
+	if b.cachedUser != "" && len(b.cachedURLs) > 0 && time.Now().Before(b.cachedExp) {
+		return b.cachedUser, b.cachedPass, cloneStringSlice(b.cachedURLs), true
+	}
+	return "", "", nil, false
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as
@@ -102,6 +140,20 @@ func (b *turnBinding) warmUp(ctx context.Context) error {
 }
 
 func (b *turnBinding) credentials(ctx context.Context) (string, string, []string, error) {
+	if u, p, urls, ok := b.cachedCredentials(); ok {
+		return u, p, urls, nil
+	}
+	if b.reqSlot != nil {
+		select {
+		case b.reqSlot <- struct{}{}:
+			defer func() { <-b.reqSlot }()
+		case <-ctx.Done():
+			return "", "", nil, ctx.Err()
+		}
+	}
+	if u, p, urls, ok := b.cachedCredentials(); ok {
+		return u, p, urls, nil
+	}
 	endpoint := b.endpoint
 	if b.dns != nil {
 		viaDNS, err := b.dns.start(ctx)
@@ -187,6 +239,12 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
+	b.cacheMu.Lock()
+	b.cachedUser = result.Username
+	b.cachedPass = result.Password
+	b.cachedURLs = cloneStringSlice(urls)
+	b.cachedExp = time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
+	b.cacheMu.Unlock()
 	return result.Username, result.Password, urls, nil
 }
 

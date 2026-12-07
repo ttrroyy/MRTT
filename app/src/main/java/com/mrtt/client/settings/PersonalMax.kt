@@ -1,8 +1,11 @@
 package com.mrtt.client
 
 import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,8 +30,17 @@ internal class PersonalMax(context: Context) {
         save(account)
     }
 
-    private fun load(): JSONObject? = values.getString("session", null)?.let {
-        JSONObject(checkNotNull(secrets.decrypt(it)) { "Привяжите MAX повторно" })
+    private fun load(): JSONObject? {
+        val encrypted = values.getString("session", null) ?: return null
+        val plain = secrets.decrypt(encrypted)
+        if (plain == null) {
+            Log.w(TAG, "Failed to decrypt PersonalMax session; ignoring stored session")
+            return null
+        }
+        return runCatching { JSONObject(plain) }.getOrElse { e ->
+            Log.w(TAG, "Failed to parse PersonalMax session JSON", e)
+            null
+        }
     }
 
     private fun save(account: JSONObject) {
@@ -158,13 +170,22 @@ internal class PersonalMax(context: Context) {
         }
     }
 
-    private fun <T> retry(block: () -> T): T {
-        repeat(2) { attempt -> runCatching(block).onSuccess { return it }; Thread.sleep(250L * (attempt + 1)) }
+    private suspend fun <T> retry(block: suspend () -> T): T {
+        repeat(2) { attempt ->
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                delay(250L * (attempt + 1))
+            }
+        }
         return block()
     }
 
     private class CallGone : Exception()
     companion object {
+        private const val TAG = "PersonalMax"
         const val TURN_KEY = "personal-max"
         private const val DESKTOP_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"

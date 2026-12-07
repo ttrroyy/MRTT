@@ -280,15 +280,26 @@ object BypassRoutes {
             val ips = values("ips")
             if (domains.isEmpty() && ips.isEmpty()) return@withContext null
             val dns = SettingsStore(context).resolveGoDnsArg()
-            val domainCidrs = domains.flatMap { host ->
-                resolveHosts(dns, listOf(host)).also {
-                    check(it.isNotEmpty()) { "App routing: не удалось разрешить домен $host" }
+            val unresolvedDomains = mutableListOf<String>()
+            val domainCidrs = domains.flatMap { rawHost ->
+                val host = normalizeRuleInput(rawHost).lowercase(Locale.US)
+                val lookup = if (host.startsWith("*.")) {
+                    val apex = host.removePrefix("*.")
+                    listOf(apex, "www.$apex")
+                } else {
+                    listOf(host)
+                }.filter { it.isNotBlank() }
+                val resolved = if (lookup.isEmpty()) emptySet() else resolveHosts(dns, lookup)
+                if (resolved.isEmpty()) {
+                    unresolvedDomains.add(rawHost)
+                    Log.w(TAG, "App routing: не удалось разрешить домен $rawHost")
                 }
+                resolved
             }
             val ipCidrs = ips.flatMap { rule ->
                 if ('-' in rule) {
-                    val start = requireNotNull(parseIpv4(rule.substringBefore('-')))
-                    val end = requireNotNull(parseIpv4(rule.substringAfter('-')))
+                    val start = requireNotNull(parseIpv4(rule.substringBefore('-').trim()))
+                    val end = requireNotNull(parseIpv4(rule.substringAfter('-').trim()))
                     require(start <= end)
                     rangeToCidrs(start, end)
                 } else {
@@ -302,17 +313,30 @@ object BypassRoutes {
             (if (domainsOnly) include else exclude).addAll(domainCidrs)
             (if (ipsOnly) include else exclude).addAll(ipCidrs)
             val allowed = if (domainsOnly || ipsOnly) {
-                var routes = mergeCidrs(include)
-                for (hole in exclude.distinct()) {
-                    routes = routes.flatMap { it.subtract(hole) }
-                    require(routes.size <= MAX_ALLOWED_PREFIXES) { "App routing: слишком много маршрутов" }
+                if (include.isEmpty()) {
+                    Log.w(
+                        TAG,
+                        "App routing: include пуст (domainsOnly=$domainsOnly, ipsOnly=$ipsOnly, unresolved=${unresolvedDomains.size})"
+                    )
+                    if (exclude.isEmpty()) return@withContext null
+                    complementCidrs(exclude)
+                } else {
+                    var routes = mergeCidrs(include)
+                    for (hole in exclude.distinct()) {
+                        routes = routes.flatMap { it.subtract(hole) }
+                        require(routes.size <= MAX_ALLOWED_PREFIXES) { "App routing: слишком много маршрутов" }
+                    }
+                    routes
                 }
-                routes
             } else {
                 complementCidrs(exclude)
             }
-            check(allowed.isNotEmpty() && allowed.size <= MAX_ALLOWED_PREFIXES) {
-                "App routing: нет допустимых маршрутов или превышен лимит"
+            if (allowed.isEmpty()) {
+                Log.w(TAG, "App routing: список маршрутов пуст после применения правил")
+                return@withContext null
+            }
+            check(allowed.size <= MAX_ALLOWED_PREFIXES) {
+                "App routing: превышен лимит маршрутов (${allowed.size} > $MAX_ALLOWED_PREFIXES)"
             }
             allowed.joinToString(", ")
         }

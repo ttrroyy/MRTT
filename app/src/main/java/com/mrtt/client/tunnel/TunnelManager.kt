@@ -142,6 +142,7 @@ object TunnelManager {
     val cooldownSeconds = MutableStateFlow(0)
     private var cooldownJob: Job? = null
     private var startJob: Job? = null
+    private var rawTunStartJob: Job? = null
     private var stopJob: Job? = null
     private var pipelineHideJob: Job? = null
     private var pipelineStepTimeoutJob: Job? = null
@@ -175,8 +176,6 @@ object TunnelManager {
                 isConnectionPipelineEnabled = SettingsStore(ctx).connectionPipelineEnabled.first()
                 if (!isConnectionPipelineEnabled) {
                     hideConnectionPipeline()
-                } else if (isConnecting.value && !running.value) {
-                    resetConnectionPipeline()
                 }
             }
         }
@@ -269,7 +268,7 @@ object TunnelManager {
         if (isError) {
             val list = logs.value
             if (list.none { it.key == key }) {
-                unreadErrorCount.value++
+                unreadErrorCount.update { it + 1 }
             }
         }
         logs.update { currentList ->
@@ -693,7 +692,20 @@ object TunnelManager {
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
                 }
 
-                process = pb.start()
+                val startedProcess = pb.start()
+                val cancelledDuringStart = synchronized(startGate) {
+                    if (!isActive || currentParams == null) {
+                        true
+                    } else {
+                        process = startedProcess
+                        false
+                    }
+                }
+                if (cancelledDuringStart) {
+                    runCatching { startedProcess.destroyForcibly() }
+                    abortStart(isSwitching, "Подключение прервано")
+                    return@launch
+                }
                 processStartedAtMs = System.currentTimeMillis()
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
                 wrapAuthTimeoutCount = 0
@@ -1221,12 +1233,17 @@ object TunnelManager {
                                 failConnectionPipeline(ConnectionStep.RAW)
                                 updateLog("rawtun_conf_error", "[RAW] Некорректный конфиг от сервера или нет контекста", 99, true)
                             } else {
-                                scope.launch(Dispatchers.Main) {
+                                rawTunStartJob?.cancel()
+                                rawTunStartJob = scope.launch(Dispatchers.Main) {
+                                    if (!running.value || process !== observedProcess) return@launch
                                     try {
-                                         RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, rawTunSockName, fields["ROUTING"].orEmpty())
+                                        RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, rawTunSockName, fields["ROUTING"].orEmpty())
+                                        if (!running.value || process !== observedProcess) return@launch
                                         markConnectionPipelineCompleted(ConnectionStep.RAW)
                                         finishConnectionPipeline()
                                         stats.value = "RAW $ip"
+                                    } catch (e: CancellationException) {
+                                        throw e
                                     } catch (e: Exception) {
                                         failConnectionPipeline(ConnectionStep.RAW)
                                         val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
@@ -1595,10 +1612,12 @@ object TunnelManager {
         val proc = process
         process = null
         if (proc == null) return
-        try {
-            proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (_: Exception) {
+        synchronized(goStdinLock) {
+            try {
+                proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            } catch (_: Exception) {
+            }
         }
         try {
             proc.waitFor(400, TimeUnit.MILLISECONDS)
@@ -1696,8 +1715,17 @@ object TunnelManager {
             }
         }
         saveRemainingTraffic()
-        startJob?.cancel()
-        startJob = null
+        val previousStartJob: Job?
+        val paramsSnapshot: TunnelParams?
+        synchronized(startGate) {
+            previousStartJob = startJob
+            startJob = null
+            paramsSnapshot = currentParams
+            currentParams = null
+        }
+        previousStartJob?.cancel()
+        rawTunStartJob?.cancel()
+        rawTunStartJob = null
         try {
             VkAuthWebViewManager.notifyCancelled()
         } catch (_: Exception) {
@@ -1723,13 +1751,13 @@ object TunnelManager {
         }
         ManlCaptchaWebViewManager.cancelCaptcha()
 
-        val paramsSnapshot = currentParams
-        currentParams = null
         stopJob = scope.launch(Dispatchers.IO) {
+            runCatching { previousStartJob?.join() }
             runCatching { stopGoProcessGracefully() }
-            if (paramsSnapshot?.isRawTunMode == true) {
-                val ctx = lastContext?.get()
-                if (ctx != null) {
+            val ctx = lastContext?.get()
+            if (ctx != null) {
+                runCatching { File(ctx.filesDir, "vk_turn_creds.json").delete() }
+                if (paramsSnapshot?.isRawTunMode == true) {
                     runCatching { RawTunEngine.stop(ctx) }
                 }
             }
@@ -1842,7 +1870,8 @@ object TunnelManager {
      * Записывает результат решения капчи в stdin Go-процесса.
      */
     private fun writeCaptchaResult(result: String) {
-        if (!writeGoCommand("CAPTCHA_RESULT|$result")) {
+        val sanitized = result.replace("\r", "").replace("\n", "")
+        if (!writeGoCommand("CAPTCHA_RESULT|$sanitized")) {
             updateLog("captcha_write_err", "[КАПЧА] Ошибка записи в процесс", 200, true)
         }
     }
@@ -1851,9 +1880,10 @@ object TunnelManager {
     private fun writeGoCommand(command: String): Boolean {
         val proc = process
         if (proc == null || !proc.isAlive) return false
+        val sanitized = command.replace("\r", "").replace("\n", "")
         return synchronized(goStdinLock) {
             runCatching {
-                proc.outputStream.write("$command\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.write("$sanitized\n".toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
             }.isSuccess
         }
@@ -1895,23 +1925,22 @@ object TunnelManager {
     private fun writeTurnCreds(hash: String, creds: VkTurnCreds) {
         val proc = process
         if (proc == null || !proc.isAlive) return
-        try {
-            val line = VkAuthWebViewManager.encodeTurnCredsPayload(hash, creds)
-            proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (e: Exception) {
-            updateLog("vk_auth_write_err", "Ошибка записи TURN: ${e.message}", 200, true)
+        val safeHash = hash.replace("\r", "").replace("\n", "")
+        val payload = VkAuthWebViewManager.encodeTurnCredsPayload(safeHash, creds)
+            .replace("\r", "")
+            .replace("\n", "")
+        synchronized(goStdinLock) {
+            try {
+                proc.outputStream.write("$payload\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            } catch (e: Exception) {
+                updateLog("vk_auth_write_err", "Ошибка записи TURN: ${e.message}", 200, true)
+            }
         }
     }
 
     private fun writeTurnCredsError() {
-        val proc = process
-        if (proc == null || !proc.isAlive) return
-        try {
-            proc.outputStream.write("TURN_CREDS|error:cancelled\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (_: Exception) {
-        }
+        writeGoCommand("TURN_CREDS|error:cancelled")
     }
 
     fun clearLogs() {

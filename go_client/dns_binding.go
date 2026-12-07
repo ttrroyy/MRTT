@@ -143,11 +143,17 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	cmd := exec.Command(t.binary, "-json", configPath, "-resolvers", resolversPath)
 	cmd.Dir = dir
 	setChildDeathSignal(cmd)
-	output, _ := cmd.StdoutPipe()
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("MDTT stdout pipe: %w", err)
+	}
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("MDTT не запустился: %w", err)
 	}
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	endpoint := "https://" + address + "/api/turn-binding"
+	exited := make(chan struct{})
 	go func() {
 		scanner := bufio.NewScanner(output)
 		for scanner.Scan() {
@@ -155,10 +161,16 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 				log.Printf("[MDTT] %s", line)
 			}
 		}
-		cmd.Wait()
+		waitErr := cmd.Wait()
+		close(exited)
+		t.mu.Lock()
+		if t.endpoint == endpoint {
+			t.endpoint = ""
+		}
+		t.mu.Unlock()
+		log.Printf("[MDTT] Процесс MDTT завершился (%v), при следующем запросе будет перезапущен", waitErr)
 	}()
 
-	address := fmt.Sprintf("127.0.0.1:%d", port)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		conn, err := net.DialTimeout("tcp", address, time.Second)
@@ -167,12 +179,19 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 			break
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			cmd.Process.Kill()
+			_ = cmd.Process.Kill()
 			return "", errors.New("MDTT не поднялся: проверьте домен MDTT и его NS-запись")
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-exited:
+			return "", errors.New("MDTT завершился при запуске: проверьте домен MDTT и его NS-запись")
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+			return "", ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 	log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers))
-	t.endpoint = "https://" + address + "/api/turn-binding"
+	t.endpoint = endpoint
 	return t.endpoint, nil
 }

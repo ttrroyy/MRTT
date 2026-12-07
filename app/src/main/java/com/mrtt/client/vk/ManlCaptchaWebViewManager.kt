@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.http.SslError
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
@@ -102,6 +103,9 @@ object ManlCaptchaWebViewManager {
     }
 
     suspend fun solveCaptchaAsync(context: Context, redirectUri: String, sessionToken: String): String {
+        if (!CaptchaWebViewManager.isAllowedVkCaptchaUrl(redirectUri)) {
+            throw IllegalArgumentException("Недопустимый URL капчи")
+        }
         return captchaMutex.withLock {
             VkWebViewCookies.clearCaptchaCookies()
             isCaptchaPending = true
@@ -267,6 +271,10 @@ class ManlCaptchaActivity : ComponentActivity() {
         ManlCaptchaWebViewManager.activeActivity = this
         MainActivity.isForeground = true // Если появилось само окно капчи, мы тоже считаемся в фореграунде
         val redirectUri = intent.getStringExtra("redirectUri") ?: return finish()
+        if (!CaptchaWebViewManager.isAllowedVkCaptchaUrl(redirectUri)) {
+            ManlCaptchaWebViewManager.notifyResult(Result.failure(IllegalArgumentException("Недопустимый URL капчи")))
+            return finish()
+        }
 
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
@@ -337,6 +345,13 @@ class ManlCaptchaActivity : ComponentActivity() {
                                         view?.evaluateJavascript(interceptorJSCode, null)
                                         view?.evaluateJavascript(hideElementsJSCode, null)
                                         isLoading = false
+                                    }
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        handler?.cancel()
                                     }
                                 }
                                 webChromeClient = WebChromeClient()

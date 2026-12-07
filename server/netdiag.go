@@ -62,6 +62,7 @@ const (
 	diagJournalEvents = 64
 	diagJournalWindow = 15 * time.Minute
 	diagLogInterval   = time.Minute
+	diagMaxProbeLog   = 4096
 )
 
 var errDiagnosticProbe = errors.New("wrap: diagnostic probe answered")
@@ -368,12 +369,26 @@ func (s *diagState) noteAuthFailure(listener string, addr net.Addr) {
 	}
 }
 
+func (s *diagState) pruneProbeLogLocked(now time.Time) {
+	kept := s.probeLog[:0]
+	for _, at := range s.probeLog {
+		if now.Sub(at) <= diagJournalWindow {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) > diagMaxProbeLog {
+		kept = append(kept[:0], kept[len(kept)-diagMaxProbeLog:]...)
+	}
+	s.probeLog = kept
+}
+
 func (s *diagState) noteProbe(listener string, addr net.Addr, keyKind, status string, replyLen int) {
 	now := time.Now()
 	src := sourceIP(addr)
 	s.mu.Lock()
 	s.probes[status]++
 	s.probeLog = append(s.probeLog, now)
+	s.pruneProbeLogLocked(now)
 	s.addEventLocked(diagEvent{At: now, Listener: listener, Source: src,
 		Text: fmt.Sprintf("проба (%s): %s", keyKind, diagStatusText(status))})
 	s.mu.Unlock()
@@ -566,20 +581,8 @@ func (s *diagState) Report() string {
 		b.WriteString("Ключ диагностики: ❌ не загружен\n")
 	}
 
-	recent := 0
-	for _, at := range s.probeLog {
-		if now.Sub(at) <= diagJournalWindow {
-			recent++
-		}
-	}
-	// Срезаем старые отметки, чтобы probeLog не рос бесконечно.
-	kept := s.probeLog[:0]
-	for _, at := range s.probeLog {
-		if now.Sub(at) <= diagJournalWindow {
-			kept = append(kept, at)
-		}
-	}
-	s.probeLog = kept
+	s.pruneProbeLogLocked(now)
+	recent := len(s.probeLog)
 	fmt.Fprintf(&b, "\n*Пробы клиентов через VK:* %d\n", recent)
 	if recent == 0 {
 		b.WriteString("_нет — значит, ни один клиент не дошёл до сервера с проверкой_\n")

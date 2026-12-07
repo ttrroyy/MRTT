@@ -64,15 +64,14 @@ func passwordEntryHasDevice(entry *PasswordEntry, deviceID string) bool {
 
 func deviceOwnerIDLocked(deviceID string) (string, bool) {
 	dev := db.Devices[deviceID]
-	if dev == nil {
-		return "", true
-	}
 	owners := make(map[string]struct{}, 2)
-	if dev.OwnerID != "" {
-		owners[dev.OwnerID] = struct{}{}
-	}
-	if dev.RawOwnerID != "" {
-		owners[dev.RawOwnerID] = struct{}{}
+	if dev != nil {
+		if dev.OwnerID != "" {
+			owners[dev.OwnerID] = struct{}{}
+		}
+		if dev.RawOwnerID != "" {
+			owners[dev.RawOwnerID] = struct{}{}
+		}
 	}
 	for password, entry := range db.Passwords {
 		if passwordEntryHasDevice(entry, deviceID) {
@@ -89,10 +88,6 @@ func deviceOwnerIDLocked(deviceID string) (string, bool) {
 }
 
 func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *PasswordEntry) bool {
-	dev := db.Devices[deviceID]
-	if dev == nil {
-		return true
-	}
 	ownerID, consistent := deviceOwnerIDLocked(deviceID)
 	if !consistent {
 		return false
@@ -100,6 +95,10 @@ func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *P
 	requestedOwnerID := wrapKeyID(password)
 	if ownerID != "" {
 		return ownerID == requestedOwnerID
+	}
+	dev := db.Devices[deviceID]
+	if dev == nil {
+		return true
 	}
 	if !isMain && !passwordEntryHasDevice(entry, deviceID) {
 		return false

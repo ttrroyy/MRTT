@@ -332,7 +332,10 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 	header[3] = 1
 	copy(header[4:8], dst.Addr().AsSlice())
 	binary.BigEndian.PutUint16(header[8:10], dst.Port())
-	send := func(payload []byte) { upstream.Write(append(append([]byte(nil), header...), payload...)) }
+	send := func(payload []byte) error {
+		_, err := upstream.Write(append(append([]byte(nil), header...), payload...))
+		return err
+	}
 	alive := make(chan struct{}, 1)
 	touch := func() {
 		select {
@@ -340,17 +343,29 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		default:
 		}
 	}
-	stop := make(chan struct{})
-	defer close(stop)
+	done := make(chan struct{})
+	cancel := func() {
+		flow.once.Do(func() {
+			close(done)
+			upstream.Close()
+			reply.Close()
+			control.Close()
+		})
+	}
+	defer cancel()
 	go func() { // packets of the client that the kernel hands straight to the connected socket
 		buf := make([]byte, 65535)
 		for {
 			n, err := reply.Read(buf)
 			if err != nil {
+				cancel()
+				return
+			}
+			if err := send(buf[:n]); err != nil {
+				cancel()
 				return
 			}
 			touch()
-			send(buf[:n])
 		}
 	}()
 	go func() { // answers from the proxy back to the client
@@ -358,26 +373,41 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		for {
 			n, err := upstream.Read(buf)
 			if err != nil {
+				cancel()
 				return
 			}
 			if payload, ok := socksUDPPayload(buf[:n]); ok {
+				if _, err := reply.Write(payload); err != nil {
+					cancel()
+					return
+				}
 				touch()
-				reply.Write(payload)
 			}
 		}
 	}()
 	go func() { // the proxy closing the control connection ends the association
 		io.Copy(io.Discard, control)
-		upstream.Close()
+		cancel()
 	}()
 	idle := time.NewTimer(localProxyUDPIdle)
 	defer idle.Stop()
 	for {
 		select {
+		case <-done:
+			return
 		case packet := <-flow.in:
-			send(packet)
+			if err := send(packet); err != nil {
+				cancel()
+				return
+			}
 			touch()
 		case <-alive:
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
 			idle.Reset(localProxyUDPIdle)
 		case <-idle.C:
 			return

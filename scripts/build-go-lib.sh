@@ -33,7 +33,10 @@ case "$ABI" in
 esac
 
 if [[ -z "$NDK_DIR" && -f "$ROOT_DIR/local.properties" ]]; then
-  SDK_DIR="$(grep -E '^sdk\.dir=' "$ROOT_DIR/local.properties" | head -n1 | cut -d= -f2- || true)"
+  SDK_DIR="$(grep -E '^sdk\.dir=' "$ROOT_DIR/local.properties" | head -n1 | cut -d= -f2- | sed -e 's/\r$//' -e 's/\\:/:/g' -e 's/\\\\/\\/g' || true)"
+  if [[ "$HOST_TAG" == windows-x86_64 ]] && [[ -n "$SDK_DIR" ]] && command -v cygpath >/dev/null 2>&1; then
+    SDK_DIR="$(cygpath -u "$SDK_DIR")"
+  fi
   if [[ -n "$SDK_DIR" ]]; then
     NDK_DIR="$(find "$SDK_DIR/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n1 || true)"
   fi
@@ -68,7 +71,7 @@ echo "Building $ABI -> $OUT_DIR/libclient.so"
   cd "$GO_DIR"
   MSYS2_ARG_CONV_EXCL='*' GOOS=android GOARCH="$GOARCH" GOARM=7 CGO_ENABLED=1 \
     CC="'$CLANG' --target=${CLANG_PREFIX}${API_LEVEL}" \
-    go build -mod=readonly -trimpath -ldflags=-checklinkname=0 -o "$OUT_DIR/libclient.so" .
+    go build -mod=readonly -trimpath -ldflags='-s -w -checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384' -o "$OUT_DIR/libclient.so" .
 )
 
 echo "Done: $OUT_DIR/libclient.so"

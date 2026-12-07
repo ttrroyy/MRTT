@@ -1,6 +1,7 @@
 package com.mrtt.client
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -70,7 +71,7 @@ object HashCheckHelper {
         var currentSlot: Int? = null
         val timeoutMs = (hashes.size * 100_000L).coerceAtLeast(90_000L)
         var cleanedUp = false
-        val startedAutoWebView = !TunnelManager.running.value
+        val startedAutoWebView = !TunnelManager.running.value && !TunnelManager.isConnecting.value
 
         fun cleanup() {
             if (cleanedUp) return
@@ -79,7 +80,7 @@ object HashCheckHelper {
                 runCatching { process.destroyForcibly() }
             }
             ManlCaptchaWebViewManager.cancelCaptcha()
-            if (startedAutoWebView && !TunnelManager.running.value) {
+            if (startedAutoWebView && !TunnelManager.running.value && !TunnelManager.isConnecting.value) {
                 CaptchaWebViewManager.onTunnelStop()
             }
         }
@@ -158,6 +159,7 @@ object HashCheckHelper {
                                     )
                                 }
                             }.getOrElse { err ->
+                                if (err is CancellationException) throw err
                                 "error:${err.message ?: "captcha failed"}"
                             }
 
@@ -188,6 +190,9 @@ object HashCheckHelper {
             }
 
             process.waitFor()
+        } catch (e: CancellationException) {
+            cleanup()
+            throw e
         } catch (_: Exception) {
             cleanup()
         } finally {

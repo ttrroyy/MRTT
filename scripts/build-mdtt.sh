@@ -16,6 +16,7 @@ for arch in amd64 arm64 arm; do
 done
 
 # Android runs plain static Linux binaries as the app's child process; no NDK needed.
+# On linux/arm64, Go's internal linker (CGO_ENABLED=0) emits PT_LOAD p_align=0x10000 (64 KB >= 16 KB).
 read -r -a target_abis <<< "${TARGET_ABIS:-arm64-v8a armeabi-v7a x86_64}"
 for abi in "${target_abis[@]}"; do
   case "$abi" in

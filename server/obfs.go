@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -318,10 +317,12 @@ type wrapPacketConn struct {
 	inner     net.PacketConn
 	keys      *wrapKeyStore
 	listener  string // dtls / direct / raw — см. listenWrapped
+	mu        sync.RWMutex
 	key       []byte
 	keyID     string
 	bindingID string
 	selected  int32
+	closed    bool
 	authLog   int32
 	obfsCfg   *ObfsConfig
 	obfsWrite *ObfsState
@@ -371,7 +372,20 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	raw := buf[:n]
 
-	if atomic.LoadInt32(&c.selected) == 0 {
+	c.mu.RLock()
+	closed := c.closed
+	selected := c.selected != 0
+	var m int
+	var uErr error
+	if !closed && selected {
+		m, uErr = obfsUnwrapPacket(c.key, raw, p)
+	}
+	c.mu.RUnlock()
+	if closed {
+		return 0, addr, net.ErrClosed
+	}
+
+	if !selected {
 		key, keyID, m, uErr := c.keys.Unwrap(raw, p)
 		if uErr != nil {
 			// Проба ключом диагностики сервера (см. netdiag.go): отвечаем и
@@ -395,25 +409,43 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		cfg, cfgErr := NewObfsConfig("audio")
 		if cfgErr != nil {
+			zeroBytes(key)
 			return 0, addr, fmt.Errorf("wrap: random config: %w", cfgErr)
 		}
 		writeState, stateErr := NewObfsState()
 		if stateErr != nil {
+			zeroBytes(key)
 			return 0, addr, fmt.Errorf("wrap: random state: %w", stateErr)
 		}
-		c.key = append([]byte(nil), key...) // Клонируем ключ в независимую память!
-		c.keyID = keyID
-		c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
-		wrapCredentialBindings.Store(c.bindingID, keyID)
-		c.obfsCfg = cfg
 		if len(raw) > 1 {
-			c.obfsCfg.PayloadType = raw[1] & 0x7F
-			if c.obfsCfg.PayloadType == 96 {
-				c.obfsCfg.PaddingMax = 60
+			cfg.PayloadType = raw[1] & 0x7F
+			if cfg.PayloadType == 96 {
+				cfg.PaddingMax = 60
 			}
 		}
-		c.obfsWrite = writeState
-		atomic.StoreInt32(&c.selected, 1)
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			zeroBytes(key)
+			return 0, addr, net.ErrClosed
+		}
+		if c.selected == 0 {
+			c.key = append([]byte(nil), key...) // Клонируем ключ в независимую память!
+			c.keyID = keyID
+			c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
+			if c.bindingID != "" {
+				wrapCredentialBindings.Store(c.bindingID, keyID)
+			}
+			c.obfsCfg = cfg
+			c.obfsWrite = writeState
+			c.selected = 1
+		} else if c.keyID != keyID {
+			c.mu.Unlock()
+			zeroBytes(key)
+			return 0, addr, errors.New("wrap: credential mismatch")
+		}
+		c.mu.Unlock()
+		zeroBytes(key)
 		if !c.replay.accept(raw) {
 			return 0, addr, errors.New("wrap: replay")
 		}
@@ -423,41 +455,9 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		return m, addr, nil
 	}
 
-	m, uErr := obfsUnwrapPacket(c.key, raw, p)
 	if uErr != nil {
-		// Если расшифровка старым ключом провалилась — возможно, пароль обновился!
-		// Пробуем пере-верифицировать пакет по всем активным ключам
-		key, keyID, m2, uErr2 := c.keys.Unwrap(raw, p)
-		if uErr2 == nil {
-			if !bytes.Equal(key, c.key) {
-				c.replay = replayWindow{}
-			}
-			if !c.replay.accept(raw) {
-				return 0, addr, errors.New("wrap: replay")
-			}
-			cfg, cfgErr := NewObfsConfig("audio")
-			if cfgErr != nil {
-				return 0, addr, fmt.Errorf("wrap: random config: %w", cfgErr)
-			}
-			writeState, stateErr := NewObfsState()
-			if stateErr != nil {
-				return 0, addr, fmt.Errorf("wrap: random state: %w", stateErr)
-			}
-			c.key = append([]byte(nil), key...) // На лету обновляем ключ сессии!
-			c.keyID = keyID
-			c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
-			wrapCredentialBindings.Store(c.bindingID, keyID)
-			c.obfsCfg = cfg
-			if len(raw) > 1 {
-				c.obfsCfg.PayloadType = raw[1] & 0x7F
-				if c.obfsCfg.PayloadType == 96 {
-					c.obfsCfg.PaddingMax = 60
-				}
-			}
-			c.obfsWrite = writeState
-			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
-			return m2, addr, nil
-		}
+		// Сессия уже привязана к конкретному ключу/учётным данным; не переключаем
+		// её молча на другой пароль без повторной авторизации.
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
 	if !c.replay.accept(raw) {
@@ -467,10 +467,20 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if atomic.LoadInt32(&c.selected) == 0 || len(c.key) != wrapKeyLen {
+	bufPtr := wrapReadBufPool.Get().(*[]byte)
+	defer wrapReadBufPool.Put(bufPtr)
+
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return 0, net.ErrClosed
+	}
+	if c.selected == 0 || len(c.key) != wrapKeyLen {
+		c.mu.RUnlock()
 		return 0, errors.New("wrap: key not selected")
 	}
 	if c.obfsCfg == nil || c.obfsWrite == nil {
+		c.mu.RUnlock()
 		cfg, cfgErr := NewObfsConfig("audio")
 		if cfgErr != nil {
 			return 0, fmt.Errorf("wrap: random config: %w", cfgErr)
@@ -479,12 +489,33 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		if stateErr != nil {
 			return 0, fmt.Errorf("wrap: random state: %w", stateErr)
 		}
-		c.obfsCfg = cfg
-		c.obfsWrite = writeState
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		if c.selected == 0 || len(c.key) != wrapKeyLen {
+			c.mu.Unlock()
+			return 0, errors.New("wrap: key not selected")
+		}
+		if c.obfsCfg == nil {
+			c.obfsCfg = cfg
+		}
+		if c.obfsWrite == nil {
+			c.obfsWrite = writeState
+		}
+		wrapped, wErr := obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+		c.mu.Unlock()
+		if wErr != nil {
+			return 0, fmt.Errorf("obfs wrap: %w", wErr)
+		}
+		if _, err := c.inner.WriteTo(wrapped, addr); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
-	bufPtr := wrapReadBufPool.Get().(*[]byte)
-	defer wrapReadBufPool.Put(bufPtr)
 	wrapped, wErr := obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+	c.mu.RUnlock()
 	if wErr != nil {
 		return 0, fmt.Errorf("obfs wrap: %w", wErr)
 	}
@@ -495,11 +526,18 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *wrapPacketConn) Close() error {
-	if c.bindingID != "" {
-		wrapCredentialBindings.Delete(c.bindingID)
-	}
+	c.mu.Lock()
+	c.closed = true
+	bindingID := c.bindingID
+	c.bindingID = ""
 	evikey := c.key
 	c.key = nil
+	c.keyID = ""
+	c.selected = 0
+	c.mu.Unlock()
+	if bindingID != "" {
+		wrapCredentialBindings.Delete(bindingID)
+	}
 	zeroBytes(evikey)
 	return c.inner.Close()
 }

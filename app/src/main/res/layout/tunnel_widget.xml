@@ -14,7 +14,7 @@
         android:layout_height="10dp"
         android:layout_marginEnd="10dp"
         android:src="@drawable/widget_dot_gray"
-        android:contentDescription="Status Dot" />
+        android:contentDescription="@string/widget_status_dot_desc" />
 
     <!-- Connection Info (Status & Speed) -->
     <LinearLayout
@@ -27,7 +27,7 @@
             android:id="@+id/widget_status_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="MRTT: Отключён"
+            android:text="@string/widget_status_disconnected"
             android:textColor="#FFFFFF"
             android:textSize="14sp"
             android:textStyle="bold" />
@@ -37,7 +37,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="3dp"
-            android:text="Нажмите для подключения"
+            android:text="@string/widget_tap_to_connect"
             android:textColor="#B3FFFFFF"
             android:textSize="11sp" />
     </LinearLayout>
@@ -45,12 +45,12 @@
     <!-- Connect/Disconnect Action Button -->
     <ImageView
         android:id="@+id/widget_toggle_button"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
-        android:padding="10dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:padding="12dp"
         android:background="?android:attr/selectableItemBackgroundBorderless"
         android:src="@android:drawable/ic_media_play"
         android:tint="#3DDC84"
-        android:contentDescription="Connect Button" />
+        android:contentDescription="@string/widget_toggle_button_desc" />
 
 </LinearLayout>

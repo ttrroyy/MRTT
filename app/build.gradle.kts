@@ -1,5 +1,36 @@
+import java.io.File
 import java.util.Properties
 import org.gradle.api.tasks.Exec
+
+fun resolveBashExecutable(): String {
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    if (!os.contains("win")) return "bash"
+    val candidates = buildList {
+        System.getenv("MRTT_BASH")?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+        System.getenv("ProgramFiles")?.let {
+            add(File(it, "Git/bin/bash.exe"))
+            add(File(it, "Git/usr/bin/bash.exe"))
+        }
+        System.getenv("ProgramFiles(x86)")?.let {
+            add(File(it, "Git/bin/bash.exe"))
+        }
+        System.getenv("LOCALAPPDATA")?.let {
+            add(File(it, "Programs/Git/bin/bash.exe"))
+        }
+        System.getenv("PATH")
+            ?.split(File.pathSeparatorChar)
+            ?.filter { it.isNotBlank() }
+            ?.forEach { dir ->
+                val normalized = dir.lowercase().replace('/', '\\')
+                if (!normalized.endsWith("\\system32") && !normalized.contains("\\windowsapps")) {
+                    add(File(dir, "bash.exe"))
+                }
+            }
+    }
+    return candidates.firstOrNull { it.isFile }?.absolutePath ?: "bash"
+}
+
+val bashExecutable = resolveBashExecutable()
 
 plugins {
     id("com.android.application")
@@ -47,25 +78,19 @@ android {
     if (localPropertiesFile.exists()) {
         localProperties.load(localPropertiesFile.inputStream())
     }
+    val keyFile = localProperties.getProperty("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    val resolvedKeyFile = keyFile?.let { rootDir.resolve(it).normalize() }
 
     signingConfigs {
         create("release") {
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            if (keyFile != null) {
-                // Резолвим путь: если начинается с "..", берём от корня проекта
-                val resolvedFile = if (keyFile.startsWith("..")) {
-                    // ../release.keystore -> корень проекта / release.keystore
-                    file(rootDir.resolve(keyFile.substring(3)))
-                } else {
-                    file(keyFile)
-                }
-                if (resolvedFile.exists()) {
-                    storeFile = resolvedFile
+            if (resolvedKeyFile != null) {
+                if (resolvedKeyFile.exists()) {
+                    storeFile = resolvedKeyFile
                     storePassword = localProperties.getProperty("KEYSTORE_PASSWORD")
                     keyAlias = localProperties.getProperty("KEY_ALIAS")
                     keyPassword = localProperties.getProperty("KEY_PASSWORD")
                 } else {
-                    println("WARNING: Keystore file not found: $keyFile (resolved: ${resolvedFile.absolutePath})")
+                    println("WARNING: Keystore file not found: $keyFile (resolved: ${resolvedKeyFile.absolutePath})")
                 }
             }
             enableV1Signing = true
@@ -85,20 +110,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            val resolvedFile = if (keyFile != null && keyFile.startsWith("..")) {
-                file(rootDir.resolve(keyFile.substring(3)))
-            } else if (keyFile != null) {
-                file(keyFile)
-            } else null
-            
-            if (resolvedFile != null && resolvedFile.exists()) {
+            val previewSigning = providers.gradleProperty("mrttPreviewSigning").orNull == "true"
+            if (previewSigning) {
+                applicationIdSuffix = ".preview"
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (resolvedKeyFile != null && resolvedKeyFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
-                println("✅ Signing config applied: ${resolvedFile.absolutePath}")
-            } else {
-                if (providers.gradleProperty("mrttPreviewSigning").orNull == "true") {
-                    signingConfig = signingConfigs.getByName("debug")
-                }
+                println("✅ Signing config applied: ${resolvedKeyFile.absolutePath}")
             }
         }
     }
@@ -112,6 +130,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/INDEX.LIST"
             excludes += "/META-INF/DEPENDENCIES"
+            excludes += "DebugProbesKt.bin"
         }
     }
 
@@ -141,7 +160,7 @@ tasks.register<Exec>("buildNativeLibs") {
     group = "build"
     description = "Build Go client binaries for Android ABIs and copy them into app/src/main/jniLibs"
     workingDir = rootDir
-    commandLine("bash", "scripts/build-native-libs.sh")
+    commandLine(bashExecutable, "scripts/build-native-libs.sh")
     environment(
         "TARGET_ABIS",
         providers.gradleProperty("targetAbis").orNull?.replace(',', ' ')
@@ -179,7 +198,7 @@ tasks.register<Exec>("buildMdtt") {
     group = "build"
     description = "Build MDTT (libmdtt.so and server assets) for TURN over DNS"
     workingDir = rootDir
-    commandLine("bash", "scripts/build-mdtt.sh")
+    commandLine(bashExecutable, "scripts/build-mdtt.sh")
     environment(
         "TARGET_ABIS",
         providers.gradleProperty("targetAbis").orNull?.replace(',', ' ')

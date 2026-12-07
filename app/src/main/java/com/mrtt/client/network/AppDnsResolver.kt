@@ -28,6 +28,12 @@ object AppDnsResolver {
     private const val UDP_PROBE_TIMEOUT_MS = 600
     private const val UDP_PROBE_TTL_MS = 30_000L
 
+    private val dohClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .build()
+    }
+
     private val udpReachabilityCache =
         ConcurrentHashMap<String, Pair<Long, Boolean>>() // serverIp -> (checkedAtMs, reachable)
 
@@ -151,8 +157,7 @@ object AppDnsResolver {
         val txId = Random.nextInt(0, 0x10000)
         val query = buildDnsQuery(txId, hostname)
         val timeout = timeoutMs.coerceIn(500, 8000).toLong()
-        val client = OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        val client = dohClient.newBuilder()
             .connectTimeout(timeout, TimeUnit.MILLISECONDS)
             .readTimeout(timeout, TimeUnit.MILLISECONDS)
             .writeTimeout(timeout, TimeUnit.MILLISECONDS)
@@ -188,8 +193,17 @@ object AppDnsResolver {
     }
 
     private fun buildDnsQuery(txId: Int, hostname: String): ByteArray {
-        val labels = hostname.trimEnd('.').split('.')
-        val qnameSize = labels.sumOf { 1 + it.length } + 1
+        val trimmed = hostname.trim().trimEnd('.')
+        require(trimmed.isNotEmpty() && trimmed.toByteArray(Charsets.US_ASCII).size <= 253) {
+            "Invalid DNS hostname"
+        }
+        val labels = trimmed.split('.')
+        val encodedLabels = labels.map { label ->
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            require(bytes.size in 1..63) { "Invalid DNS label length: ${bytes.size}" }
+            bytes
+        }
+        val qnameSize = encodedLabels.sumOf { 1 + it.size } + 1
         val packet = ByteArray(12 + qnameSize + 4)
         packet[0] = ((txId shr 8) and 0xff).toByte()
         packet[1] = (txId and 0xff).toByte()
@@ -199,8 +213,7 @@ object AppDnsResolver {
         packet[5] = 0x01 // QDCOUNT=1
 
         var offset = 12
-        for (label in labels) {
-            val bytes = label.toByteArray(Charsets.US_ASCII)
+        for (bytes in encodedLabels) {
             packet[offset++] = bytes.size.toByte()
             System.arraycopy(bytes, 0, packet, offset, bytes.size)
             offset += bytes.size
