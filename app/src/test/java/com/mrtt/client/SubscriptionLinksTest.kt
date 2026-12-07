@@ -1,5 +1,8 @@
 package com.mrtt.client
 
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.Base64
 import javax.crypto.Cipher
@@ -33,5 +36,28 @@ class SubscriptionLinksTest {
             assertEquals("example", parsed.profiles[0].password)
         }
         assertNull(SubscriptionImport.parsePayload("vless://uuid@1.2.3.4:443#only-foreign"))
+    }
+
+    @Test
+    fun remoteSubscriptionIsFetchedAndUsesHeaderTitle() = runBlocking {
+        val mrtt = link("connect?v=2&host=vpn.example&peer=56800&password=example")
+        val body = Base64.getEncoder().encode("vless://skip\n$mrtt".toByteArray())
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/subscription/mrtt") { exchange ->
+            exchange.responseHeaders.add("Profile-Title", "base64:" +
+                Base64.getEncoder().encodeToString("Подписка панели".toByteArray()))
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/subscription/mrtt"
+            assertTrue(SubscriptionImport.isRemoteURL(url))
+            val parsed = SubscriptionImport.fetch(url).getOrThrow()
+            assertEquals("Подписка панели", parsed.subscriptionName)
+            assertEquals("vpn.example:56800", parsed.profiles.single().peer)
+        } finally {
+            server.stop(0)
+        }
     }
 }

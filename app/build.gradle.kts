@@ -23,8 +23,8 @@ android {
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 256
-        versionName = "1.7"
+        versionCode = 257
+        versionName = "1.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

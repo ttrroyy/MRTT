@@ -515,7 +515,9 @@ fun MainScreen(
                         5 -> SettingsTab(settingsStore, transportState.value)
                         1 -> ServersTab()
                         2 -> MrttProfiles(
-                            onOpened = { selectedTab = 5 },
+                            onOpened = { selectedTab = 0 },
+                            onTransport = { selectedTab = 5 },
+                            scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,
                             onFileHandled = { MainActivity.pendingFileUri.value = null },
                             requestImport = requestCreateProfile,

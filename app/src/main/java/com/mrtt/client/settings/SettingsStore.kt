@@ -726,6 +726,20 @@ class SettingsStore(context: Context) {
         }
     }
 
+    suspend fun clearCurrentProfile(id: String) {
+        dataStore.edit { prefs ->
+            if (prefs[CURRENT_PROFILE_ID] != id) return@edit
+            prefs.remove(CURRENT_PROFILE_ID)
+            prefs.remove(CURRENT_PROFILE_NAME)
+            prefs.remove(PEER)
+            prefs.remove(CONNECTION_PASSWORD)
+            prefs.remove(CONNECTION_PASSWORD_ENCRYPTED)
+            prefs.remove(DIAG_KEY_ENCRYPTED)
+            prefs.remove(PROFILE_GO_DNS)
+            prefs.remove(PROFILE_MDTT_DNS)
+        }
+    }
+
     suspend fun saveUpdateState(lastCheckAt: Long, latestVersion: String, error: String) {
         dataStore.edit { prefs ->
             prefs[UPDATE_LAST_CHECK_AT] = lastCheckAt

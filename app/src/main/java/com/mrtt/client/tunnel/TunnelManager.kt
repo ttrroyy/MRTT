@@ -1523,11 +1523,7 @@ object TunnelManager {
                     withContext(Dispatchers.IO) {
                         ensureTransportStopped(params.port)
                         if (params.isRawTunMode) {
-                            if (preserveVpn) {
-                                RawTunEngine.prepareForTransportRestart()
-                            } else {
-                                RawTunEngine.prepareForReconnect()
-                            }
+                            RawTunEngine.prepareForTransportRestart()
                         }
                     }
                     activeWorkers.value = 0

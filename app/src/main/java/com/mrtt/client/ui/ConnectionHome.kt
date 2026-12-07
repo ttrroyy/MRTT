@@ -51,9 +51,10 @@ internal fun ConnectionHome(
 ) {
     val context = LocalContext.current
     val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = null)
-    val profileName by settingsStore.currentProfileName.collectAsStateWithLifecycle(initialValue = "")
     val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = null)
-    val profileId = loadedProfileId.orEmpty()
+    val profilesStore = remember(context) { ProfilesStore(context) }
+    val profiles by profilesStore.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(initialValue = null)
+    val profile = profiles?.firstOrNull { it.id == loadedProfileId }
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val starting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
     val reconnecting by TunnelManager.isReconnecting.collectAsStateWithLifecycle()
@@ -78,7 +79,7 @@ internal fun ConnectionHome(
                 ConnectionOrb(running, busy, action, Modifier.size(orbSize)) {
                     when {
                         running || busy -> TunnelControl.stop(context)
-                        profileId.isBlank() || peer.isNullOrBlank() ->
+                        profile == null || peer.isNullOrBlank() ->
                             android.widget.Toast.makeText(context, "Сначала выберите профиль", android.widget.Toast.LENGTH_SHORT).show()
                         else -> MainActivity.currentActivity?.prepareVpnThen {
                             onConnectRequested()
@@ -106,13 +107,13 @@ internal fun ConnectionHome(
             }
         }
         val profileShape = RoundedCornerShape(24.dp)
-        val chosen = profileId.isNotBlank() && profileName.isNotBlank()
+        val loadingProfile = loadedProfileId == null || profiles == null
         Surface(onClick = openProfiles, modifier = Modifier.fillMaxWidth().mrttGlass(profileShape),
             shape = profileShape, color = Color.Transparent, contentColor = colors.onSurface) {
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-                Text(if (chosen) profileName else if (loadedProfileId == null) "" else "Профиль не выбран", style = MaterialTheme.typography.titleMedium,
+                Text(profile?.name ?: if (loadingProfile) "" else "Профиль не выбран", style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (chosen) peer.orEmpty() else if (loadedProfileId == null) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,
+                Text(profile?.peer ?: if (loadingProfile) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

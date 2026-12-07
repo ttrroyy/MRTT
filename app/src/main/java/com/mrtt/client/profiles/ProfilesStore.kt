@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -225,11 +226,16 @@ class ProfilesStore(context: Context) {
         if (trimmedUrl.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Укажите адрес подписки"))
 
         try {
+            subscriptions.first().firstOrNull { it.url == trimmedUrl }?.let {
+                refreshSubscription(it.id).getOrThrow()
+                return@withContext Result.success(getSubscriptionOnce(it.id) ?: it)
+            }
             val parsed = SubscriptionImport.fetch(trimmedUrl).getOrThrow()
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return@withContext Result.failure(IllegalArgumentException("В подписке не указано название"))
-            importProfilesToGroup(groupName, parsed.profiles, fromSubscription = true)
-            val groupId = findGroupByName(groupName)?.id ?: ""
+                ?: java.net.URI(trimmedUrl).host ?: "Подписка MRTT"
+            val groupId = UUID.randomUUID().toString()
+            saveGroup(ProfileGroup(groupId, groupName))
+            syncSubscriptionProfiles(groupId, parsed.profiles)
             val id = UUID.randomUUID().toString()
             val sub = ProfileSubscription(
                 id = id,
@@ -245,6 +251,8 @@ class ProfilesStore(context: Context) {
             )
             saveSubscription(sub)
             Result.success(sub)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -257,8 +265,9 @@ class ProfilesStore(context: Context) {
         try {
             val parsed = SubscriptionImport.fetch(sub.url).getOrThrow()
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() } ?: sub.name
-            importProfilesToGroup(groupName, parsed.profiles, fromSubscription = true)
-            val groupId = findGroupByName(groupName)?.id ?: sub.groupId
+            val groupId = sub.groupId.ifBlank { UUID.randomUUID().toString() }
+            saveGroup(ProfileGroup(groupId, groupName))
+            syncSubscriptionProfiles(groupId, parsed.profiles)
             saveSubscription(
                 sub.copy(
                     name = groupName,
@@ -272,6 +281,8 @@ class ProfilesStore(context: Context) {
                 )
             )
             Result.success(parsed.profiles.size)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             saveSubscription(
                 sub.copy(
@@ -281,6 +292,22 @@ class ProfilesStore(context: Context) {
             )
             Result.failure(e)
         }
+    }
+
+    private suspend fun syncSubscriptionProfiles(groupId: String, incoming: List<ConnectionProfile>) {
+        val remaining = profiles.first().filter { it.groupId == groupId }.toMutableList()
+        for (profile in incoming.distinctBy { it.peer to it.password }) {
+            val previous = remaining.firstOrNull { it.peer == profile.peer && it.password == profile.password }
+            remaining.remove(previous)
+            val id = previous?.id ?: profile.id
+            saveProfile(profile.copy(id = id, groupId = groupId, trafficMb = previous?.trafficMb ?: profile.trafficMb),
+                fromSubscriptionSync = true)
+            if (id == settings.currentProfileId.first() && !TunnelManager.running.value && !TunnelManager.isConnecting.value &&
+                !TunnelManager.isReconnecting.value) {
+                applyProfile(appContext, id)
+            }
+        }
+        remaining.forEach { deleteProfile(it.id) }
     }
 
     data class SubscriptionAutoRefreshResult(
@@ -422,6 +449,7 @@ class ProfilesStore(context: Context) {
             prefs.remove(mdttDnsKey(id))
             prefs.remove(bindingKey(id))
         }
+        settings.clearCurrentProfile(id)
     }
 
     suspend fun findGroupByName(name: String): ProfileGroup? {
@@ -434,11 +462,7 @@ class ProfilesStore(context: Context) {
         if (groupId.isBlank()) return@withContext
         val toDelete = profiles.first().filter { it.groupId == groupId }
         if (toDelete.isEmpty()) return@withContext
-        val currentId = settings.currentProfileId.first()
         toDelete.forEach { deleteProfile(it.id) }
-        if (toDelete.any { it.id == currentId }) {
-            settings.saveCurrentProfile("", "")
-        }
     }
 
     /** Существующая папка с тем же именем: профили в ней удаляются, затем импортируются новые. */

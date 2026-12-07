@@ -1,6 +1,8 @@
 package com.mrtt.client.ui
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -10,7 +12,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,6 +23,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -29,7 +35,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: () -> Unit,
+internal fun MrttProfiles(onOpened: () -> Unit, onTransport: () -> Unit, scanQr: () -> Unit,
+    link: String?, onLinkHandled: () -> Unit,
     file: Uri?, onFileHandled: () -> Unit, requestImport: Boolean, onImportHandled: () -> Unit) {
     val context = LocalContext.current
     val store = remember(context) { ProfilesStore(context) }
@@ -37,6 +44,7 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
     val loadedProfiles by store.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(null)
     val profiles = loadedProfiles.orEmpty()
     val groups by store.groups.collectAsStateWithLifecycle(emptyList())
+    val subscriptions by store.subscriptions.collectAsStateWithLifecycle(emptyList())
     val active by settings.currentProfileId.collectAsStateWithLifecycle("")
     val servers by remember(context) { ServersStore(context).servers }.collectAsStateWithLifecycle(emptyList())
     // Главный профиль — подключение с паролем владельца своего сервера.
@@ -51,35 +59,85 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
     val pings = remember { mutableStateMapOf<String, Long>() }
     var pinging by remember { mutableStateOf(false) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    var addMenu by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var edit by remember { mutableStateOf<ConnectionProfile?>(null) }
+    var creating by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<ConnectionProfile?>(null) }
     var sharing by remember { mutableStateOf<ConnectionProfile?>(null) }
+    val clipboard = LocalClipboardManager.current
+
+    suspend fun importText(raw: String) {
+        val text = raw.trim()
+        if (saving || text.isEmpty()) return
+        saving = true
+        try {
+            if (SubscriptionImport.isRemoteURL(text)) {
+                val subscription = store.addSubscription(text).getOrThrow()
+                input = ""
+                adding = false
+                snack.showSnackbar("Подписка добавлена: ${subscription.name}")
+                return
+            }
+            val imported = withContext(Dispatchers.IO) { SubscriptionImport.parsePayload(text) }
+                ?: kotlin.error("В переданных данных нет совместимых профилей MRTT.")
+            val group = if (text.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, true) || imported.profiles.size > 1)
+                store.resolveGroupIdForImport(imported.subscriptionName?.takeIf(String::isNotBlank) ?: "Подписка MRTT") else ""
+            imported.profiles.forEach { store.saveProfile(it.copy(groupId = group)) }
+            input = ""
+            adding = false
+            if (!running && !connecting && imported.profiles.size == 1) {
+                store.applyProfile(context, imported.profiles.first().id)
+                onOpened()
+            } else snack.showSnackbar("Добавлено профилей: ${imported.profiles.size}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Не удалось импортировать профиль."
+            adding = true
+        } finally {
+            saving = false
+        }
+    }
+
+    suspend fun importFile(uri: Uri) {
+        val text = withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                    val buffer = CharArray(4096)
+                    val result = StringBuilder()
+                    while (result.length <= 512_000) {
+                        val count = reader.read(buffer)
+                        if (count < 0) break
+                        result.append(buffer, 0, count)
+                    }
+                    result.toString().takeIf { it.length <= 512_000 }
+                }
+            }.getOrNull()
+        }
+        if (text.isNullOrBlank()) snack.showSnackbar("Не удалось прочитать конфиг.")
+        else importText(text)
+    }
+    val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch { importFile(uri) }
+    }
 
     LaunchedEffect(link, file, requestImport) {
         when {
-            link != null -> { input = link; adding = true; onLinkHandled() }
-            file != null -> {
-                input = withContext(Dispatchers.IO) { runCatching {
-                    context.contentResolver.openInputStream(file)?.bufferedReader()?.use { reader ->
-                        val buffer = CharArray(4096)
-                        val result = StringBuilder()
-                        while (result.length <= 512_000) {
-                            val n = reader.read(buffer)
-                            if (n < 0) break
-                            result.append(buffer, 0, n)
-                        }
-                        result.toString().takeIf { it.length <= 512_000 }
-                    }
-                }.getOrNull().orEmpty() }
-                if (input.isBlank()) error = "Не удалось прочитать конфиг."
-                adding = true
-                onFileHandled()
+            link != null -> {
+                input = link
+                onLinkHandled()
+                scope.launch { importText(link) }
             }
-            requestImport -> { adding = true; onImportHandled() }
+            file != null -> {
+                onFileHandled()
+                scope.launch { importFile(file) }
+            }
+            requestImport -> { addMenu = true; onImportHandled() }
         }
     }
 
@@ -94,6 +152,48 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
                 Column(Modifier.fillMaxWidth().then(panel).padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("Профили", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        IconButton(enabled = subscriptions.isNotEmpty() && !refreshing && !saving, onClick = {
+                            refreshing = true
+                            scope.launch {
+                                try {
+                                    val count = subscriptions.count { store.refreshSubscription(it.id).isSuccess }
+                                    snack.showSnackbar("Обновлено подписок: $count из ${subscriptions.size}")
+                                } finally { refreshing = false }
+                            }
+                        }) {
+                            if (refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Filled.Refresh, "Обновить все подписки")
+                        }
+                        Box {
+                            IconButton(enabled = !saving && !refreshing, onClick = { addMenu = true }) {
+                                Icon(Icons.Filled.Add, "Добавить профиль или подписку")
+                            }
+                            MrttMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                                DropdownMenuItem(text = { Text("Добавить из буфера") }, onClick = {
+                                    addMenu = false
+                                    input = clipboard.getText()?.text.orEmpty()
+                                    scope.launch {
+                                        if (input.isBlank()) snack.showSnackbar("В буфере обмена пусто")
+                                        else importText(input)
+                                    }
+                                })
+                                DropdownMenuItem(text = { Text("Ввести ссылку или конфиг") }, onClick = {
+                                    addMenu = false; error = ""; input = ""; adding = true
+                                })
+                                DropdownMenuItem(text = { Text("Создать вручную") }, onClick = {
+                                    addMenu = false
+                                    rename = false
+                                    creating = true
+                                    edit = ConnectionProfile(java.util.UUID.randomUUID().toString(), "", "", "", 9, 9000, "")
+                                })
+                                DropdownMenuItem(text = { Text("Сканировать QR-код") }, onClick = {
+                                    addMenu = false; scanQr()
+                                })
+                                DropdownMenuItem(text = { Text("Открыть файл") }, onClick = {
+                                    addMenu = false; openFile.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
+                                })
+                            }
+                        }
                         if (profiles.isNotEmpty()) TextButton(enabled = !pinging, onClick = {
                             val snapshot = profiles
                             scope.launch {
@@ -104,10 +204,8 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
                             }
                         }) { Text(if (pinging) "Пинг…" else "Пинг") }
                     }
-                    OutlinedButton(onClick = { adding = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = CircleShape) { Text("Добавить конфиг или подписку", maxLines = 1) }
                     if (loadedProfiles != null && profiles.isEmpty()) Text(
-                        "Добавьте конфиг mrtt:// или подписку mrttsub://: вставьте ссылку или отсканируйте QR. Конфиги и подписки своего сервера создаются в разделе «Серверы».",
+                        "Профилей пока нет. Нажмите +, чтобы добавить.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -119,14 +217,17 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 items(entries, key = { "profile:${it.id}" }) { profile ->
-                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, pings[profile.id], Modifier.background(listFill), onSelect = {
+                    fun openProfile(destination: () -> Unit) {
                         scope.launch {
-                            if (active == profile.id) onOpened()
+                            if (active == profile.id) destination()
                             else if (running || connecting) snack.showSnackbar("Отключитесь, чтобы сменить профиль")
-                            else { store.applyProfile(context, profile.id); onOpened() }
+                            else { store.applyProfile(context, profile.id); destination() }
                         }
-                    }, onShare = { sharing = profile }, onRename = { rename = true; edit = profile },
-                        onEdit = { rename = false; edit = profile }, onDelete = { deleting = profile })
+                    }
+                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, pings[profile.id], Modifier.background(listFill),
+                        onSelect = { openProfile(onOpened) }, onTransport = { openProfile(onTransport) },
+                        onShare = { sharing = profile }, onRename = { creating = false; rename = true; edit = profile },
+                        onEdit = { creating = false; rename = false; edit = profile }, onDelete = { deleting = profile })
                 }
             }
             if (profiles.isNotEmpty()) item(key = "profiles-bottom") {
@@ -141,36 +242,14 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
         title = { Text("Добавить профиль", fontWeight = FontWeight.Bold) }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(input, { input = it.take(512_000); error = "" }, Modifier.fillMaxWidth(),
-                    label = { Text("Конфиг mrtt:// или подписка mrttsub://", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    label = { Text("Конфиг или ссылка на подписку", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     minLines = 2, maxLines = 5, shape = MaterialTheme.shapes.small)
-                Text("QR-код можно отсканировать кнопкой в шапке приложения.", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (error.isNotBlank()) Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }, confirmButton = {
             Button(enabled = !saving && input.isNotBlank(), onClick = {
                 val text = input.trim()
-                scope.launch {
-                    saving = true
-                    try {
-                        val imported = withContext(Dispatchers.IO) { SubscriptionImport.parsePayload(text) }
-                        if (imported == null || imported.profiles.isEmpty()) {
-                            error = "Это не конфиг MRTT и не подписка."
-                        } else {
-                            val group = if (text.startsWith(LegacyMrttLink.SUBSCRIPTION_SCHEME, true) || imported.profiles.size > 1)
-                                store.resolveGroupIdForImport(imported.subscriptionName?.takeIf(String::isNotBlank) ?: "Подписка MRTT") else ""
-                            imported.profiles.forEach { store.saveProfile(it.copy(groupId = group)) }
-                            input = ""
-                            adding = false
-                            if (!running && !connecting && imported.profiles.size == 1) {
-                                store.applyProfile(context, imported.profiles.first().id)
-                                onOpened()
-                            } else snack.showSnackbar("Добавлено профилей: ${imported.profiles.size}")
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { error = "Не удалось сохранить профиль." }
-                    finally { saving = false }
-                }
+                scope.launch { importText(text) }
             }) { Text("Добавить") }
         }, dismissButton = { OutlinedButton(enabled = !saving, onClick = { adding = false; error = "" }) { Text("Отмена") } })
 
@@ -179,8 +258,14 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
         var peer by remember(profile.id) { mutableStateOf(profile.peer) }
         var password by remember(profile.id) { mutableStateOf(profile.password) }
         var canChangePeer by remember(profile.id) { mutableStateOf(false) }
-        LaunchedEffect(profile.id) { canChangePeer = !TurnBindings(context).hasBinding(profile.id, profile.peer) }
-        MrttDialog(onDismissRequest = { edit = null }, title = { Text(if (rename) "Переименовать" else "Данные профиля") }, text = {
+        LaunchedEffect(profile.id) { canChangePeer = creating || !TurnBindings(context).hasBinding(profile.id, profile.peer) }
+        MrttDialog(onDismissRequest = { edit = null }, title = {
+            Text(when {
+                creating -> "Создать профиль"
+                rename -> "Переименовать"
+                else -> "Данные профиля"
+            })
+        }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it.take(100) }, label = { Text("Название") }, singleLine = true, shape = CircleShape)
                 if (!rename) {
@@ -210,7 +295,7 @@ internal fun MrttProfiles(onOpened: () -> Unit, link: String?, onLinkHandled: ()
 }
 
 @Composable
-private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, ping: Long?, modifier: Modifier, onSelect: () -> Unit,
+private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, ping: Long?, modifier: Modifier, onSelect: () -> Unit, onTransport: () -> Unit,
     onShare: () -> Unit, onRename: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
@@ -236,5 +321,6 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: B
                 }
             }
         }
+        IconButton(onClick = onTransport) { Icon(Icons.Filled.ChevronRight, "Открыть транспорт профиля") }
     }
 }

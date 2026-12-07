@@ -123,18 +123,6 @@ object RawTunEngine {
         withContext(Dispatchers.IO) { stopLocked(context) }
     }
 
-    suspend fun prepareForReconnect() = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            running = false
-            reuseTunOnNextStart = false
-            activeIp = ""
-            activeDnsCsv = ""
-            activeMtu = 0
-            RawTunVpnService.instance?.closeTun()
-            diag("RAW TUN закрыт перед переподключением")
-        }
-    }
-
     suspend fun prepareForTransportRestart() = mutex.withLock {
         withContext(Dispatchers.IO) {
             running = false

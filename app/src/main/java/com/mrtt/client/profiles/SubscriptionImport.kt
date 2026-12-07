@@ -21,12 +21,15 @@ data class ParsedRemoteSubscription(
 )
 
 object SubscriptionImport {
+    internal fun isRemoteURL(text: String): Boolean = text.none(Char::isWhitespace) &&
+        (text.startsWith("http://", true) || text.startsWith("https://", true))
+
     private val mrttURI = Regex("""(?i)(?<![\w./:-])(?:mrttsub|mrtt)://[a-z0-9+/_-]+={0,2}(?=$|[\s"',;\]})<>])""")
 
     suspend fun fetch(url: String): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
         try {
             val trimmed = url.trim()
-            if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            if (!isRemoteURL(trimmed)) {
                 return@withContext Result.failure(IllegalArgumentException("Адрес подписки должен начинаться с http:// или https://"))
             }
             val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
@@ -36,17 +39,23 @@ object SubscriptionImport {
                 setRequestProperty("Accept", "application/json, text/plain, */*")
                 setRequestProperty("User-Agent", "MRTT-Subscription/1.1")
             }
-            val body = try {
+            val parsed = try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     return@withContext Result.failure(IllegalStateException("HTTP $code"))
                 }
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val result = parsePayload(body)
+                    ?: return@withContext Result.failure(IllegalArgumentException("В подписке нет совместимых профилей MRTT"))
+                val title = conn.getHeaderField("Profile-Title")?.let { header ->
+                    if (header.startsWith("base64:", ignoreCase = true)) {
+                        runCatching { Base64.getDecoder().decode(header.substring(7)).toString(Charsets.UTF_8) }.getOrNull()
+                    } else header
+                }?.trim()?.takeIf(String::isNotBlank)?.take(100)
+                result.copy(subscriptionName = title ?: result.subscriptionName)
             } finally {
                 conn.disconnect()
             }
-            val parsed = parsePayload(body)
-                ?: return@withContext Result.failure(IllegalArgumentException("В подписке нет совместимых профилей MRTT"))
             Result.success(parsed)
         } catch (e: CancellationException) {
             throw e

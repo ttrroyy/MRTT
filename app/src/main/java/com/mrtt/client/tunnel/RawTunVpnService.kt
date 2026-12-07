@@ -79,7 +79,7 @@ class RawTunVpnService : VpnService() {
         // корректно.
         diag("Builder.allowBypass() НЕ вызывается (полный туннель без обхода)")
 
-        val dnsServers = dnsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val dnsServers = dnsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() && ':' !in it }
         diag("DNS servers to add: $dnsServers")
         for (dnsServer in dnsServers) {
             runCatching {
@@ -98,7 +98,7 @@ class RawTunVpnService : VpnService() {
             require(mode == "" || mode == "only" || mode == "except") { "Некорректный режим App routing" }
             val packages = rule.optJSONArray("packages")
             val selected = if (packages == null) emptySet() else (0 until packages.length()).map(packages::getString).toSet()
-            val transport = setOf(packageName, "com.vkontakte.android", "com.vk.calls")
+            val transport = setOf(packageName)
             if (mode == "only") {
                 val installed = (selected - transport).filter(::isInstalled)
                 check(installed.isNotEmpty()) { "На устройстве нет приложений из списка App routing" }
@@ -115,7 +115,7 @@ class RawTunVpnService : VpnService() {
             BypassRoutes.noteAppliedAllowedIps(routes)
         }
 
-        closeTun()
+        val previousTun = tunFd
         diag("Calling Builder.establish()...")
         val pfd = try {
             builder.establish()
@@ -128,6 +128,7 @@ class RawTunVpnService : VpnService() {
             error("android: VpnService.Builder.establish() failed")
         }
         tunFd = pfd
+        runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
         return pfd
@@ -206,7 +207,7 @@ class RawTunVpnService : VpnService() {
     private fun applyAppFilters(builder: Builder) {
         if (FORCE_FULL_TUNNEL) {
             diag("FORCE_FULL_TUNNEL: игнорирую фильтр приложений — весь трафик через туннель")
-            val transport = setOf(packageName, "com.vkontakte.android", "com.vk.calls")
+            val transport = setOf(packageName)
             for (pkg in transport) {
                 if (isInstalled(pkg)) {
                     val r = runCatching { builder.addDisallowedApplication(pkg) }
@@ -223,11 +224,7 @@ class RawTunVpnService : VpnService() {
             saved to white
         }
         val userSelected = packages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        val transport = setOf(
-            packageName,
-            "com.vkontakte.android",
-            "com.vk.calls",
-        )
+        val transport = setOf(packageName)
         diag("App filters: isWhitelist=$isWhitelist userSelected=$userSelected transport=$transport")
 
         if (isWhitelist) {
