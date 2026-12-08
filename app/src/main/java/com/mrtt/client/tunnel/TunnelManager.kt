@@ -39,7 +39,7 @@ object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var process: Process? = null
+    @Volatile private var process: Process? = null
     private var readerJob: Job? = null
     private var watchdogJob: Job? = null
     private var detailedLogsJob: Job? = null
@@ -1601,13 +1601,11 @@ object TunnelManager {
     }
 
     private fun stopGoProcessGracefully() {
-        val proc = process
-        process = null
-        if (proc == null) return
-        try {
-            proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (_: Exception) {
+        val proc = synchronized(goStdinLock) {
+            val current = process ?: return
+            process = null
+            sendGoCommand(current, "STOP")
+            current
         }
         try {
             proc.waitFor(400, TimeUnit.MILLISECONDS)
@@ -1857,15 +1855,18 @@ object TunnelManager {
     }
 
     /** Одна строка-команда в stdin Go-процесса. false — процесса нет или запись не удалась. */
-    private fun writeGoCommand(command: String): Boolean {
-        val proc = process
-        if (proc == null || !proc.isAlive) return false
-        return synchronized(goStdinLock) {
-            runCatching {
-                proc.outputStream.write("$command\n".toByteArray(Charsets.UTF_8))
-                proc.outputStream.flush()
-            }.isSuccess
+    private fun writeGoCommand(command: String, expected: Process? = process): Boolean =
+        synchronized(goStdinLock) {
+            if (expected == null || process !== expected || !expected.isAlive) return@synchronized false
+            sendGoCommand(expected, command)
         }
+
+    private fun sendGoCommand(proc: Process, command: String): Boolean {
+        if ('\r' in command || '\n' in command) return false
+        return runCatching {
+            proc.outputStream.write("$command\n".toByteArray(Charsets.UTF_8))
+            proc.outputStream.flush()
+        }.isSuccess
     }
 
     /**
@@ -1879,9 +1880,10 @@ object TunnelManager {
     }
 
     private suspend fun handleVkAuthRequired(hash: String) {
+        val expected = process ?: return
         val ctx = lastContext?.get()
         if (ctx == null) {
-            writeTurnCredsError()
+            writeGoCommand("TURN_CREDS|error:cancelled", expected)
             return
         }
         updateLog("vk_auth_refresh", "[VK Auth] Обновление TURN для ${hash.take(8)}…", 5, false)
@@ -1889,37 +1891,17 @@ object TunnelManager {
             val result = if (hash.startsWith(PersonalMax.TURN_KEY)) runCatching { PersonalMax(ctx).credentials() }
                 else VkAuthWebViewManager.authenticate(ctx, hash)
             val creds = result.getOrElse {
-                writeTurnCredsError()
+                writeGoCommand("TURN_CREDS|error:cancelled", expected)
                 updateLog("vk_auth_refresh_fail", "[VK Auth] Ошибка: ${it.message}", 99, true)
                 return
             }
-            writeTurnCreds(hash, creds)
-            updateLog("vk_auth_refresh_ok", "[VK Auth] TURN обновлены", 5, false)
+            val payload = VkAuthWebViewManager.encodeTurnCredsPayload(hash, creds).trimEnd('\r', '\n')
+            if (writeGoCommand(payload, expected)) updateLog("vk_auth_refresh_ok", "[VK Auth] TURN обновлены", 5, false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            writeTurnCredsError()
+            writeGoCommand("TURN_CREDS|error:cancelled", expected)
             updateLog("vk_auth_refresh_fail", "VK auth: ${e.message}", 99, true)
-        }
-    }
-
-    private fun writeTurnCreds(hash: String, creds: VkTurnCreds) {
-        val proc = process
-        if (proc == null || !proc.isAlive) return
-        try {
-            val line = VkAuthWebViewManager.encodeTurnCredsPayload(hash, creds)
-            proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (e: Exception) {
-            updateLog("vk_auth_write_err", "Ошибка записи TURN: ${e.message}", 200, true)
-        }
-    }
-
-    private fun writeTurnCredsError() {
-        val proc = process
-        if (proc == null || !proc.isAlive) return
-        try {
-            proc.outputStream.write("TURN_CREDS|error:cancelled\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (_: Exception) {
         }
     }
 

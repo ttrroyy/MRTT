@@ -490,7 +490,7 @@ setup_docker_runtime() {
     local ipt=nft
     iptables -V 2>/dev/null | grep -q legacy && ipt=legacy
     install -d -m 0700 "$DOCKER_DIR"
-    install -m 0755 /usr/local/bin/mrtt-server "$DOCKER_DIR/mrtt-server"
+    install -m 0755 "$UPLOAD_DIR/mrtt-server" "$DOCKER_DIR/mrtt-server" || die "Не удалось подготовить бинарник Docker"
     cat > "$DOCKER_DIR/Dockerfile" << DOCKERFILE
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends iptables nftables iproute2 ca-certificates \\
@@ -498,8 +498,75 @@ RUN apt-get update && apt-get install -y --no-install-recommends iptables nftabl
 COPY mrtt-server /usr/local/bin/mrtt-server
 ENTRYPOINT ["/usr/local/bin/mrtt-server"]
 DOCKERFILE
-    timeout 900 docker build -q -t "$DOCKER_IMAGE" "$DOCKER_DIR" >>"$LOG_FILE" 2>&1 || die "Не удалось собрать образ Docker (см. $LOG_FILE)"
+    timeout 900 docker build -q -t "$DOCKER_IMAGE-next" "$DOCKER_DIR" >>"$LOG_FILE" 2>&1 || die "Не удалось собрать образ Docker (см. $LOG_FILE)"
     echo "✓ Образ $DOCKER_IMAGE собран"
+}
+
+upgrade_backup=""
+upgrade_docker_image=""
+upgrade_paths=(
+    /usr/local/bin/mrtt-server /etc/systemd/system/mrtt.service
+    "$MRTT_CONFIG_DIR/admin.token" "$MRTT_CONFIG_DIR/admin.crt"
+    "$MRTT_CONFIG_DIR/admin.key" "$MRTT_CONFIG_DIR/main.password"
+    "$MRTT_CONFIG_DIR/bot.token" /usr/local/bin/mdtt-server
+    /etc/systemd/system/mdtt.service /etc/mdtt
+)
+upgrade_started=0
+mdtt_was_active=0
+mdtt_was_enabled=0
+
+stage_current_upgrade() {
+    [ -f /usr/local/bin/mrtt-server ] && systemctl is-active --quiet mrtt || return 0
+    is_mrtt10_installed && return 0
+    upgrade_backup=$(mktemp -d "$UPLOAD_DIR/rollback.XXXXXXXX") || die "Не удалось создать резервную копию"
+    local path
+    for path in "${upgrade_paths[@]}"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            cp -a --parents -- "$path" "$upgrade_backup" || die "Резервная копия: $path"
+        fi
+    done
+    if command -v docker >/dev/null 2>&1; then
+        upgrade_docker_image=$(timeout 10 docker image inspect -f '{{.Id}}' "$DOCKER_IMAGE" 2>/dev/null || true)
+    fi
+    if systemctl is-active --quiet mdtt; then mdtt_was_active=1; fi
+    if systemctl is-enabled --quiet mdtt; then mdtt_was_enabled=1; fi
+}
+
+finish_install() {
+    local status=$? path restore_failed=0
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$upgrade_started" = 1 ]; then
+        log_warn "Восстанавливаю предыдущую установку MRTT"
+        systemctl stop mrtt mdtt 2>/dev/null || true
+        for path in "${upgrade_paths[@]}"; do
+            if [ -e "$upgrade_backup$path" ] || [ -L "$upgrade_backup$path" ]; then
+                if [ "$path" = /etc/mdtt ]; then
+                    rm -rf -- /etc/mdtt || restore_failed=1
+                fi
+                mkdir -p -- "$(dirname "$path")" || restore_failed=1
+                cp -a --remove-destination -- "$upgrade_backup$path" "$path" || restore_failed=1
+            elif [ "$path" != /etc/mdtt ]; then
+                rm -f -- "$path" || restore_failed=1
+            fi
+        done
+        if [ -n "$upgrade_docker_image" ]; then
+            docker tag "$upgrade_docker_image" "$DOCKER_IMAGE" || restore_failed=1
+        fi
+        systemctl daemon-reload || restore_failed=1
+        systemctl restart mrtt || restore_failed=1
+        if [ "$mdtt_was_enabled" = 1 ]; then systemctl enable mdtt || restore_failed=1; fi
+        if [ "$mdtt_was_active" = 1 ]; then systemctl restart mdtt || restore_failed=1; fi
+        if [ "$restore_failed" = 0 ]; then
+            log_info "Предыдущая служба MRTT запущена"
+        else
+            log_error "Автоматический откат неполный. Резервная копия: $upgrade_backup"
+        fi
+    fi
+    if [ "$restore_failed" = 0 ] && [ -n "$upgrade_backup" ]; then
+        rm -rf -- "$upgrade_backup"
+    fi
+    rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"
+    exit "$status"
 }
 
 # ─── Очистка прежней установки MRTT ──────────────────────────────────────────
@@ -635,18 +702,18 @@ setup_dns_tunnel() {
     echo "🌐 MDTT: ${DNS_TUNNEL_DOMAIN}"
     if [[ ! "$DNS_TUNNEL_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || [ ${#DNS_TUNNEL_DOMAIN} -gt 120 ]; then
         echo "MRTT_DNS_ERROR|Некорректный домен MDTT"
-        return 0
+        return 1
     fi
-    [ -f "$UPLOAD_DIR/mdtt-server" ] || { echo "MRTT_DNS_ERROR|Нет сервера MDTT в установке"; return 0; }
+    [ -f "$UPLOAD_DIR/mdtt-server" ] || { echo "MRTT_DNS_ERROR|Нет сервера MDTT в установке"; return 1; }
     local wan address
     wan=$(detect_wan_interface)
     address=$(ip -4 -o addr show dev "$wan" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-    [ -n "$address" ] || { echo "MRTT_DNS_ERROR|Не найден IPv4-адрес сервера"; return 0; }
+    [ -n "$address" ] || { echo "MRTT_DNS_ERROR|Не найден IPv4-адрес сервера"; return 1; }
     # Слушаем только внешний адрес: системный резолвер на 127.0.0.53 не трогаем.
     if ss -H -lnu "sport = :53" | awk '{print $4}' | grep -Eq "^(0\.0\.0\.0|\*|\[::\]|${address//./\.}):53$" &&
        ! systemctl is-active --quiet mdtt; then
         echo "MRTT_DNS_ERROR|Порт 53/udp на ${address} занят другим DNS-сервером"
-        return 0
+        return 1
     fi
     install -d -m 0700 /etc/mdtt
     install -m 0755 "$UPLOAD_DIR/mdtt-server" /usr/local/bin/mdtt-server
@@ -712,7 +779,7 @@ DNSSVC
     sleep 2
     if ! systemctl is-active --quiet mdtt; then
         echo "MRTT_DNS_ERROR|MDTT не запустился: $(journalctl -u mdtt -n 1 --no-pager -o cat 2>/dev/null | cut -c1-160)"
-        return 0
+        return 1
     fi
     (umask 077; printf '%s\n' "${retained[@]}" > /etc/mdtt/previous.new &&
         mv -fT -- /etc/mdtt/previous.new /etc/mdtt/previous &&
@@ -774,7 +841,7 @@ UMask=0077
 WantedBy=multi-user.target
 MRTTSVC
 
-    systemctl daemon-reload
+    systemctl daemon-reload || die "Не удалось загрузить mrtt.service"
     systemctl unmask mrtt >/dev/null 2>&1 || true
     systemctl enable mrtt >/dev/null 2>&1 || true
     echo "✓ Сервис mrtt.service создан и включён"
@@ -791,9 +858,22 @@ start_mrtt() {
 
     systemctl restart mrtt || die "Не удалось запустить mrtt.service"
 
-    sleep 2
-    local status
-    status=$(systemctl is-active mrtt 2>/dev/null) || status="${status:-unknown}"
+    local status="inactive" attempt expected actual
+    expected=$(openssl x509 -in "$MRTT_CONFIG_DIR/admin.crt" -noout -fingerprint -sha256) ||
+        die "Невозможно прочитать сертификат API"
+    for attempt in {1..15}; do
+        if systemctl is-active --quiet mrtt && ip link show "$MRTT_IFACE" >/dev/null 2>&1 &&
+           [ -n "$(ss -H -lnu "sport = :$DTLS_PORT")" ] &&
+           { [ -z "$RAW_PORT" ] || [ -n "$(ss -H -lnu "sport = :$RAW_PORT")" ]; }; then
+            actual=$(timeout 2 openssl s_client -connect "127.0.0.1:$ADMIN_PORT" </dev/null 2>/dev/null |
+                openssl x509 -noout -fingerprint -sha256 2>/dev/null) || actual=""
+            if [ "$actual" = "$expected" ]; then
+                status="active"
+                break
+            fi
+        fi
+        sleep 1
+    done
 
     prog 1.0 "Готово!"
 
@@ -802,7 +882,6 @@ start_mrtt() {
 
     if [ "$status" = "active" ]; then
         echo "✅ Деплой успешно завершён!"
-        echo "MRTT_DEPLOY_OK"
         echo "   NAT:  MASQUERADE (стандартный)"
         echo "   MRTT: порт ${DTLS_PORT}/udp, API: ${ADMIN_PORT}/tcp"
         echo "   SSH:  порт ${SSH_PORT}"
@@ -903,7 +982,7 @@ main() {
         uninstall|--uninstall|-u) do_uninstall; return ;;
     esac
     check_upload_directory
-    trap 'rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"' EXIT
+    trap finish_install EXIT
     validate_port "MRTT_DTLS_PORT" "$DTLS_PORT"
     validate_port "MRTT_SSH_PORT" "$SSH_PORT"
     validate_port "MRTT_ADMIN_PORT" "$ADMIN_PORT"
@@ -926,16 +1005,27 @@ main() {
     check_install_ports
     detect_firewall
 
+    chmod u+x -- "$UPLOAD_DIR/mrtt-server" || die "Не удалось подготовить новый бинарник"
+    if ! timeout 10 "$UPLOAD_DIR/mrtt-server" -h >>"$LOG_FILE" 2>&1; then
+        die "Новый бинарник не запускается на этом VPS"
+    fi
+    stage_current_upgrade
+    if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
+
+    if [ -n "$upgrade_backup" ]; then upgrade_started=1; fi
     mrtt_cleanup
     setup_sysctl
     setup_nat_and_firewall
     setup_mrtt_binary
-    [ "$USE_DOCKER" = 1 ] && setup_docker_runtime
+    if [ "$USE_DOCKER" = 1 ]; then
+        docker tag "$DOCKER_IMAGE-next" "$DOCKER_IMAGE" || die "Не удалось переключить Docker-образ"
+    fi
     setup_admin_tls
     setup_server_secrets
     setup_mrtt_service
-    setup_dns_tunnel
-    start_mrtt
+    start_mrtt || return 1
+    setup_dns_tunnel || return 1
+    echo "MRTT_DEPLOY_OK"
 }
 
 main "$@"

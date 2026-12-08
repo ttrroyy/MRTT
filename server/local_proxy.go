@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,29 +25,32 @@ import (
 )
 
 const (
-	localProxyPort    = 10666
-	localProxyMark    = "0x4d52"
-	localProxyTable   = "19794"
-	localProxyPref    = "9000"
-	localProxyChain   = "MRTT_LPROXY"
-	localProxyUDPIdle = 60 * time.Second
-	localProxyTCPMax  = 2048
-	localProxyUDPMax  = 2048
-	socksTimeout      = 5 * time.Second
+	localProxyPort         = 10666
+	localProxyMark         = "0x4d52"
+	localProxyTable        = "19794"
+	localProxyPref         = "10602"
+	localProxyProtocol     = "241"
+	localProxyChain        = "MRTT_LPROXY"
+	localProxyCascadeChain = "MRTT_LPROXY_CASCADE"
+	localProxyUDPIdle      = 60 * time.Second
+	localProxyTCPMax       = 2048
+	localProxyUDPMax       = 2048
+	socksTimeout           = 5 * time.Second
 )
 
 var localProxyBypass = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
 	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
 
 type localProxy struct {
-	mu      sync.Mutex
-	profile *localProxyProfile
-	err     string
-	started bool
-	tcp     chan struct{}
-	flows   map[string]*udpFlow
-	active  context.Context
-	cancel  context.CancelFunc
+	mu             sync.Mutex
+	profile        *localProxyProfile
+	err            string
+	started        bool
+	tcp            chan struct{}
+	flows          map[string]*udpFlow
+	active         context.Context
+	cancel         context.CancelFunc
+	cascadeSources []string
 }
 
 var localProxyRuntime = &localProxy{tcp: make(chan struct{}, localProxyTCPMax), flows: map[string]*udpFlow{}}
@@ -82,6 +86,21 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	if noNAT {
 		return errLocalProxyUnsupported
 	}
+	control, err := socksDial(profile)
+	if err != nil {
+		p.err = fmt.Sprintf("SOCKS5: не удалось подключиться или пройти авторизацию: %v", err)
+		return errors.New(p.err)
+	}
+	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	control.Close()
+	if err != nil {
+		p.err = fmt.Sprintf("SOCKS5: UDP ASSOCIATE: %v", err)
+		return errors.New(p.err)
+	}
+	if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
+		p.err = "SOCKS5: не выдан UDP-порт"
+		return errors.New(p.err)
+	}
 	if !p.started {
 		if err := p.listen(); err != nil {
 			p.err = err.Error()
@@ -90,7 +109,7 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 		p.started = true
 	}
 	if p.profile == nil {
-		if err := installLocalProxyRules(); err != nil {
+		if err := installLocalProxyRules(p.cascadeSources); err != nil {
 			p.err = err.Error()
 			removeLocalProxyRules()
 			return err
@@ -102,6 +121,37 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	p.profile = &copy
 	p.err = ""
 	log.Printf("[LPROXY] Трафик клиентов идёт через SOCKS5 127.0.0.1:%d (%s)", profile.Port, profile.Name)
+	return nil
+}
+
+func (p *localProxy) setCascadeSources(sources []string) error {
+	slices.Sort(sources)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if slices.Equal(p.cascadeSources, sources) {
+		return nil
+	}
+	if p.profile != nil {
+		if err := writeProxyCascadeSources(sources); err != nil {
+			return err
+		}
+	}
+	p.cascadeSources = sources
+	return nil
+}
+
+func writeProxyCascadeSources(sources []string) error {
+	var rules strings.Builder
+	fmt.Fprintf(&rules, "*mangle\n-F %s\n", localProxyCascadeChain)
+	for _, address := range sources {
+		fmt.Fprintf(&rules, "-A %s -s %s/32 -j ACCEPT\n", localProxyCascadeChain, address)
+	}
+	rules.WriteString("COMMIT\n")
+	cmd := exec.Command("iptables-restore", "-w", "--noflush")
+	cmd.Stdin = strings.NewReader(rules.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("не удалось обновить исключения каскада SOCKS5: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 
@@ -162,21 +212,42 @@ func removeLocalProxyRules() {
 	}
 	exec.Command("iptables", "-t", "mangle", "-F", localProxyChain).Run()
 	exec.Command("iptables", "-t", "mangle", "-X", localProxyChain).Run()
-	for i := 0; i < 5; i++ {
-		if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref).Run() != nil {
-			break
-		}
+	exec.Command("iptables", "-t", "mangle", "-F", localProxyCascadeChain).Run()
+	exec.Command("iptables", "-t", "mangle", "-X", localProxyCascadeChain).Run()
+	mark := localProxyMark + "/" + localProxyMark
+	// Remove the table route only if the owned rule was present.
+	if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref,
+		"fwmark", mark, "lookup", localProxyTable, "protocol", localProxyProtocol).Run() == nil {
+		exec.Command("ip", "-4", "route", "del", "local", "0.0.0.0/0", "dev", "lo",
+			"table", localProxyTable, "proto", localProxyProtocol).Run()
 	}
-	exec.Command("ip", "-4", "route", "flush", "table", localProxyTable).Run()
 }
 
-func installLocalProxyRules() error {
+func installLocalProxyRules(sources []string) error {
 	if !commandExists("iptables") {
 		return errors.New("локальный прокси: нужен iptables с модулем TPROXY")
 	}
 	removeLocalProxyRules()
+	routes, err := runCmd("ip", "-j", "-4", "route", "show", "table", localProxyTable)
+	if err != nil && !strings.Contains(routes, "FIB table does not exist") {
+		return fmt.Errorf("проверка таблицы SOCKS5: %w (%s)", err, routes)
+	}
+	if err == nil && routes != "[]" {
+		return fmt.Errorf("таблица маршрутизации SOCKS5 %s занята", localProxyTable)
+	}
+	legacyRules, err := runCmd("ip", "-N", "-4", "rule", "show", "pref", "9000")
+	if err != nil {
+		return fmt.Errorf("проверка старых правил SOCKS5: %w", err)
+	}
+	if strings.Contains(legacyRules, "fwmark "+localProxyMark) {
+		return errors.New("обнаружено старое правило SOCKS5 с приоритетом 9000")
+	}
 	port, mark := strconv.Itoa(localProxyPort), localProxyMark+"/"+localProxyMark
-	commands := [][]string{{"iptables", "-t", "mangle", "-N", localProxyChain}}
+	commands := [][]string{
+		{"iptables", "-t", "mangle", "-N", localProxyCascadeChain},
+		{"iptables", "-t", "mangle", "-N", localProxyChain},
+		{"iptables", "-t", "mangle", "-A", localProxyChain, "-j", localProxyCascadeChain},
+	}
 	for _, cidr := range localProxyBypass {
 		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})
 	}
@@ -185,15 +256,19 @@ func installLocalProxyRules() error {
 			"-j", "TPROXY", "--on-port", port, "--tproxy-mark", mark})
 	}
 	commands = append(commands,
-		[]string{"ip", "-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", localProxyTable},
-		[]string{"ip", "-4", "rule", "add", "pref", localProxyPref, "fwmark", mark, "lookup", localProxyTable},
-		[]string{"iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain})
+		[]string{"ip", "-4", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", localProxyTable, "proto", localProxyProtocol},
+		[]string{"ip", "-4", "rule", "add", "pref", localProxyPref, "fwmark", mark, "lookup", localProxyTable, "protocol", localProxyProtocol})
 	for _, args := range commands {
 		if err := runLocalProxyCommand(args...); err != nil {
+			exec.Command("ip", "-4", "route", "del", "local", "0.0.0.0/0", "dev", "lo",
+				"table", localProxyTable, "proto", localProxyProtocol).Run()
 			return fmt.Errorf("локальный прокси: %w", err)
 		}
 	}
-	return nil
+	if err := writeProxyCascadeSources(sources); err != nil {
+		return err
+	}
+	return runLocalProxyCommand("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain)
 }
 
 // fromClient: only the clients' raw subnet may use the interceptor (it listens on 0.0.0.0).

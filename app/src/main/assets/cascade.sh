@@ -12,18 +12,43 @@ fi
 action=$1 ingress=$2 egress=$3 table=$4 priority=$5 address=${6:-}
 chain=MRTTCASCADE
 
+valid_ipv4() {
+    local ip=$1 octet
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+        [[ $octet =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( octet <= 255 )) || return 1
+    done
+}
+
 # Fail closed if the exit vanishes. The rule and its blackhole survive
 # the exit client stopping; only remove restores normal forwarding.
 case "$action" in
     guard|up)
         existing=$(ip -4 rule show pref "$priority")
-        expected="${priority}: iif $ingress lookup $table"
-        # If the ingress is absent, iproute2 displays the rule as detached.
-        existing=${existing// \[detached\]/}
-        if [[ -n $existing && $(xargs <<< "$existing") != "$expected" &&
-              $(xargs <<< "$existing") != "${priority}: from all iif $ingress lookup $table" ]]; then
-            echo "Routing priority $priority is already in use" >&2
-            exit 1
+        if [[ -n $existing ]]; then
+            # If the ingress is absent, iproute2 displays the rule as detached.
+            clean=${existing// \[detached\]/}
+            read -r -a tokens <<< "$clean"
+            matched=0
+            rule_table=""
+            if [[ ${#tokens[@]} -eq 5 && ${tokens[0]} == "${priority}:" &&
+                  ${tokens[1]} == "iif" && ${tokens[2]} == "$ingress" && ${tokens[3]} == "lookup" ]]; then
+                rule_table=${tokens[4]}
+                matched=1
+            elif [[ ${#tokens[@]} -eq 7 && ${tokens[0]} == "${priority}:" &&
+                    ${tokens[1]} == "from" && ${tokens[2]} == "all" &&
+                    ${tokens[3]} == "iif" && ${tokens[4]} == "$ingress" && ${tokens[5]} == "lookup" ]]; then
+                rule_table=${tokens[6]}
+                matched=1
+            fi
+            if (( matched )) && [[ $rule_table != "$table" ]]; then
+                mapped=$(awk -v t="$table" -v n="$rule_table" '!/^[[:space:]]*#/ && $1 == t && $2 == n { print $1; exit }' /etc/iproute2/rt_tables /etc/iproute2/rt_tables.d/*.conf 2>/dev/null || true)
+                [[ $mapped == "$table" ]] || matched=0
+            fi
+            if (( ! matched )); then
+                echo "Routing priority $priority is already in use" >&2
+                exit 1
+            fi
         fi
         ip -4 route replace blackhole default metric 32767 table "$table"
         if [[ -z $existing ]]; then
@@ -34,14 +59,14 @@ case "$action" in
         fi
         # The exit accepts only the IPv4 address it assigned. The client keeps it off the
         # interface (it may equal a client of this server), so traffic is SNATed to it.
-        [[ $address =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
-            echo "The cascade exit address is missing" >&2
+        valid_ipv4 "$address" || {
+            echo "The cascade exit address is missing or invalid" >&2
             exit 1
         }
         iptables -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j MASQUERADE 2>/dev/null || true
         iptables -t nat -N "$chain" 2>/dev/null || true
         iptables -t nat -C POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain" 2>/dev/null ||
-            iptables -t nat -A POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain"
+            iptables -t nat -I POSTROUTING 1 -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain"
         iptables -t nat -F "$chain"
         iptables -t nat -A "$chain" -j SNAT --to-source "$address"
         sysctl -qw "net.ipv4.conf.$egress.rp_filter=2"

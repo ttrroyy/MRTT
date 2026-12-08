@@ -125,17 +125,30 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return nil, errors.New("dns: нет серверов")
 	}
 	var lastErr error
-	for _, i := range c.order(time.Now()) {
+	order := c.order(time.Now())
+	for position, i := range order {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		resp, err := c.exchangeFn(ctx, c.upstreams[i], query)
+		attemptCtx := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok && position+1 < len(order) {
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(order)-position))
+		}
+		resp, err := c.exchangeFn(attemptCtx, c.upstreams[i], query)
+		attemptExpired := attemptCtx.Err() != nil
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil {
 			err = validateDNSReply(query, resp)
 		}
 		if err != nil {
 			lastErr = err
-			c.markFailed(i, err)
+			if !attemptExpired {
+				c.markFailed(i, err)
+			}
 			continue
 		}
 		c.markOK(i)
@@ -230,7 +243,11 @@ func tcpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, err
 		return nil, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(dnsTCPTimeout))
+	deadline := time.Now().Add(dnsTCPTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(frameDNSForTCP(query)); err != nil {
 		return nil, err
 	}

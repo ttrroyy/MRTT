@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -139,6 +141,8 @@ func handleAdminRoutingRules(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	next := *db
+	next.RoutingRules = slices.Clone(db.RoutingRules)
 	if r.Method == http.MethodPost {
 		if !validName(in.Name) {
 			writeAdminError(w, http.StatusBadRequest, "нужно имя правила до 64 символов")
@@ -151,21 +155,23 @@ func handleAdminRoutingRules(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Name = strings.TrimSpace(in.Name)
 		if in.ID == "" {
-			if len(db.RoutingRules) >= 64 {
+			if len(next.RoutingRules) >= 64 {
 				writeAdminError(w, http.StatusConflict, "не больше 64 правил")
 				return
 			}
 			in.ID = newManageID()
-			db.RoutingRules = append(db.RoutingRules, in)
+			next.RoutingRules = append(next.RoutingRules, in)
 		} else if i := ruleIndexLocked(in.ID); i >= 0 {
-			db.RoutingRules[i] = in
+			next.RoutingRules[i] = in
 		} else {
 			writeAdminError(w, http.StatusNotFound, "правило не найдено")
 			return
 		}
-		saveDB()
+		if !saveManageChangeLocked(w, &next) {
+			return
+		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"rules": nonNil(db.RoutingRules)})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"rules": nonNil(next.RoutingRules)})
 }
 
 func handleAdminRoutingRuleDelete(w http.ResponseWriter, r *http.Request) {
@@ -175,16 +181,21 @@ func handleAdminRoutingRuleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	next := *db
+	next.RoutingRules = slices.Clone(db.RoutingRules)
+	next.Groups = slices.Clone(db.Groups)
 	if i := ruleIndexLocked(in.ID); i >= 0 {
-		db.RoutingRules = append(db.RoutingRules[:i], db.RoutingRules[i+1:]...)
-		for j := range db.Groups {
-			if db.Groups[j].RoutingRuleID == in.ID {
-				db.Groups[j].RoutingRuleID = ""
+		next.RoutingRules = append(next.RoutingRules[:i], next.RoutingRules[i+1:]...)
+		for j := range next.Groups {
+			if next.Groups[j].RoutingRuleID == in.ID {
+				next.Groups[j].RoutingRuleID = ""
 			}
 		}
-		saveDB()
+		if !saveManageChangeLocked(w, &next) {
+			return
+		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"rules": nonNil(db.RoutingRules)})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"rules": nonNil(next.RoutingRules)})
 }
 
 func ruleIndexLocked(id string) int {
@@ -220,6 +231,8 @@ func handleAdminGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	next := *db
+	next.Groups = slices.Clone(db.Groups)
 	if r.Method == http.MethodPost {
 		if !validName(in.Name) || (in.RoutingRuleID != "" && ruleIndexLocked(in.RoutingRuleID) < 0) {
 			writeAdminError(w, http.StatusBadRequest, "нужно имя группы и существующее правило")
@@ -227,21 +240,23 @@ func handleAdminGroups(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Name = strings.TrimSpace(in.Name)
 		if in.ID == "" {
-			if len(db.Groups) >= 64 {
+			if len(next.Groups) >= 64 {
 				writeAdminError(w, http.StatusConflict, "не больше 64 групп")
 				return
 			}
 			in.ID = newManageID()
-			db.Groups = append(db.Groups, in)
+			next.Groups = append(next.Groups, in)
 		} else if i := groupIndexLocked(in.ID); i >= 0 {
-			db.Groups[i] = in
+			next.Groups[i] = in
 		} else {
 			writeAdminError(w, http.StatusNotFound, "группа не найдена")
 			return
 		}
-		saveDB()
+		if !saveManageChangeLocked(w, &next) {
+			return
+		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"groups": nonNil(db.Groups)})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"groups": nonNil(next.Groups)})
 }
 
 func handleAdminGroupDelete(w http.ResponseWriter, r *http.Request) {
@@ -251,16 +266,23 @@ func handleAdminGroupDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	next := *db
+	next.Groups = slices.Clone(db.Groups)
+	next.Passwords = maps.Clone(db.Passwords)
 	if i := groupIndexLocked(in.ID); i >= 0 {
-		db.Groups = append(db.Groups[:i], db.Groups[i+1:]...)
-		for _, entry := range db.Passwords {
+		next.Groups = append(next.Groups[:i], next.Groups[i+1:]...)
+		for pass, entry := range db.Passwords {
 			if entry != nil && entry.GroupID == in.ID {
-				entry.GroupID = ""
+				copy := *entry
+				copy.GroupID = ""
+				next.Passwords[pass] = &copy
 			}
 		}
-		saveDB()
+		if !saveManageChangeLocked(w, &next) {
+			return
+		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"groups": nonNil(db.Groups)})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"groups": nonNil(next.Groups)})
 }
 
 // POST {passwords:[...], group_id} — move configs into a group ("" takes them out).
@@ -277,16 +299,22 @@ func handleAdminPasswordsGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	next := *db
+	next.Passwords = maps.Clone(db.Passwords)
 	if in.GroupID != "" && groupIndexLocked(in.GroupID) < 0 {
 		writeAdminError(w, http.StatusNotFound, "группа не найдена")
 		return
 	}
 	for _, pass := range in.Passwords {
 		if entry := db.Passwords[pass]; entry != nil {
-			entry.GroupID = in.GroupID
+			copy := *entry
+			copy.GroupID = in.GroupID
+			next.Passwords[pass] = &copy
 		}
 	}
-	saveDB()
+	if !saveManageChangeLocked(w, &next) {
+		return
+	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -304,12 +332,17 @@ func handleAdminResetTraffic(w http.ResponseWriter, r *http.Request) {
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	flushRawDeviceTrafficLocked()
+	next := *db
+	next.Passwords = maps.Clone(db.Passwords)
+	next.Devices = maps.Clone(db.Devices)
 	for _, pass := range in.Passwords {
 		if pass == "" {
 			pass = db.MainPassword
 		}
 		if entry := db.Passwords[pass]; entry != nil {
-			entry.DownBytes, entry.UpBytes = 0, 0
+			copy := *entry
+			copy.DownBytes, copy.UpBytes = 0, 0
+			next.Passwords[pass] = &copy
 		}
 		owner := wrapKeyID(pass)
 		for id, device := range db.Devices {
@@ -317,15 +350,57 @@ func handleAdminResetTraffic(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if claimed, valid := deviceOwnerIDLocked(id); valid && claimed == owner {
-				device.DownBytes, device.UpBytes = 0, 0
+				copy := *device
+				copy.DownBytes, copy.UpBytes = 0, 0
+				next.Devices[id] = &copy
 			}
 		}
 	}
-	if err := saveDB(); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+	if !saveManageChangeLocked(w, &next) {
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func saveManageChangeLocked(w http.ResponseWriter, next *Database) bool {
+	if err := saveDatabase(next); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return false
+	}
+	db = next
+	return true
+}
+
+func cloneProxyState() *localProxyState {
+	if db.LocalProxy == nil {
+		return &localProxyState{}
+	}
+	copy := *db.LocalProxy
+	copy.Profiles = slices.Clone(copy.Profiles)
+	return &copy
+}
+
+func commitProxyChangeLocked(w http.ResponseWriter, state *localProxyState) bool {
+	previous := db
+	next := *db
+	next.LocalProxy = state
+	if err := saveDatabase(&next); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return false
+	}
+	old, updated := previous.LocalProxy.active(), state.active()
+	if (old == nil) != (updated == nil) || old != nil && *old != *updated {
+		if err := localProxyRuntime.apply(updated); err != nil {
+			if rollbackErr := saveDatabase(previous); rollbackErr != nil {
+				writeAdminError(w, http.StatusInternalServerError, "proxy activation and database rollback failed")
+				return false
+			}
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+	}
+	db = &next
+	return true
 }
 
 type localProxyView struct {
@@ -365,17 +440,15 @@ func handleAdminLocalProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.Name = strings.TrimSpace(in.Name)
-		if db.LocalProxy == nil {
-			db.LocalProxy = &localProxyState{}
-		}
-		profiles := db.LocalProxy.Profiles
+		state := cloneProxyState()
+		profiles := state.Profiles
 		if in.ID == "" {
 			if len(profiles) >= 16 {
 				writeAdminError(w, http.StatusConflict, "не больше 16 профилей")
 				return
 			}
 			in.ID = newManageID()
-			db.LocalProxy.Profiles = append(profiles, in)
+			state.Profiles = append(profiles, in)
 		} else {
 			found := false
 			for i := range profiles {
@@ -388,9 +461,8 @@ func handleAdminLocalProxy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		saveDB()
-		if db.LocalProxy.ActiveProfileID == in.ID {
-			localProxyRuntime.apply(db.LocalProxy.active())
+		if !commitProxyChangeLocked(w, state) {
+			return
 		}
 	}
 	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
@@ -405,18 +477,20 @@ func handleAdminLocalProxyDelete(w http.ResponseWriter, r *http.Request) {
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	if db.LocalProxy != nil {
-		if db.LocalProxy.ActiveProfileID == in.ID {
-			db.LocalProxy.ActiveProfileID = ""
-			localProxyRuntime.apply(nil)
+		state := cloneProxyState()
+		if state.ActiveProfileID == in.ID {
+			state.ActiveProfileID = ""
 		}
-		kept := db.LocalProxy.Profiles[:0]
-		for _, p := range db.LocalProxy.Profiles {
+		kept := state.Profiles[:0]
+		for _, p := range state.Profiles {
 			if p.ID != in.ID {
 				kept = append(kept, p)
 			}
 		}
-		db.LocalProxy.Profiles = kept
-		saveDB()
+		state.Profiles = kept
+		if !commitProxyChangeLocked(w, state) {
+			return
+		}
 	}
 	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
 }
@@ -429,22 +503,15 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
-	if db.LocalProxy == nil {
-		db.LocalProxy = &localProxyState{}
-	}
-	previous := db.LocalProxy.ActiveProfileID
-	db.LocalProxy.ActiveProfileID = in.ID
-	if in.ID != "" && db.LocalProxy.active() == nil {
-		db.LocalProxy.ActiveProfileID = previous
+	state := cloneProxyState()
+	state.ActiveProfileID = in.ID
+	if in.ID != "" && state.active() == nil {
 		writeAdminError(w, http.StatusNotFound, "профиль не найден")
 		return
 	}
-	if err := localProxyRuntime.apply(db.LocalProxy.active()); err != nil {
-		db.LocalProxy.ActiveProfileID = previous
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
+	if !commitProxyChangeLocked(w, state) {
 		return
 	}
-	saveDB()
 	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
 }
 

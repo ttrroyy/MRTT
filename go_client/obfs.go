@@ -55,7 +55,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
+		w.highestTime = (uint64(1) << 32) | uint64(ts)
 		w.seen = make(map[[12]byte]uint64, 4096)
 		w.initialized = true
 	} else if w.ssrc != ssrc {

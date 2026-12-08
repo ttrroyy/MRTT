@@ -548,11 +548,15 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 	}
 
+	var fragmentedConfig string
 	if isGetConf {
 		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
 		if len(parts) == 3 && parts[2] == "app-routing2" {
 			if comment := routing.wireComment(); comment != "" {
 				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
+			}
+			if len(config) > 800 {
+				fragmentedConfig = config
 			}
 			if err := writeClientConfig(clientConn, config); err != nil {
 				return
@@ -591,6 +595,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	// в session.go), вместо того чтобы просто бесконечно перевзводить дедлайн.
 	const idleTimeout = 90 * time.Second
 	lastActivity := time.Now()
+	configRetries := 2
 	for {
 		select {
 		case <-ctx.Done():
@@ -619,6 +624,15 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		// что разбор по первому байту безопасен для любой длины.
 		if nn > 0 && (*b)[0] == 0xFF {
 			answerKeepalive(clientConn, nn) // keepalive
+			continue
+		}
+		if fragmentedConfig != "" && configRetries > 0 && string((*b)[:nn]) == "GETCONF_RAW_RETRY" {
+			configRetries--
+			_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if err := writeClientConfig(clientConn, fragmentedConfig); err != nil {
+				return
+			}
+			_ = clientConn.SetWriteDeadline(time.Time{})
 			continue
 		}
 		if strings.HasPrefix(string((*b)[:nn]), "DISCONNECT_RAW:") {

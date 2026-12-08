@@ -42,8 +42,9 @@ remove)
     systemctl disable --now "$unit" 2>/dev/null || true
     rm -f "/etc/systemd/system/$unit"
     systemctl daemon-reload
-    if [[ -n $table ]]; then
-        ip -4 route flush table "$table" 2>/dev/null || true
+    if [[ $table =~ ^2[0-9]{3}$ ]]; then
+        ip -4 route del default dev "$iface" metric 10 table "$table" 2>/dev/null || true
+        ip -4 route del blackhole default metric 32767 table "$table" 2>/dev/null || true
     fi
     iptables -t nat -D POSTROUTING -o "$iface" -m comment --comment "MRTT_EXIT_$id" -j "MRTTX$id" 2>/dev/null || true
     iptables -t nat -F "MRTTX$id" 2>/dev/null || true
@@ -74,7 +75,10 @@ table=$(table_of)
 if [[ -z $table ]]; then
     used=$(cat /etc/mrtt-exit/*/table 2>/dev/null || true)
     table=2001
-    while grep -qx "$table" <<< "$used"; do table=$((table + 1)); done
+    while grep -qx "$table" <<< "$used" || [[ -n $(ip -4 route show table "$table" 2>/dev/null || true) ]]; do
+        table=$((table + 1))
+        if (( table > 2999 )); then echo "error: no free cascade routing table" >&2; exit 1; fi
+    done
 fi
 install -d -m 0700 "$dir"
 mv -fT -- "$staging/client" "$dir/client"

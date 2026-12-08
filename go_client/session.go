@@ -136,7 +136,7 @@ func RunSession(
 	localPort string,
 	getConfig bool,
 	configCh chan<- string,
-	sessionID int,
+	sessionID, turnAttempt int,
 	creds *Credentials,
 	deviceID, password string,
 	stats *Stats,
@@ -148,7 +148,7 @@ func RunSession(
 	var firstWireWrite uint32
 	var firstWireRead uint32
 
-	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID)
+	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID+turnAttempt)
 	if err != nil {
 		return false, err
 	}
@@ -697,9 +697,33 @@ func RunPing(
 	peer *net.UDPAddr,
 	creds *Credentials,
 ) (int64, error) {
+	if len(creds.TurnURLs) == 0 {
+		return 0, errors.New("нет TURN URL в учетных данных")
+	}
+	var lastErr error
+	for index := range creds.TurnURLs {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		attemptCtx := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok && index+1 < len(creds.TurnURLs) {
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(creds.TurnURLs)-index))
+		}
+		rtt, err := runPingAt(attemptCtx, tp, peer, creds, index)
+		cancel()
+		if err == nil || isAuthError(err) || isQuotaErr(err) {
+			return rtt, err
+		}
+		lastErr = err
+	}
+	return 0, lastErr
+}
+
+func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Credentials, index int) (int64, error) {
 	startPing := time.Now()
 
-	target, err := selectTurnTarget(tp, creds.TurnURLs, 0)
+	target, err := selectTurnTarget(tp, creds.TurnURLs, index)
 	if err != nil {
 		return 0, err
 	}
@@ -732,6 +756,11 @@ func RunPing(
 		return 0, err
 	}
 	defer tc.Close()
+	stop := context.AfterFunc(ctx, func() {
+		turnConnCloser.Close()
+		tc.Close()
+	})
+	defer stop()
 
 	if err = tc.Listen(); err != nil {
 		return 0, err

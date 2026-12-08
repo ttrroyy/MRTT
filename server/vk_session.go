@@ -21,8 +21,9 @@ const vkSessionTokenTTL = 10 * time.Minute
 var vkWebDomains = []string{"vk.ru", "vk.com"}
 
 type vkSessionTokens struct {
-	mu     sync.Mutex
-	tokens map[string]vkSessionToken
+	mu       sync.Mutex
+	tokens   map[string]vkSessionToken
+	inFlight map[string]chan struct{}
 	// login is the act=web_token address for a domain; tests point it elsewhere.
 	login func(domain string) string
 }
@@ -33,20 +34,46 @@ type vkSessionToken struct {
 }
 
 func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies string, fresh bool) (string, error) {
-	p.vkTokens.mu.Lock()
-	defer p.vkTokens.mu.Unlock()
-	if p.vkTokens.tokens == nil {
-		p.vkTokens.tokens = map[string]vkSessionToken{}
+	cache := &p.vkTokens
+	for {
+		cache.mu.Lock()
+		if cache.tokens == nil {
+			cache.tokens = map[string]vkSessionToken{}
+			cache.inFlight = map[string]chan struct{}{}
+		}
+		if wait := cache.inFlight[id]; wait != nil {
+			cache.mu.Unlock()
+			select {
+			case <-wait:
+				fresh = false
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if cached, ok := cache.tokens[id]; ok && !fresh && time.Since(cached.at) < vkSessionTokenTTL {
+			cache.mu.Unlock()
+			return cached.value, nil
+		}
+		delete(cache.tokens, id)
+		done := make(chan struct{})
+		cache.inFlight[id] = done
+		cache.mu.Unlock()
+		defer func() {
+			cache.mu.Lock()
+			delete(cache.inFlight, id)
+			close(done)
+			cache.mu.Unlock()
+		}()
+		break
 	}
-	if cached, ok := p.vkTokens.tokens[id]; ok && !fresh && time.Since(cached.at) < vkSessionTokenTTL {
-		return cached.value, nil
-	}
-	delete(p.vkTokens.tokens, id)
 	var last error
 	for _, domain := range vkWebDomains {
 		token, err := p.vkWebToken(ctx, domain, cookies)
 		if err == nil {
-			p.vkTokens.tokens[id] = vkSessionToken{token, time.Now()}
+			cache.mu.Lock()
+			cache.tokens[id] = vkSessionToken{token, time.Now()}
+			cache.mu.Unlock()
 			return token, nil
 		}
 		last = err

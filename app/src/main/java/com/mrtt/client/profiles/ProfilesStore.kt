@@ -283,7 +283,6 @@ class ProfilesStore(context: Context) {
         } catch (e: Exception) {
             dataStore.edit { prefs ->
                 if (prefs[subUrlKey(id)] == sub.url && (prefs[subLastSyncKey(id)] ?: 0L) == sub.lastSyncAt) {
-                    prefs[subLastSyncKey(id)] = System.currentTimeMillis()
                     prefs[subLastErrorKey(id)] = e.message ?: "Ошибка"
                 }
             }

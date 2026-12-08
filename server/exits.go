@@ -278,6 +278,16 @@ func syncExitRules() {
 			owners[address] = ""
 		}
 	}
+	var sources []string
+	for address, owner := range owners {
+		if owner != "" && settings.table(settings.exitFor(owner)) != 0 {
+			sources = append(sources, address.String())
+		}
+	}
+	if err := localProxyRuntime.setCascadeSources(sources); err != nil {
+		log.Printf("[EXIT] %v", err)
+		return
+	}
 	for address, owner := range owners {
 		table := settings.table(settings.exitFor(owner))
 		if owner == "" {

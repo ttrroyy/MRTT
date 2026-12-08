@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type teamsStored struct {
@@ -86,9 +88,37 @@ func loadTeamsStored(cacheID int, now time.Time) (TurnCredentials, bool) {
 	return e.Creds, true
 }
 
+// The lock lives beside the cache because rename replaces the cache inode.
+func lockTeamsStore() (*os.File, error) {
+	file, err := os.OpenFile(teamsCacheFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 func saveTeamsStored(cacheID int, creds TurnCredentials) {
 	teamsStoreMu.Lock()
 	defer teamsStoreMu.Unlock()
+	if teamsCacheFile == "" {
+		return
+	}
+	lock, err := lockTeamsStore()
+	if err != nil {
+		log.Printf("[VK Teams] Не удалось заблокировать кэш: %v", err)
+		return
+	}
+	defer lock.Close()
 	entries := readTeamsStoreLocked()
 	entries[strconv.Itoa(cacheID)] = teamsStored{Creds: creds, Minted: time.Now()}
 	writeTeamsStoreLocked(entries)
@@ -97,6 +127,15 @@ func saveTeamsStored(cacheID int, creds TurnCredentials) {
 func dropTeamsStored(cacheID int) {
 	teamsStoreMu.Lock()
 	defer teamsStoreMu.Unlock()
+	if teamsCacheFile == "" {
+		return
+	}
+	lock, err := lockTeamsStore()
+	if err != nil {
+		log.Printf("[VK Teams] Не удалось заблокировать кэш: %v", err)
+		return
+	}
+	defer lock.Close()
 	entries := readTeamsStoreLocked()
 	key := strconv.Itoa(cacheID)
 	if _, ok := entries[key]; ok {

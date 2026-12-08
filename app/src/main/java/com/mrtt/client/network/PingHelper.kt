@@ -4,12 +4,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CancellationException
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.atomic.AtomicLong
 
 object PingHelper {
     val pingResults = androidx.compose.runtime.mutableStateMapOf<String, Long>()
@@ -62,16 +65,13 @@ object PingHelper {
                 cmd += listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER, "-vk-auth", "teams",
                     "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
             } else if (binding == null) {
-                if (!vkPingMutex.tryLock()) return@withContext -1L
-                try {
+                vkPingMutex.withLock {
                     if (TunnelManager.running.value || TunnelManager.isConnecting.value) return@withContext -1L
                     val hash = VkCallHashGenerator.generateHashes(context, 1).getOrThrow().first()
                     val credentials = VkAuthWebViewManager.authenticate(context, hash).getOrThrow()
                     val file = VkAuthWebViewManager.writeCredsFile(context, mapOf(hash to credentials), temporary = true)
                     credsFile = file
                     cmd += listOf("-vk", hash, "-vk-creds-file", file.absolutePath)
-                } finally {
-                    vkPingMutex.unlock()
                 }
             }
             NetworkDns.current(context).takeIf { it.isNotEmpty() }?.let {
@@ -92,21 +92,23 @@ object PingHelper {
             process = pingProcess
             android.util.Log.d("PingHelper", "Process started, reading output...")
 
-            var timeMs = -1L
+            val timeMs = AtomicLong(-1L)
 
             // Read merged stdout+stderr synchronously (since redirectErrorStream=true)
             val reader = BufferedReader(InputStreamReader(pingProcess.inputStream))
-            launch(Dispatchers.IO) {
+            val readerJob = launch(Dispatchers.IO) {
                 try {
                     reader.forEachLine { line ->
                         android.util.Log.d("PingHelper", "OUTPUT: $line")
                         if (line.startsWith("PING_RESULT|")) {
                             val timeStr = line.substringAfter("PING_RESULT|").trim()
-                            timeMs = timeStr.toLongOrNull() ?: -1L
+                            timeMs.set(timeStr.toLongOrNull() ?: -1L)
                         } else if (line.startsWith("PING_ERROR|")) {
                             android.util.Log.e("PingHelper", "PING_ERROR: $line")
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     android.util.Log.e("PingHelper", "Error reading output", e)
                 }
@@ -122,17 +124,18 @@ object PingHelper {
                     }
                 }
                 exitVal = pingProcess.exitValue()
-                // Give output reader a moment to finish
-                delay(200)
+                withTimeoutOrNull(1_000L) { readerJob.join() }
             } catch (e: TimeoutCancellationException) {
                 pingProcess.destroyForcibly()
+                readerJob.cancel()
                 android.util.Log.e("PingHelper", "Ping process timed out after 45s")
             }
 
-            android.util.Log.d("PingHelper", "Process finished: exitVal=$exitVal timeMs=$timeMs")
+            val measuredMs = timeMs.get()
+            android.util.Log.d("PingHelper", "Process finished: exitVal=$exitVal timeMs=$measuredMs")
 
-            if (timeMs != -1L) {
-                return@withContext timeMs
+            if (measuredMs != -1L) {
+                return@withContext measuredMs
             }
         } catch (e: CancellationException) {
             throw e

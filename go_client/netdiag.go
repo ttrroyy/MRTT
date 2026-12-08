@@ -343,11 +343,12 @@ type diagProbeResult struct {
 // ─── Relay для проб ───
 
 type diagRelay struct {
-	target   turnTarget
-	closers  []io.Closer
-	relay    net.PacketConn
-	keys     []diagKeyRef
-	obfsMode string
+	target    turnTarget
+	closers   []io.Closer
+	closeOnce sync.Once
+	relay     net.PacketConn
+	keys      []diagKeyRef
+	obfsMode  string
 
 	mu      sync.Mutex
 	waiters map[string]chan diagProbeResult // nonce → ответ
@@ -357,9 +358,11 @@ type diagRelay struct {
 }
 
 func (r *diagRelay) Close() {
-	for i := len(r.closers) - 1; i >= 0; i-- {
-		_ = r.closers[i].Close()
-	}
+	r.closeOnce.Do(func() {
+		for _, closer := range r.closers {
+			_ = closer.Close()
+		}
+	})
 }
 
 func (cfg *diagConfig) openRelay(ctx context.Context, creds *Credentials, idx int, transport string, keys []diagKeyRef) (*diagRelay, error) {
@@ -485,6 +488,25 @@ func (r *diagRelay) readLoop() {
 	}
 }
 
+// Closing the TURN socket cancels outstanding Pion permission transactions.
+func (r *diagRelay) writeProbe(ctx context.Context, data []byte, dst *net.UDPAddr) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.relay.WriteTo(data, dst)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		r.Close()
+		return ctx.Err()
+	}
+}
+
 // probe шлёт одну пробу (с повторами) и ждёт ответ.
 func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, passID, device string, size, replySize int) diagProbeResult {
 	nonce := newDiagNonce()
@@ -511,8 +533,8 @@ func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, p
 	if err != nil {
 		return diagProbeResult{}
 	}
-	deadline := time.NewTimer(diagProbeWindow)
-	defer deadline.Stop()
+	ctx, cancel := context.WithTimeout(ctx, diagProbeWindow)
+	defer cancel()
 	start := time.Now()
 	for i := 0; ; i++ {
 		if i < len(diagRetransmits) {
@@ -522,8 +544,6 @@ func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, p
 				case res := <-ch:
 					return res
 				case <-time.After(wait):
-				case <-deadline.C:
-					return diagProbeResult{}
 				case <-ctx.Done():
 					return diagProbeResult{}
 				}
@@ -531,15 +551,15 @@ func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, p
 			// Каждый повтор — новый кадр (свой seq/ts), иначе сервер
 			// отбросит его как повтор.
 			if wrapped, err := obfsWrapPacket(k.key, payload, cfg, state); err == nil {
-				_, _ = r.relay.WriteTo(wrapped, dst)
+				if r.writeProbe(ctx, wrapped, dst) != nil {
+					return diagProbeResult{}
+				}
 			}
 			continue
 		}
 		select {
 		case res := <-ch:
 			return res
-		case <-deadline.C:
-			return diagProbeResult{}
 		case <-ctx.Done():
 			return diagProbeResult{}
 		}
@@ -630,6 +650,8 @@ func (r *diagRelay) stunCheck(ctx context.Context, family4 bool) (bool, string) 
 		return false, "не удалось найти адреса публичных STUN-серверов (DNS)"
 	}
 
+	ctx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
 	done := make(chan string, len(addrs))
 	for _, a := range addrs {
 		msg, id := buildSTUNBinding()
@@ -639,7 +661,9 @@ func (r *diagRelay) stunCheck(ctx context.Context, family4 bool) (bool, string) 
 		r.mu.Unlock()
 		go func(a *net.UDPAddr, msg []byte, ch chan struct{}) {
 			for i := 0; i < 3; i++ {
-				_, _ = r.relay.WriteTo(msg, a)
+				if r.writeProbe(ctx, msg, a) != nil {
+					return
+				}
 				select {
 				case <-ch:
 					done <- a.String()
@@ -654,8 +678,6 @@ func (r *diagRelay) stunCheck(ctx context.Context, family4 bool) (bool, string) 
 	select {
 	case who := <-done:
 		return true, who
-	case <-time.After(3 * time.Second):
-		return false, ""
 	case <-ctx.Done():
 		return false, ""
 	}

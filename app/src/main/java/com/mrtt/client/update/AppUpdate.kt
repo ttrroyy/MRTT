@@ -62,25 +62,13 @@ suspend fun fetchLatestReleaseInfo(
 ): AppReleaseInfo? = withContext(Dispatchers.IO) {
     // Сначала API — там есть assets/.apk. Веб-редирект раньше брался первым и
     // возвращал версию без downloadUrl → в UI всегда «В браузере».
-    var latestRelease = fetchReleaseFromLatestEndpoint(includePrerelease)
-        ?: fetchLatestReleaseFromList(includePrerelease)
+    val release = fetchLatestReleaseFromList(includePrerelease)
+        ?: fetchReleaseFromLatestEndpoint(includePrerelease)
         ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
-
-    if (latestRelease != null &&
-        latestRelease.source == RemoteVersionSource.Release &&
-        latestRelease.downloadUrl.isNullOrBlank()
-    ) {
-        latestRelease = enrichReleaseWithAssets(latestRelease) ?: latestRelease
+    if (release != null) {
+        return@withContext if (release.downloadUrl.isNullOrBlank()) enrichReleaseWithAssets(release) ?: release else release
     }
-
-    val latestTag = if (includePrerelease) null else fetchLatestTagFromList()
-
-    when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag, includePrerelease) -> latestTag
-        else -> latestRelease
-    }
+    if (includePrerelease) null else fetchLatestTagFromList()
 }
 
 fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = false): Boolean {
@@ -150,7 +138,10 @@ private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseIn
         if (!includePrerelease && json.optBoolean("prerelease")) continue
         val release = json.toAppReleaseInfo() ?: continue
         if (release.versionTag.contains("-legacy", ignoreCase = true)) continue
-        if (bestRelease == null || isNewerVersion(bestRelease.versionTag, release.versionTag, includePrerelease)) {
+        val previous = bestRelease
+        if (previous == null || (previous.downloadUrl == null && release.downloadUrl != null) ||
+            ((previous.downloadUrl == null) == (release.downloadUrl == null) &&
+                isNewerVersion(previous.versionTag, release.versionTag, includePrerelease))) {
             bestRelease = release
         }
     }
@@ -170,7 +161,7 @@ private fun fetchLatestTagFromList(): AppReleaseInfo? {
     for (i in 0 until tags.length()) {
         val json = tags.optJSONObject(i) ?: continue
         val tagName = normalizeVersionTag(json.optString("name"))
-        if (tagName.isBlank()) continue
+        if (tagName.isBlank() || tagName.contains("-legacy", ignoreCase = true)) continue
         val tag = AppReleaseInfo(
             versionTag = tagName,
             releaseUrl = "$GITHUB_TAG_TREE_URL_PREFIX$tagName",
@@ -193,7 +184,7 @@ private fun fetchReleaseFromLatestEndpoint(includePrerelease: Boolean): AppRelea
         return null
     }
     if (!includePrerelease && json.optBoolean("prerelease")) return null
-    return json.toAppReleaseInfo()
+    return json.toAppReleaseInfo()?.takeUnless { it.versionTag.contains("-legacy", ignoreCase = true) }
 }
 
 private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppReleaseInfo? {
@@ -213,7 +204,8 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
         if (!location.isNullOrBlank()) {
             val releaseUrl = URL(URL(GITHUB_LATEST_RELEASE_WEB_URL), location).toString()
             val versionTag = extractTagFromReleaseUrl(releaseUrl)
-            if (!versionTag.isNullOrBlank()) {
+            if (!versionTag.isNullOrBlank() && !versionTag.contains("-legacy", ignoreCase = true) &&
+                (includePrerelease || parseVersionTag(versionTag).prerelease == null)) {
                 return AppReleaseInfo(versionTag, releaseUrl, RemoteVersionSource.Release, null)
             }
         }
@@ -221,7 +213,8 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
         if (responseCode in 200..299) {
             val response = conn.inputStream.bufferedReader().use { it.readText() }
             val versionTag = Regex("/releases/tag/([^\"?#<]+)").find(response)?.groupValues?.getOrNull(1)
-            if (!versionTag.isNullOrBlank()) {
+            if (!versionTag.isNullOrBlank() && !versionTag.contains("-legacy", ignoreCase = true) &&
+                (includePrerelease || parseVersionTag(versionTag).prerelease == null)) {
                 return AppReleaseInfo(versionTag, "$GITHUB_RELEASE_TAG_URL_PREFIX$versionTag", RemoteVersionSource.Release, null)
             }
         }
@@ -323,7 +316,7 @@ private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? {
         Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to enrich release assets for $tag", e)
         return null
     }
-    return json.toAppReleaseInfo()?.copy(
+    return json.toAppReleaseInfo()?.takeUnless { it.versionTag.contains("-legacy", ignoreCase = true) }?.copy(
         releaseUrl = info.releaseUrl.ifBlank { json.optString("html_url").trim() }
     )
 }
@@ -339,9 +332,10 @@ private fun pickApkAssetUrl(assets: JSONArray): String? {
         apks += ApkAsset(name, url)
     }
     if (apks.isEmpty()) return null
+    for (abi in android.os.Build.SUPPORTED_ABIS) {
+        apks.firstOrNull { it.name.contains(abi, ignoreCase = true) }?.let { return it.url }
+    }
     return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.url
-        ?: apks.firstOrNull { it.name.contains("arm64", ignoreCase = true) }?.url
-        ?: apks.first().url
 }
 
 private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {

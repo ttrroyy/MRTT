@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os/exec"
+	"strings"
 )
 
 // ==================== NAT ====================
@@ -41,15 +42,9 @@ func setupRawNAT(rawIface string) error {
 		setupRawMSSClamping()
 		natType = "MASQUERADE iptables ✅"
 	case commandExists("nft"):
-		exec.Command("nft", "add", "table", "ip", "mrttraw").Run()
-		exec.Command("nft", "add", "chain", "ip", "mrttraw", "postrouting", "{ type nat hook postrouting priority 100; }").Run()
-		if out, err := runCmd("nft", "add", "rule", "ip", "mrttraw", "postrouting", "ip", "saddr", rawServerCIDR, "oifname", extIface, "masquerade"); err != nil {
-			return fmt.Errorf("nft MASQUERADE: %w (%s)", err, out)
-		}
-		if err := setupForwardRules(rawIface); err != nil {
+		if err := setupRawNFT(rawIface, extIface); err != nil {
 			return err
 		}
-		setupRawMSSClamping()
 		natType = "MASQUERADE nft ✅"
 	default:
 		return fmt.Errorf("нет iptables/nft для NAT raw-интерфейса")
@@ -77,17 +72,6 @@ func setupRawMSSClamping() {
 		}
 		return
 	}
-	if commandExists("nft") {
-		exec.Command("nft", "add", "table", "inet", "mrttraw_mangle").Run()
-		exec.Command("nft", "add", "chain", "inet", "mrttraw_mangle", "forward",
-			"{ type filter hook forward priority -150; policy accept; }").Run()
-		exec.Command("nft", "add", "rule", "inet", "mrttraw_mangle", "forward",
-			"ip", "saddr", rawServerCIDR, "tcp", "flags", "syn",
-			"tcp", "option", "maxseg", "size", "set", "rt", "mtu").Run()
-		exec.Command("nft", "add", "rule", "inet", "mrttraw_mangle", "forward",
-			"ip", "daddr", rawServerCIDR, "tcp", "flags", "syn",
-			"tcp", "option", "maxseg", "size", "set", "rt", "mtu").Run()
-	}
 }
 
 func blockRawHostInput(iface string) error {
@@ -101,13 +85,6 @@ func blockRawHostInput(iface string) error {
 			return fmt.Errorf("iptables RAW INPUT: %w (%s)", err, out)
 		}
 		return nil
-	}
-	if commandExists("nft") {
-		_, _ = runCmd("nft", "add", "table", "inet", "mrtt")
-		_, _ = runCmd("nft", "add", "chain", "inet", "mrtt", "input", "{ type filter hook input priority -10; policy accept; }")
-		if out, err := runCmd("nft", "add", "rule", "inet", "mrtt", "input", "iifname", iface, "drop"); err != nil {
-			return fmt.Errorf("nft RAW INPUT: %w (%s)", err, out)
-		}
 	}
 	return nil
 }
@@ -128,12 +105,36 @@ func setupForwardRules(iface string) error {
 		}
 		return nil
 	}
-	exec.Command("nft", "add", "table", "inet", "mrtt").Run()
-	exec.Command("nft", "add", "chain", "inet", "mrtt", "forward", "{ type filter hook forward priority 0; policy accept; }").Run()
-	for _, direction := range []string{"iifname", "oifname"} {
-		if out, err := runCmd("nft", "add", "rule", "inet", "mrtt", "forward", direction, iface, "accept"); err != nil {
-			return fmt.Errorf("nft forward: %w (%s)", err, out)
-		}
+	return nil
+}
+
+// Add and flush only MRTT's own chains, in a single nft transaction.
+func setupRawNFT(iface, wan string) error {
+	input := ""
+	if !allowPrivateRaw {
+		input = fmt.Sprintf("add rule inet mrtt input iifname %q drop\n", iface)
+	}
+	rules := fmt.Sprintf(`add table ip mrttraw
+add chain ip mrttraw postrouting { type nat hook postrouting priority 100; }
+flush chain ip mrttraw postrouting
+add rule ip mrttraw postrouting ip saddr %s oifname %q masquerade
+add table inet mrtt
+add chain inet mrtt forward { type filter hook forward priority 0; policy accept; }
+flush chain inet mrtt forward
+add rule inet mrtt forward iifname %q accept
+add rule inet mrtt forward oifname %q accept
+add chain inet mrtt input { type filter hook input priority -10; policy accept; }
+flush chain inet mrtt input
+%sadd table inet mrttraw_mangle
+add chain inet mrttraw_mangle forward { type filter hook forward priority -150; policy accept; }
+flush chain inet mrttraw_mangle forward
+add rule inet mrttraw_mangle forward ip saddr %s tcp flags syn tcp option maxseg size set rt mtu
+add rule inet mrttraw_mangle forward ip daddr %s tcp flags syn tcp option maxseg size set rt mtu
+`, rawServerCIDR, wan, iface, iface, input, rawServerCIDR, rawServerCIDR)
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(rules)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nft MRTT: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

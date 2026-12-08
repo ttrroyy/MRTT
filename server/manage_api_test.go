@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -147,5 +148,20 @@ func TestLocalProxySOCKS5Client(t *testing.T) {
 	}
 	if _, ok := socksUDPPayload([]byte{0, 0, 1, 1, 8, 8, 8, 8, 0, 53}); ok {
 		t.Fatal("fragmented datagram accepted")
+	}
+}
+
+func TestManageGroupSaveFailureLeavesStateUnchanged(t *testing.T) {
+	oldDB, oldDBFile := db, dbFile
+	t.Cleanup(func() { db, dbFile = oldDB, oldDBFile; setAdminAPIToken("") })
+	dbFile = filepath.Join(t.TempDir(), "missing", "passwords.json")
+	db = &Database{Groups: []clientGroup{{ID: "existing", Name: "old"}}}
+	setAdminAPIToken("manage-token")
+	req := httptest.NewRequest(http.MethodPost, "/admin/groups", strings.NewReader(`{"id":"existing","name":"new"}`))
+	req.Header.Set("Authorization", "Bearer manage-token")
+	res := httptest.NewRecorder()
+	handleAdminGroups(res, req)
+	if res.Code != http.StatusInternalServerError || db.Groups[0].Name != "old" {
+		t.Fatalf("failed save returned %d and left name %q", res.Code, db.Groups[0].Name)
 	}
 }

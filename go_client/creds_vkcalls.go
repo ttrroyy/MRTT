@@ -190,6 +190,14 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, err
 	}
+	if apiErr := vkCallsAPIError(resp1); apiErr != nil {
+		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
+			log.Printf("[STREAM %d] [VKCalls] step1 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
+			log.Printf("[STREAM %d] [VKCalls] step1 non-retryable call error: %v", streamID, callErr)
+		}
+		return "", "", nil, newVKCallsFailure(step1, vkCallsAPIErrorKind(apiErr), apiErr)
+	}
 	anonymToken, err := extractVKCallsStr(resp1, "response", "token")
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp1)))
@@ -260,6 +268,9 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, err
 	}
+	if okErr := vkCallsOKError(resp4); okErr != nil {
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureOKCDN, fmt.Errorf("%w (resp: %s)", okErr, truncateVKCallsResp(resp4)))
+	}
 	sessionKey, err := extractVKCallsStr(resp4, "session_key")
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
@@ -269,7 +280,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	step5 := "step5 vchat.joinConversationByLink"
 	step5URL := fmt.Sprintf(
 		"https://calls.okcdn.ru/fb.do?joinLink=%s&isVideo=false&protocolVersion=5&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s",
-		link, okAnonymToken, sessionKey,
+		neturl.QueryEscape(link), neturl.QueryEscape(okAnonymToken), neturl.QueryEscape(sessionKey),
 	)
 	resp5, err := doRequest(step5, step5URL)
 	if err != nil {
