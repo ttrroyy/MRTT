@@ -62,10 +62,12 @@ status)
     ;;
 credential)
     if [[ -s "$dir/password" ]]; then sha256sum -- "$dir/password" | cut -d ' ' -f1; fi
+    exit
     ;;
 quiesce)
     if [[ -f "$unit_path" ]]; then systemctl disable --now "$unit"; fi
     if systemctl is-active --quiet "$unit"; then exit 1; fi
+    exit 0
     ;;
 remove)
     remove_exit "$(table_of)"
