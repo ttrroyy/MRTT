@@ -80,7 +80,8 @@ class TunnelService : Service() {
                     try {
                         val store = SettingsStore(appContext)
                         SettingsStore.awaitMigrations(appContext)
-                        val basePeer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() } ?: store.peer.first()
+                        val connection = store.savedConnection()
+                        val basePeer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() } ?: connection.peer
                         val manualPortsEnabled = store.manualPortsEnabled.first()
                         val connectionMode = SettingsStore.CONNECTION_MODE_RAWTUN
                         val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
@@ -92,7 +93,7 @@ class TunnelService : Service() {
                                 ?: store.vkAnonPath.first()
                         )
                         val goDnsArg = intent.getStringExtra("go_dns_arg")?.takeIf { it.isNotEmpty() }
-                            ?: store.resolveGoDnsArg()
+                            ?: connection.goDns
                         val obfsMode = SettingsStore.normalizeObfsMode(
                             intent.getStringExtra("obfs_mode")?.takeIf { it.isNotEmpty() }
                                 ?: store.obfsMode.first()
@@ -113,14 +114,14 @@ class TunnelService : Service() {
                         
                         val params = TunnelParams(
                             peer = peerWithPort,
-                            profileId = store.currentProfileId.first(),
-                            vkHashes = intent.getStringExtra("vk_hashes")?.takeIf { it.isNotEmpty() } ?: store.vkHashes.first(),
-                            secondaryVkHash = intent.getStringExtra("secondary_vk_hash")?.takeIf { it.isNotEmpty() } ?: store.secondaryVkHash.first(),
-                            workersPerHash = intent.getIntExtra("workers_per_hash", 0).takeIf { it > 0 } ?: store.workersPerHash.first(),
-                            port = intent.getIntExtra("port", 0).takeIf { it > 0 } ?: store.listenPort.first(),
-                            sni = intent.getStringExtra("sni")?.takeIf { it.isNotEmpty() } ?: store.sni.first(),
-                            connectionPassword = intent.getStringExtra("connection_password")?.takeIf { it.isNotEmpty() } ?: store.connectionPassword.first(),
-                            protocol = intent.getStringExtra("protocol")?.takeIf { it.isNotEmpty() } ?: store.protocol.first(),
+                            profileId = connection.id,
+                            vkHashes = intent.getStringExtra("vk_hashes")?.takeIf { it.isNotEmpty() } ?: connection.hashes,
+                            secondaryVkHash = intent.getStringExtra("secondary_vk_hash")?.takeIf { it.isNotEmpty() } ?: connection.secondaryHash,
+                            workersPerHash = intent.getIntExtra("workers_per_hash", 0).takeIf { it > 0 } ?: connection.workers,
+                            port = intent.getIntExtra("port", 0).takeIf { it > 0 } ?: connection.listenPort,
+                            sni = intent.getStringExtra("sni")?.takeIf { it.isNotEmpty() } ?: connection.sni,
+                            connectionPassword = intent.getStringExtra("connection_password")?.takeIf { it.isNotEmpty() } ?: connection.password,
+                            protocol = intent.getStringExtra("protocol")?.takeIf { it.isNotEmpty() } ?: connection.protocol,
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")?.takeIf { it.isNotEmpty() } ?: store.captchaMode.first()),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method")?.takeIf { it.isNotEmpty() } ?: store.captchaSolveMethod.first(),
                             vkAuthMode = intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first(),
@@ -136,7 +137,7 @@ class TunnelService : Service() {
                             turnTransport = store.turnTransport.first(),
                             turnHosts = store.turnHosts.first(),
                             detailedLogs = store.detailedLogs.first(),
-                            diagKey = store.diagKey.first(),
+                            diagKey = connection.diagKey,
                             diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                         )
                         launch(Dispatchers.Main) {
@@ -185,7 +186,8 @@ class TunnelService : Service() {
             try {
                 val store = SettingsStore(appContext)
                 SettingsStore.awaitMigrations(appContext)
-                val basePeer = store.peer.first()
+                val connection = store.savedConnection()
+                val basePeer = connection.peer
                 val manualPortsEnabled = store.manualPortsEnabled.first()
                 val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
                 val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
@@ -193,18 +195,18 @@ class TunnelService : Service() {
                 val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
                 val params = TunnelParams(
                     peer = peerWithPort,
-                    profileId = store.currentProfileId.first(),
-                    vkHashes = store.vkHashes.first(),
-                    secondaryVkHash = store.secondaryVkHash.first(),
-                    workersPerHash = store.workersPerHash.first(),
-                    port = store.listenPort.first(),
-                    sni = store.sni.first(),
-                    connectionPassword = store.connectionPassword.first(),
+                    profileId = connection.id,
+                    vkHashes = connection.hashes,
+                    secondaryVkHash = connection.secondaryHash,
+                    workersPerHash = connection.workers,
+                    port = connection.listenPort,
+                    sni = connection.sni,
+                    connectionPassword = connection.password,
                     captchaMode = sanitizeCaptchaMode(store.captchaMode.first()),
                     captchaSolveMethod = store.captchaSolveMethod.first(),
                     vkAuthMode = store.vkAuthMode.first(),
                     vkAnonPath = SettingsStore.normalizeVkAnonPath(store.vkAnonPath.first()),
-                    goDnsArg = store.resolveGoDnsArg(),
+                    goDnsArg = connection.goDns,
                     obfsMode = SettingsStore.normalizeObfsMode(store.obfsMode.first()),
                     connectionMode = SettingsStore.CONNECTION_MODE_RAWTUN,
                     socksPort = SettingsStore.normalizeSocksPort(store.socksPort.first()),
@@ -215,7 +217,7 @@ class TunnelService : Service() {
                     turnTransport = store.turnTransport.first(),
                     turnHosts = store.turnHosts.first(),
                     detailedLogs = store.detailedLogs.first(),
-                    diagKey = store.diagKey.first(),
+                    diagKey = connection.diagKey,
                     diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                 )
                 if (params.peer.isNotEmpty() && params.connectionPassword.isNotBlank()) {

@@ -361,6 +361,14 @@ func main() {
 				log.Fatal("[ADMIN API] нужны -admin-cert и -admin-key")
 			}
 			setAdminAPIToken(strings.TrimSpace(string(tokenBytes)))
+			certificate, err := tls.LoadX509KeyPair(*adminCert, *adminKey)
+			if err != nil {
+				log.Fatalf("[ADMIN API] сертификат: %v", err)
+			}
+			listener, err := net.Listen("tcp", *adminListen)
+			if err != nil {
+				log.Fatalf("[ADMIN API] не удалось открыть порт: %v", err)
+			}
 			go func() {
 				mux := http.NewServeMux()
 				registerAdminAPIRoutes(mux)
@@ -379,11 +387,12 @@ func main() {
 					IdleTimeout:       30 * time.Second,
 					MaxHeaderBytes:    16 << 10,
 					TLSConfig: &tls.Config{
-						MinVersion: tls.VersionTLS12,
+						MinVersion:   tls.VersionTLS12,
+						Certificates: []tls.Certificate{certificate},
 					},
 				}
 				log.Printf("[ADMIN API] HTTPS на %s", *adminListen)
-				if err := server.ListenAndServeTLS(*adminCert, *adminKey); err != nil {
+				if err := server.ServeTLS(listener, "", ""); err != nil {
 					log.Printf("[ADMIN API] [ERR] %v", err)
 				}
 			}()

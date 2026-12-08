@@ -608,14 +608,7 @@ class ProfilesStore(context: Context) {
         val defaultTunnel = encryptedBinding(id)?.let(secureStore::decrypt)?.let {
             ProfileTurnBindings.parse(it).defaultTunnel
         } == true
-        if (defaultTunnel) {
-            settings.saveConnectionMode(SettingsStore.CONNECTION_MODE_VPN)
-            settings.saveDirectMode(false)
-        }
-        settings.save(peerWithPort, finalHashes, "", p.workersPerHash, "udp", p.listenPort)
-        settings.saveConnectionPassword(p.password)
-        settings.saveDiagKey(p.diagKey)
-        settings.saveProfileDns(p.goDns.orEmpty(), p.mdttDns.orEmpty())
-        settings.saveCurrentProfile(p.id, p.name)
+        settings.selectProfile(p, peerWithPort, finalHashes, defaultTunnel)
+        if (getProfileOnce(id) == null) settings.clearCurrentProfile(id)
     }
 }

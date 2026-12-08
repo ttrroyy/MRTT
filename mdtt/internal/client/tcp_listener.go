@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,10 @@ func (l *TCPListener) Start(ctx context.Context, ip string, port int) error {
 
 	l.listeners = listeners
 	for _, listener := range listeners {
+		if port == 0 && l.protocolType == "TCP" && os.Getenv("MRTT_MDTT_READY") == "1" &&
+			strings.HasPrefix(listener.Addr().String(), "127.0.0.1:") {
+			fmt.Printf("MRTT_MDTT_READY|%s\n", listener.Addr())
+		}
 		if l.client != nil && l.client.log != nil {
 			l.client.log.Infof("🚀 <green>%s Proxy server is listening on <cyan>%s</cyan></green>", l.protocolType, listener.Addr().String())
 		}

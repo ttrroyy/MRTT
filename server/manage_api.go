@@ -303,12 +303,28 @@ func handleAdminResetTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
+	flushRawDeviceTrafficLocked()
 	for _, pass := range in.Passwords {
+		if pass == "" {
+			pass = db.MainPassword
+		}
 		if entry := db.Passwords[pass]; entry != nil {
 			entry.DownBytes, entry.UpBytes = 0, 0
 		}
+		owner := wrapKeyID(pass)
+		for id, device := range db.Devices {
+			if device == nil {
+				continue
+			}
+			if claimed, valid := deviceOwnerIDLocked(id); valid && claimed == owner {
+				device.DownBytes, device.UpBytes = 0, 0
+			}
+		}
 	}
-	saveDB()
+	if err := saveDB(); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

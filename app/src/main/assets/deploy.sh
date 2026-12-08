@@ -655,20 +655,27 @@ setup_dns_tunnel() {
     if [[ ! "$(cat /etc/mdtt/encrypt_key.txt 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
         (umask 077; openssl rand -hex 16 | tr -d '\n' > /etc/mdtt/encrypt_key.txt)
     fi
-    # Смена домена: сервер продолжает отвечать и на прежний, пока клиенты не получат
-    # новый вместе с TURN (mrtt-server читает /etc/mdtt/current).
-    local current previous domains
-    current=$(cat /etc/mdtt/current 2>/dev/null || true)
-    if [ -n "$current" ] && [ "$current" != "$DNS_TUNNEL_DOMAIN" ]; then
-        printf '%s' "$current" > /etc/mdtt/previous
-    fi
-    previous=$(cat /etc/mdtt/previous 2>/dev/null || true)
-    domains="\"${DNS_TUNNEL_DOMAIN}\""
-    if [[ "$previous" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] && [ "$previous" != "$DNS_TUNNEL_DOMAIN" ]; then
-        domains+=", \"${previous}\""
-        echo "✓ Прежний домен ${previous} продолжает работать, пока клиенты не обновятся"
-    fi
-    printf '%s' "$DNS_TUNNEL_DOMAIN" > /etc/mdtt/current
+    # Сохраняем последние домены, чтобы пропустивший обновления клиент мог
+    # получить текущий домен из ответа TURN по своему старому адресу.
+    local previous domains count=0
+    local -a retained=()
+    local -A seen=(["$DNS_TUNNEL_DOMAIN"]=1)
+    domains="\"$DNS_TUNNEL_DOMAIN\""
+    while IFS= read -r previous; do
+        [[ "$previous" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] &&
+            [ "${#previous}" -le 120 ] || continue
+        [ -z "${seen[$previous]:-}" ] || continue
+        seen["$previous"]=1
+        retained+=("$previous")
+        domains+=", \"$previous\""
+        count=$((count + 1))
+        [ "$count" -lt 7 ] || break
+    done < <(
+        cat /etc/mdtt/current 2>/dev/null || true
+        printf '\n'
+        cat /etc/mdtt/previous 2>/dev/null || true
+        printf '\n'
+    )
     cat > /etc/mdtt/server_config.toml << DNSCFG
 DOMAIN = [${domains}]
 PROTOCOL_TYPE = "TCP"
@@ -707,6 +714,11 @@ DNSSVC
         echo "MRTT_DNS_ERROR|MDTT не запустился: $(journalctl -u mdtt -n 1 --no-pager -o cat 2>/dev/null | cut -c1-160)"
         return 0
     fi
+    (umask 077; printf '%s\n' "${retained[@]}" > /etc/mdtt/previous.new &&
+        mv -fT -- /etc/mdtt/previous.new /etc/mdtt/previous &&
+        printf '%s' "$DNS_TUNNEL_DOMAIN" > /etc/mdtt/current.new &&
+        mv -fT -- /etc/mdtt/current.new /etc/mdtt/current) ||
+        die "Не удалось сохранить домены MDTT"
     echo "✓ MDTT запущен на ${address}:53/udp"
     echo "MRTT_DNS_KEY|$(cat /etc/mdtt/encrypt_key.txt)"
     echo "MRTT_DNS_ADDRESS|${address}"
