@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -102,7 +101,11 @@ func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *P
 	if ownerID != "" {
 		return ownerID == requestedOwnerID
 	}
-	return isMain || passwordEntryHasDevice(entry, deviceID)
+	if !isMain && !passwordEntryHasDevice(entry, deviceID) {
+		return false
+	}
+	dev.OwnerID = requestedOwnerID
+	return true
 }
 
 func setDeviceOwner(dev *ClientDevice, password string) {
@@ -492,26 +495,8 @@ func reloadDB() error {
 	}
 
 	newDB.MainPassword = oldDB.MainPassword
-	if newDB.Passwords == nil {
-		newDB.Passwords = make(map[string]*PasswordEntry)
-	}
-	if newDB.Devices == nil {
-		newDB.Devices = make(map[string]*ClientDevice)
-	}
 
 	db = newDB
-	for password, oldEntry := range oldDB.Passwords {
-		entry := newDB.Passwords[password]
-		if entry == nil || entry.IsDeactivated || isPasswordExpired(entry) {
-			disconnectCredentialConnections(password)
-			continue
-		}
-		for _, id := range entryDeviceIDs(oldEntry) {
-			if !passwordEntryHasDevice(entry, id) || newDB.Devices[id] == nil {
-				disconnectCredentialDeviceConnections(password, id)
-			}
-		}
-	}
 
 	// Очищаем истёкшие
 	cleanupExpiredPasswordsLocked()
@@ -557,31 +542,6 @@ func initDB(dir, mainPass string) {
 	if err := refreshWrapKeysFromDBLocked(); err != nil {
 		log.Fatalf("[WRAP] init keys: %v", err)
 	}
-}
-
-// persistPasswordChangeLocked saves an admin or user access change before
-// exposing it to the active transport. dbMutex protects this transition.
-func persistPasswordChangeLocked(password string, entry *PasswordEntry, removedDevices []string) error {
-	next := *db
-	next.Passwords = maps.Clone(db.Passwords)
-	if entry == nil {
-		delete(next.Passwords, password)
-	} else {
-		next.Passwords[password] = entry
-	}
-	if len(removedDevices) != 0 {
-		next.Devices = maps.Clone(db.Devices)
-		for _, id := range removedDevices {
-			if owner, ok := deviceOwnerIDLocked(id); ok && (owner == "" || owner == wrapKeyID(password)) {
-				delete(next.Devices, id)
-			}
-		}
-	}
-	if err := saveDatabase(&next); err != nil {
-		return err
-	}
-	db = &next
-	return nil
 }
 
 func saveDB() error {

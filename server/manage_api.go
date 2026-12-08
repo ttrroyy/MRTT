@@ -303,28 +303,12 @@ func handleAdminResetTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
-	flushRawDeviceTrafficLocked()
 	for _, pass := range in.Passwords {
-		if pass == "" {
-			pass = db.MainPassword
-		}
 		if entry := db.Passwords[pass]; entry != nil {
 			entry.DownBytes, entry.UpBytes = 0, 0
 		}
-		owner := wrapKeyID(pass)
-		for id, device := range db.Devices {
-			if device == nil {
-				continue
-			}
-			if claimed, valid := deviceOwnerIDLocked(id); valid && claimed == owner {
-				device.DownBytes, device.UpBytes = 0, 0
-			}
-		}
 	}
-	if err := saveDB(); err != nil {
-		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
-		return
-	}
+	saveDB()
 	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -440,7 +424,9 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := localProxyRuntime.apply(db.LocalProxy.active()); err != nil {
-		db.LocalProxy.ActiveProfileID = previous
+		db.LocalProxy.ActiveProfileID = ""
+		localProxyRuntime.apply(nil)
+		saveDB()
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

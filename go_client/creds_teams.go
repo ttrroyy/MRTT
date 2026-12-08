@@ -324,7 +324,7 @@ func mintTeamsCredentials(ctx context.Context, post teamsPost, now func() time.T
 			}
 		}
 	}
-	addresses := normalizeTurnURLs(urls)
+	addresses := turnURLsToAddresses(urls)
 	if user == "" || pass == "" || len(addresses) == 0 {
 		return TurnCredentials{}, fmt.Errorf("VK Teams startConversation: неполный turn_server")
 	}

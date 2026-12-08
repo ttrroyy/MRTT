@@ -44,10 +44,7 @@ func main() {
 	iface := flag.String("iface", "", "имя TUN (в режиме --instance: mrtt1)")
 	tunAddr := flag.String("tun-addr", "", "IPv4-адрес TUN в формате CIDR (/16–/24)")
 	instance := flag.String("instance", "", "имя экземпляра под управлением панели")
-	flag.BoolVar(&allowPrivateRaw, "allow-private-raw", false, "разрешить выданным профилям RAW доступ к локальным сетям и хосту")
-	tuneTCP := flag.Bool("tune-tcp", false, "изменить общие TCP-настройки сетевого пространства")
 	flag.BoolVar(&noNAT, "no-nat", false, "не менять sysctl, NAT и правила файрвола")
-	legacyProfileHTTP := flag.Bool("legacy-profile-http", false, "разрешить старый незашифрованный API устройств")
 	noWeb := flag.Bool("no-web", false, "выключить HTTP API и HTTPS admin API")
 	bindings := flag.String("turn-bindings", "", "закрытый JSON-реестр привязок TURN для HTTPS API")
 	maxAccounts := flag.String("provider-accounts-dir", "", "закрытая директория зашифрованных аккаунтов VK/MAX")
@@ -259,10 +256,9 @@ func main() {
 		serverDiag.setPort("raw", *listenRaw)
 	}
 
-	if *tuneTCP {
+	if !noNAT {
 		enableBBR()
-	}
-	if noNAT {
+	} else {
 		natType = "настроен оператором"
 	}
 
@@ -329,28 +325,26 @@ func main() {
 	go expiredPasswordJanitor(ctx, expiryInterval)
 
 	if !*noWeb {
-		if *legacyProfileHTTP {
-			go func() {
-				mux := http.NewServeMux()
-				mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
-				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
-				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
+		go func() {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
+			mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
+			mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
 
-				log.Printf("[API] Запуск HTTP API на %s (TCP)...", *listen)
-				server := &http.Server{
-					Addr:              *listen,
-					Handler:           http.MaxBytesHandler(mux, 64<<10),
-					ReadHeaderTimeout: 5 * time.Second,
-					ReadTimeout:       10 * time.Second,
-					WriteTimeout:      10 * time.Second,
-					IdleTimeout:       30 * time.Second,
-					MaxHeaderBytes:    16 << 10,
-				}
-				if err := server.ListenAndServe(); err != nil {
-					log.Printf("[API] [ERR] Ошибка запуска HTTP API: %v", err)
-				}
-			}()
-		}
+			log.Printf("[API] Запуск HTTP API на %s (TCP)...", *listen)
+			server := &http.Server{
+				Addr:              *listen,
+				Handler:           http.MaxBytesHandler(mux, 64<<10),
+				ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout:       10 * time.Second,
+				WriteTimeout:      10 * time.Second,
+				IdleTimeout:       30 * time.Second,
+				MaxHeaderBytes:    16 << 10,
+			}
+			if err := server.ListenAndServe(); err != nil {
+				log.Printf("[API] [ERR] Ошибка запуска HTTP API: %v", err)
+			}
+		}()
 
 		if *adminListen != "" {
 			tokenBytes, tokenErr := os.ReadFile(*adminTokenFile)
@@ -361,20 +355,9 @@ func main() {
 				log.Fatal("[ADMIN API] нужны -admin-cert и -admin-key")
 			}
 			setAdminAPIToken(strings.TrimSpace(string(tokenBytes)))
-			certificate, err := tls.LoadX509KeyPair(*adminCert, *adminKey)
-			if err != nil {
-				log.Fatalf("[ADMIN API] сертификат: %v", err)
-			}
-			listener, err := net.Listen("tcp", *adminListen)
-			if err != nil {
-				log.Fatalf("[ADMIN API] не удалось открыть порт: %v", err)
-			}
 			go func() {
 				mux := http.NewServeMux()
 				registerAdminAPIRoutes(mux)
-				mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
-				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
-				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
 				if *bindings != "" {
 					mux.HandleFunc("/api/turn-binding", turnBindingHandler(*bindings, accountProvider))
 				}
@@ -387,12 +370,11 @@ func main() {
 					IdleTimeout:       30 * time.Second,
 					MaxHeaderBytes:    16 << 10,
 					TLSConfig: &tls.Config{
-						MinVersion:   tls.VersionTLS12,
-						Certificates: []tls.Certificate{certificate},
+						MinVersion: tls.VersionTLS12,
 					},
 				}
 				log.Printf("[ADMIN API] HTTPS на %s", *adminListen)
-				if err := server.ServeTLS(listener, "", ""); err != nil {
+				if err := server.ListenAndServeTLS(*adminCert, *adminKey); err != nil {
 					log.Printf("[ADMIN API] [ERR] %v", err)
 				}
 			}()
@@ -425,21 +407,14 @@ func main() {
 	// существующие WG-пути (56000/-listen-direct).
 	var router *rawRouter
 	{
-		routeLock, err := lockServerFile(lockPrefix + "tun-routes")
-		if err != nil {
-			log.Fatalf("[RAW] блокировка настройки подсети: %v", err)
-		}
 		router, err = newRawRouter()
-		routeLock.Close()
 		if err != nil {
 			log.Fatalf("[RAW] %v", err)
 		}
 		defer router.file.Close()
 		if *instance == "" {
 			// Cascade exits route raw clients by their config; a panel instance routes on its own.
-			exitsFile = filepath.Join(*configDir, "exits.json")
-			syncExitRules()
-			go runExitRules(ctx)
+			go runExitRules(*configDir)
 		}
 	}
 	if *listenRaw != "" && *listenRaw != *listen {

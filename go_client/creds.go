@@ -610,7 +610,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		if !ok {
 			continue
 		}
-		addresses = append(addresses, normalizeTurnURLs([]string{urlStr})...)
+		addresses = append(addresses, turnURLsToAddresses([]string{urlStr})...)
 	}
 
 	if len(addresses) == 0 {

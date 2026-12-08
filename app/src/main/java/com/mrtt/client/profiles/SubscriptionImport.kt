@@ -26,65 +26,37 @@ object SubscriptionImport {
 
     private val mrttURI = Regex("""(?i)(?<![\w./:-])(?:mrttsub|mrtt)://[a-z0-9+/_-]+={0,2}(?=$|[\s"',;\]})<>])""")
 
-    private const val MAX_BODY_BYTES = 2 * 1024 * 1024
-    private const val MAX_REDIRECTS = 5
-
-    suspend fun fetch(url: String): Result<ParsedRemoteSubscription> =
-        fetch(url) { it.openConnection() as HttpURLConnection }
-
-    internal suspend fun fetch(
-        url: String,
-        openConnection: (URL) -> HttpURLConnection
-    ): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
+    suspend fun fetch(url: String): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
         try {
-            var target = URL(url.trim())
-            repeat(MAX_REDIRECTS + 1) { hop ->
-                require(target.protocol == "https" && target.host.isNotBlank() && target.userInfo == null) {
-                    "Для подписки нужен HTTPS. Обновите адрес подписки у провайдера."
-                }
-                val conn = openConnection(target).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = 20_000
-                    readTimeout = 20_000
-                    requestMethod = "GET"
-                    setRequestProperty("Accept", "application/json, text/plain, */*")
-                    setRequestProperty("User-Agent", "MRTT-Subscription/1.1")
-                }
-                try {
-                    val code = conn.responseCode
-                    if (code in listOf(301, 302, 303, 307, 308)) {
-                        check(hop < MAX_REDIRECTS) { "Слишком много перенаправлений подписки" }
-                        val location = checkNotNull(conn.getHeaderField("Location")) {
-                            "В перенаправлении подписки нет адреса"
-                        }
-                        target = URL(target, location)
-                    } else {
-                        check(code in 200..299) { "HTTP $code" }
-                        check(conn.contentLengthLong <= MAX_BODY_BYTES) { "Подписка слишком большая" }
-                        val body = conn.inputStream.use { input ->
-                            val buffer = ByteArray(8192)
-                            val output = java.io.ByteArrayOutputStream()
-                            while (true) {
-                                val count = input.read(buffer)
-                                if (count == -1) break
-                                check(output.size() + count <= MAX_BODY_BYTES) { "Подписка слишком большая" }
-                                output.write(buffer, 0, count)
-                            }
-                            output.toString(Charsets.UTF_8.name())
-                        }
-                        val parsed = requireNotNull(parsePayload(body)) { "В подписке нет совместимых профилей MRTT" }
-                        val title = conn.getHeaderField("Profile-Title")?.let { header ->
-                            if (header.startsWith("base64:", ignoreCase = true)) {
-                                runCatching { Base64.getDecoder().decode(header.substring(7)).toString(Charsets.UTF_8) }.getOrNull()
-                            } else header
-                        }?.trim()?.takeIf(String::isNotBlank)?.take(100)
-                        return@withContext Result.success(parsed.copy(subscriptionName = title ?: parsed.subscriptionName))
-                    }
-                } finally {
-                    conn.disconnect()
-                }
+            val trimmed = url.trim()
+            if (!isRemoteURL(trimmed)) {
+                return@withContext Result.failure(IllegalArgumentException("Адрес подписки должен начинаться с http:// или https://"))
             }
-            error("Не удалось загрузить подписку")
+            val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 20_000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+                setRequestProperty("User-Agent", "MRTT-Subscription/1.1")
+            }
+            val parsed = try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    return@withContext Result.failure(IllegalStateException("HTTP $code"))
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val result = parsePayload(body)
+                    ?: return@withContext Result.failure(IllegalArgumentException("В подписке нет совместимых профилей MRTT"))
+                val title = conn.getHeaderField("Profile-Title")?.let { header ->
+                    if (header.startsWith("base64:", ignoreCase = true)) {
+                        runCatching { Base64.getDecoder().decode(header.substring(7)).toString(Charsets.UTF_8) }.getOrNull()
+                    } else header
+                }?.trim()?.takeIf(String::isNotBlank)?.take(100)
+                result.copy(subscriptionName = title ?: result.subscriptionName)
+            } finally {
+                conn.disconnect()
+            }
+            Result.success(parsed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

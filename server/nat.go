@@ -14,16 +14,7 @@ import (
 // setupRawNAT — NAT подсети MRTT через внешний интерфейс.
 func setupRawNAT(rawIface string) error {
 	extIface := getDefaultInterface()
-	if extIface == "" {
-		return fmt.Errorf("IPv4 WAN: маршрут по умолчанию отсутствует")
-	}
 	log.Printf("[RAW-NAT] Внешний: %s", extIface)
-
-	if !allowPrivateRaw {
-		if err := blockRawHostInput(rawIface); err != nil {
-			return err
-		}
-	}
 
 	switch {
 	case commandExists("iptables"):
@@ -32,23 +23,15 @@ func setupRawNAT(rawIface string) error {
 				exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", comment, "-j", "MASQUERADE").Run()
 			}
 		}
-		if out, err := runCmd("iptables", "-w", "-t", "nat", "-I", "POSTROUTING", "1", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "MASQUERADE"); err != nil {
-			return fmt.Errorf("iptables MASQUERADE: %w (%s)", err, out)
-		}
-		if err := setupForwardRules(rawIface); err != nil {
-			return err
-		}
+		exec.Command("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "MASQUERADE").Run()
+		setupForwardRules(rawIface)
 		setupRawMSSClamping()
 		natType = "MASQUERADE iptables ✅"
 	case commandExists("nft"):
 		exec.Command("nft", "add", "table", "ip", "mrttraw").Run()
 		exec.Command("nft", "add", "chain", "ip", "mrttraw", "postrouting", "{ type nat hook postrouting priority 100; }").Run()
-		if out, err := runCmd("nft", "add", "rule", "ip", "mrttraw", "postrouting", "ip", "saddr", rawServerCIDR, "oifname", extIface, "masquerade"); err != nil {
-			return fmt.Errorf("nft MASQUERADE: %w (%s)", err, out)
-		}
-		if err := setupForwardRules(rawIface); err != nil {
-			return err
-		}
+		exec.Command("nft", "add", "rule", "ip", "mrttraw", "postrouting", "ip", "saddr", rawServerCIDR, "oifname", extIface, "masquerade").Run()
+		setupForwardRules(rawIface)
 		setupRawMSSClamping()
 		natType = "MASQUERADE nft ✅"
 	default:
@@ -90,29 +73,7 @@ func setupRawMSSClamping() {
 	}
 }
 
-func blockRawHostInput(iface string) error {
-	if commandExists("iptables") {
-		rule := []string{"INPUT", "-i", iface, "-m", "mark", "!", "--mark", localProxyMark + "/" + localProxyMark,
-			"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "DROP"}
-		if _, err := runCmd("iptables", append([]string{"-w", "-C"}, rule...)...); err == nil {
-			return nil
-		}
-		if out, err := runCmd("iptables", append([]string{"-w", "-I"}, rule...)...); err != nil {
-			return fmt.Errorf("iptables RAW INPUT: %w (%s)", err, out)
-		}
-		return nil
-	}
-	if commandExists("nft") {
-		_, _ = runCmd("nft", "add", "table", "inet", "mrtt")
-		_, _ = runCmd("nft", "add", "chain", "inet", "mrtt", "input", "{ type filter hook input priority -10; policy accept; }")
-		if out, err := runCmd("nft", "add", "rule", "inet", "mrtt", "input", "iifname", iface, "drop"); err != nil {
-			return fmt.Errorf("nft RAW INPUT: %w (%s)", err, out)
-		}
-	}
-	return nil
-}
-
-func setupForwardRules(iface string) error {
+func setupForwardRules(iface string) {
 	if commandExists("iptables") {
 		for i := 0; i < 5; i++ {
 			for _, comment := range []string{"MRTT_MANAGED", "WDTT_MANAGED"} {
@@ -120,20 +81,14 @@ func setupForwardRules(iface string) error {
 				exec.Command("iptables", "-D", "FORWARD", "-o", iface, "-m", "comment", "--comment", comment, "-j", "ACCEPT").Run()
 			}
 		}
-		for _, direction := range []string{"-i", "-o"} {
-			if out, err := runCmd("iptables", "-w", "-A", "FORWARD", direction, iface,
-				"-m", "comment", "--comment", "MRTT_MANAGED", "-j", "ACCEPT"); err != nil {
-				return fmt.Errorf("iptables FORWARD: %w (%s)", err, out)
-			}
-		}
-		return nil
+		exec.Command("iptables", "-A", "FORWARD", "-i", iface, "-m", "comment", "--comment", "MRTT_MANAGED", "-j", "ACCEPT").Run()
+		exec.Command("iptables", "-A", "FORWARD", "-o", iface, "-m", "comment", "--comment", "MRTT_MANAGED", "-j", "ACCEPT").Run()
+		return
 	}
-	exec.Command("nft", "add", "table", "inet", "mrtt").Run()
-	exec.Command("nft", "add", "chain", "inet", "mrtt", "forward", "{ type filter hook forward priority 0; policy accept; }").Run()
-	for _, direction := range []string{"iifname", "oifname"} {
-		if out, err := runCmd("nft", "add", "rule", "inet", "mrtt", "forward", direction, iface, "accept"); err != nil {
-			return fmt.Errorf("nft forward: %w (%s)", err, out)
-		}
+	if commandExists("nft") {
+		exec.Command("nft", "add", "table", "inet", "mrtt").Run()
+		exec.Command("nft", "add", "chain", "inet", "mrtt", "forward", "{ type filter hook forward priority 0; policy accept; }").Run()
+		exec.Command("nft", "add", "rule", "inet", "mrtt", "forward", "iifname", iface, "accept").Run()
+		exec.Command("nft", "add", "rule", "inet", "mrtt", "forward", "oifname", iface, "accept").Run()
 	}
-	return nil
 }

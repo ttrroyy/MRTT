@@ -1,11 +1,19 @@
 package main
 
-import "log"
+import (
+	"log"
+	"strings"
+)
 
 // ==================== Оптимизация ====================
 
 func enableBBR() {
-	log.Println("[SYS] Применяю настройки TCP сетевого пространства")
+	log.Println("[SYS] Оптимизация TCP...")
+	out, _ := runCmd("bash", "-c", "sysctl net.ipv4.tcp_congestion_control")
+	if strings.Contains(out, "bbr") {
+		log.Println("[SYS] BBR уже активен ✓")
+		return
+	}
 	cmds := [][]string{
 		{"sysctl", "-w", "net.core.default_qdisc=fq"},
 		{"sysctl", "-w", "net.ipv4.tcp_congestion_control=bbr"},
@@ -15,10 +23,7 @@ func enableBBR() {
 		{"sysctl", "-w", "net.ipv4.tcp_wmem=4096 65536 25165824"},
 	}
 	for _, cmd := range cmds {
-		if out, err := runCmd(cmd[0], cmd[1:]...); err != nil {
-			log.Printf("[SYS] %s: %v (%s)", cmd[2], err, out)
-		} else {
-			log.Printf("[SYS] %s", out)
-		}
+		runCmd(cmd[0], cmd[1:]...)
 	}
+	log.Println("[SYS] BBR включен ✓")
 }

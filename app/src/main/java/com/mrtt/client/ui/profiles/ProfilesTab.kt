@@ -49,13 +49,9 @@ import com.mrtt.client.ConnectionProfile
 import com.mrtt.client.ProfilesStore
 import android.widget.Toast
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
-import com.mrtt.client.AdminApiClient
-import com.mrtt.client.BINDING_PORT
 import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -483,11 +479,12 @@ fun ProfilesTab(
 
     LaunchedEffect(profiles) {
         val androidId = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
+        val dtlsPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
         while (true) {
             profiles.forEach { profile ->
                 if (profile.password.isNotBlank() && profile.peer.isNotBlank()) {
                     launch {
-                        val status = fetchProfileStatus(profile, androidId)
+                        val status = fetchProfileStatus(profile.peer, dtlsPort, profile.password, androidId)
                         if (status != null) {
                             deviceStatuses = deviceStatuses + (profile.id to status)
                         } else {
@@ -746,12 +743,13 @@ fun ProfilesTab(
                     onClick = {
                         val androidId = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
                         val deviceIdToSend = if (unbindOnlyCurrent) androidId else ""
+                        val dtlsPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
                         deviceStatuses = deviceStatuses + (target.id to (deviceStatuses[target.id] ?: ProfileDeviceStatus()).copy(isLoading = true))
                         scope.launch {
-                            val success = sendUnbindRequest(target, deviceIdToSend)
+                            val success = sendUnbindRequest(target.peer, dtlsPort, target.password, deviceIdToSend)
                             if (success) {
                                 Toast.makeText(context, if (unbindOnlyCurrent) "Устройство успешно отвязано!" else "Все привязки успешно сброшены!", Toast.LENGTH_SHORT).show()
-                                val status = fetchProfileStatus(target, androidId)
+                                val status = fetchProfileStatus(target.peer, dtlsPort, target.password, androidId)
                                 if (status != null) {
                                     deviceStatuses = deviceStatuses + (target.id to status)
                                 } else {
@@ -2081,50 +2079,99 @@ data class ProfileDeviceStatus(
 )
 
 private suspend fun fetchProfileStatus(
-    profile: ConnectionProfile,
+    peer: String,
+    dtlsPort: Int,
+    password: String,
     deviceId: String
 ): ProfileDeviceStatus? = withContext(Dispatchers.IO) {
-    val json = profileDeviceRequest(profile, "status", deviceId) ?: return@withContext null
-    ProfileDeviceStatus(
-        maxDevices = json.optInt("max_devices", 1),
-        boundDevices = json.optInt("bound_devices", 0),
-        activeDevices = json.optInt("active_devices", 0),
-        isCurrentBound = json.optBoolean("is_current_bound", false),
-        expiresAt = json.optLong("expires_at", 0L)
-    )
+	var conn: HttpURLConnection? = null
+	try {
+		val endpoint = "http://${PeerAddress.httpEndpoint(peer, dtlsPort)}"
+		val nonce = requestProfileChallenge(endpoint) ?: return@withContext null
+		val url = URL("$endpoint/api/profile/status")
+		conn = url.openConnection() as HttpURLConnection
+		conn.requestMethod = "POST"
+		conn.connectTimeout = 4000
+		conn.readTimeout = 4000
+		conn.useCaches = false
+		conn.doOutput = true
+		conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+		conn.setRequestProperty("Accept", "application/json")
+		val postData = profileProofBody("status", password, deviceId, nonce)
+		conn.outputStream.use { it.write(postData.toByteArray(Charsets.UTF_8)) }
+
+        val responseCode = conn.responseCode
+        if (responseCode == 200) {
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(text)
+            ProfileDeviceStatus(
+                maxDevices = json.optInt("max_devices", 1),
+                boundDevices = json.optInt("bound_devices", 0),
+                activeDevices = json.optInt("active_devices", 0),
+                isCurrentBound = json.optBoolean("is_current_bound", false),
+                expiresAt = json.optLong("expires_at", 0L)
+            )
+        } else {
+            null
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+        null
+    } finally {
+        conn?.disconnect()
+    }
 }
 
-private suspend fun sendUnbindRequest(profile: ConnectionProfile, deviceId: String): Boolean =
-    withContext(Dispatchers.IO) { profileDeviceRequest(profile, "unbind", deviceId) != null }
+private suspend fun sendUnbindRequest(
+    peer: String,
+    dtlsPort: Int,
+    password: String,
+    deviceId: String
+): Boolean = withContext(Dispatchers.IO) {
+    var conn: HttpURLConnection? = null
+	try {
+		val endpoint = "http://${PeerAddress.httpEndpoint(peer, dtlsPort)}"
+		val nonce = requestProfileChallenge(endpoint) ?: return@withContext false
+		val url = URL("$endpoint/api/profile/unbind")
+        conn = url.openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 4000
+        conn.readTimeout = 4000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
 
-private fun profileDeviceRequest(profile: ConnectionProfile, action: String, deviceId: String): JSONObject? {
-    return runCatching {
-        val access = profile.serverAccess.takeIf { it.isNotBlank() }?.let(::JSONObject)
-        val port = access?.optInt("bp", BINDING_PORT) ?: BINDING_PORT
-        val host = PeerAddress.host(profile.peer).removeSurrounding("[", "]")
-        val address = if (':' in host) "[$host]" else host
-        val endpoint = "https://$address:$port"
-        val pin = access?.optString("pin").orEmpty()
-        val client = if (pin.isBlank()) publicProfileApiClient else AdminApiClient.pinnedClient(host, port, pin)
-        val type = "application/x-www-form-urlencoded".toMediaType()
-        val challenge = Request.Builder().url("$endpoint/api/profile/challenge").post("".toRequestBody(type)).build()
-        val nonce = client.newCall(challenge).execute().use { response ->
-            if (!response.isSuccessful) return null
-            JSONObject(response.body?.string().orEmpty()).getString("nonce")
+		val postData = profileProofBody("unbind", password, deviceId, nonce)
+        conn.outputStream.use { os ->
+            os.write(postData.toByteArray(Charsets.UTF_8))
         }
-        check(nonce.isNotBlank())
-        val proof = profileProofBody(action, profile.password, deviceId, nonce)
-        val request = Request.Builder().url("$endpoint/api/profile/$action").post(proof.toRequestBody(type)).build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty())
-        }
-    }.getOrNull()
+
+        val responseCode = conn.responseCode
+        responseCode == 200
+    } catch (e: Exception) {
+        e.printStackTrace()
+        false
+    } finally {
+        conn?.disconnect()
+	}
 }
 
-private val publicProfileApiClient = OkHttpClient.Builder()
-    .followRedirects(false)
-    .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-    .build()
+private fun requestProfileChallenge(endpoint: String): String? {
+	var conn: HttpURLConnection? = null
+	return try {
+		conn = URL("$endpoint/api/profile/challenge").openConnection() as HttpURLConnection
+		conn.requestMethod = "POST"
+		conn.connectTimeout = 4000
+		conn.readTimeout = 4000
+		conn.doOutput = true
+		conn.outputStream.use { it.write(ByteArray(0)) }
+		if (conn.responseCode != 200) null
+		else JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).optString("nonce").takeIf { it.isNotBlank() }
+	} catch (_: Exception) {
+		null
+	} finally {
+		conn?.disconnect()
+	}
+}
 
 private fun profileProofBody(action: String, password: String, deviceId: String, nonce: String): String {
 	val idHash = MessageDigest.getInstance("SHA-256")

@@ -420,29 +420,29 @@ func RunSession(
 	defer stats.ActiveConnections.Add(-1)
 
 	// Запрос конфига
-	if tp.RawMode {
-		// GETCONF_RAW also acknowledges authorization on servers predating
-		// this client. Each worker waits for it before entering the dispatcher.
-		wantsRouting := getConfig && configCh != nil && tp.NativeSRTP != ""
-		ip, dnsCSV, mtu, rule, err := requestRawConfig(activeConn, deviceID, password, wantsRouting)
-		if err != nil {
-			return false, err
-		}
-		if ip == "" {
-			return false, errors.New("сервер ещё не подтвердил RAW-конфиг")
-		}
-		if getConfig && configCh != nil {
+	if getConfig && configCh != nil && tp.RawMode {
+		ip, dnsCSV, mtu, rule, confErr := requestRawConfig(activeConn, deviceID, password, tp.NativeSRTP != "")
+		if confErr != nil {
+			errStr := confErr.Error()
+			if strings.Contains(errStr, "FATAL_AUTH") {
+				return false, confErr
+			}
+			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
+		} else if ip != "" {
 			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
 			if rule != "" {
 				conf += "|" + rule
 			}
 			select {
 			case configCh <- conf:
+				configDelivered = true
 				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
 			default:
+				configDelivered = true
 				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
 			}
-			configDelivered = true
+		} else {
+			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
 		}
 	} else if getConfig && configCh != nil {
 		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)

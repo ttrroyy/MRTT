@@ -12,7 +12,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -59,7 +58,6 @@ type Server struct {
 	dnsFragmentTimeout       time.Duration
 	resolveDNSQueryFn        func([]byte) ([]byte, error)
 	dialStreamUpstreamFn     func(string, string, time.Duration) (net.Conn, error)
-	lookupSOCKSTargetIP      func(context.Context, string, string) ([]netip.Addr, error)
 	uploadCompressionMask    uint8
 	downloadCompressionMask  uint8
 	dropLogIntervalNanos     int64

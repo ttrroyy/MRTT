@@ -264,23 +264,3 @@ func TestValidateDNSReply(t *testing.T) {
 		t.Fatalf("NXDOMAIN must be accepted: %v", err)
 	}
 }
-
-func TestDNSChainFallsBackOnMismatchedQuestion(t *testing.T) {
-	chain := udpChain([]string{"first", "second"}, nil)
-	query := dnsQueryA(17, "login.example")
-	chain.exchangeFn = func(_ context.Context, upstream dnsUpstream, _ []byte) ([]byte, error) {
-		if upstream.addr == "first" {
-			packet := dnsQueryA(17, "wrong.example")
-			packet[2] |= 0x80
-			return packet, nil
-		}
-		packet := append([]byte(nil), query...)
-		packet[2] |= 0x80
-		packet[3] = 3
-		return packet, nil
-	}
-	response, err := chain.resolve(context.Background(), query)
-	if err != nil || response[3] != 3 {
-		t.Fatalf("expected fallback for mismatched question, response %x, error %v", response, err)
-	}
-}

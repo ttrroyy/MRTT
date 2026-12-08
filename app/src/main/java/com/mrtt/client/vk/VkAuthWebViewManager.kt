@@ -18,11 +18,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.net.http.SslError
 import android.os.Message
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -584,7 +586,7 @@ object VkAuthWebViewManager {
                         fun onTurnServer(json: String) {
                             val creds = parseTurnJson(json)
                             if (creds == null) {
-                                logAuth("Ответ VK не содержит полного набора параметров TURN", isError = true)
+                                logAuth("Неполный turn_server: $json", isError = true)
                                 return
                             }
                             logAuth("TURN получены")
@@ -621,6 +623,18 @@ object VkAuthWebViewManager {
                             return url.startsWith("intent://") || url.startsWith("vk://")
                         }
 
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: SslErrorHandler?,
+                            error: SslError?
+                        ) {
+                            val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
+                            if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
+                                handler?.proceed()
+                            } else {
+                                handler?.cancel()
+                            }
+                        }
                     }
                     webChromeClient = WebChromeClient()
                     // Без attach к иерархии со 2-го раза Chromium часто не дорисовывает SPA-кнопки.
@@ -1352,6 +1366,18 @@ class VkAuthActivity : ComponentActivity() {
                                                 return false
                                             }
 
+                                            override fun onReceivedSslError(
+                                                view: WebView?,
+                                                handler: SslErrorHandler?,
+                                                error: SslError?
+                                            ) {
+                                                val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
+                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
+                                                    handler?.proceed()
+                                                } else {
+                                                    handler?.cancel()
+                                                }
+                                            }
                                         }
                                         webChromeClient = object : WebChromeClient() {
                                             override fun onCreateWindow(
@@ -1545,7 +1571,7 @@ class VkAuthActivity : ComponentActivity() {
                 if (url.isNotBlank()) urls.add(url)
             }
             if (user.isBlank() || pass.isBlank() || urls.isEmpty()) {
-                VkAuthWebViewManager.logAuth("Ответ VK не содержит полного набора параметров TURN", isError = true)
+                VkAuthWebViewManager.logAuth("Неполный turn_server: $json", isError = true)
                 return
             }
             VkAuthWebViewManager.logAuth("TURN получены")

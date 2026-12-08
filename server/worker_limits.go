@@ -182,16 +182,6 @@ func rememberLeaseLimit(passwordID string, limit int) {
 // acquireRawSession counts a raw session for the config; false means the
 // config already has as many sessions as its server binding allows.
 func acquireRawSession(passwordID string) (func(), bool) {
-	limits, err := readWorkerLimits(workerLimitsFile)
-	if err != nil {
-		return nil, false
-	}
-	configLimit := maxBindingWorkers
-	for _, limit := range limits.Configs[passwordID] {
-		if limit > 0 && limit < configLimit {
-			configLimit = limit
-		}
-	}
 	sessionLimitsMu.Lock()
 	defer sessionLimitsMu.Unlock()
 	entry, limited := sessionLimits[passwordID]
@@ -199,10 +189,7 @@ func acquireRawSession(passwordID string) (func(), bool) {
 		delete(sessionLimits, passwordID)
 		limited = false
 	}
-	if limited && entry.limit > 0 {
-		configLimit = min(configLimit, entry.limit)
-	}
-	if rawSessionCount[passwordID] >= configLimit {
+	if limited && rawSessionCount[passwordID] >= entry.limit {
 		return nil, false
 	}
 	rawSessionCount[passwordID]++

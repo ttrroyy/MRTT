@@ -791,10 +791,8 @@ object TunnelManager {
 
     @SuppressLint("StaticFieldLeak")
     private fun startLogReader() {
-        val observedProcess = process ?: return
-        val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
-            var rawSetupJob: Job? = null
+            val observedProcess = process ?: return@launch
             val reader = observedProcess.inputStream.bufferedReader()
             var collectingRawConfig = false
             val rawConfigBuilder = StringBuilder()
@@ -803,7 +801,6 @@ object TunnelManager {
                 var lastResetTime = System.currentTimeMillis()
 
                 reader.forEachLine { line ->
-                    if (process !== observedProcess) return@forEachLine
                     // Периодический сброс счетчиков ошибок (раз в 60 сек)
                     val now = System.currentTimeMillis()
                     if (now - lastResetTime > 60000) {
@@ -1218,24 +1215,19 @@ object TunnelManager {
                             val ip = fields["IP"].orEmpty()
                             val dnsCsv = fields["DNS"].orEmpty()
                             val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
+                            val rawParams = currentParams
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
                                 failConnectionPipeline(ConnectionStep.RAW)
                                 updateLog("rawtun_conf_error", "[RAW] Некорректный конфиг от сервера или нет контекста", 99, true)
                             } else {
-                                rawSetupJob?.cancel()
-                                rawSetupJob = scope.launch(Dispatchers.Main) {
-                                    if (process !== observedProcess) return@launch
+                                scope.launch(Dispatchers.Main) {
                                     try {
-                                        RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, observedRawSocket, fields["ROUTING"].orEmpty())
-                                        if (process !== observedProcess) return@launch
+                                         RawTunEngine.start(rawCtx, ip, dnsCsv, mtu, rawTunSockName, fields["ROUTING"].orEmpty())
                                         markConnectionPipelineCompleted(ConnectionStep.RAW)
                                         finishConnectionPipeline()
                                         stats.value = "RAW $ip"
-                                    } catch (e: kotlinx.coroutines.CancellationException) {
-                                        throw e
                                     } catch (e: Exception) {
-                                        if (process !== observedProcess) return@launch
                                         failConnectionPipeline(ConnectionStep.RAW)
                                         val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
                                         updateLog("rawtun_start_error", msg, 99, true)
@@ -1302,7 +1294,6 @@ object TunnelManager {
                     updateLog("sys_error", "Процесс остановлен: ${e.message}", -1, true)
                 }
             } finally {
-                rawSetupJob?.cancel()
                 // Если процесс умер сам, ловим код выхода
                 try {
                     val exitCode = observedProcess.exitValue()

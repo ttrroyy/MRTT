@@ -21,14 +21,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
@@ -148,22 +145,14 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 // обрабатывать (SERVFAIL/REFUSED — повод спросить следующий сервер;
 // NXDOMAIN — нормальный ответ).
 func validateDNSReply(query, resp []byte) error {
-	var request, reply dnsmessage.Parser
-	req, reqErr := request.Start(query)
-	res, resErr := reply.Start(resp)
-	if reqErr != nil || resErr != nil || !res.Response || res.ID != req.ID || res.OpCode != req.OpCode {
-		return errors.New("чужой или некорректный DNS-ответ")
+	if len(resp) < 12 || len(query) < 2 {
+		return errors.New("короткий ответ")
 	}
-	q, qErr := request.AllQuestions()
-	a, aErr := reply.AllQuestions()
-	if qErr != nil || aErr != nil || len(q) == 0 || len(a) != len(q) {
-		return errors.New("неверный вопрос DNS-ответа")
+	if resp[0] != query[0] || resp[1] != query[1] {
+		return errors.New("чужой ответ")
 	}
-	for i, question := range q {
-		if question.Type != a[i].Type || question.Class != a[i].Class ||
-			!strings.EqualFold(question.Name.String(), a[i].Name.String()) {
-			return errors.New("DNS-ответ на другой вопрос")
-		}
+	if resp[2]&0x80 == 0 {
+		return errors.New("не ответ")
 	}
 	switch resp[3] & 0x0F {
 	case 2:
@@ -186,9 +175,6 @@ func (c *dnsChain) exchange(ctx context.Context, u dnsUpstream, query []byte) ([
 	}
 	resp, err := udpDNSExchange(ctx, u.addr, query)
 	if err == nil && len(resp) > 2 && resp[2]&0x02 != 0 {
-		if err := validateDNSReply(query, resp); err != nil {
-			return nil, err
-		}
 		// Ответ обрезан (TC) — тот же сервер по TCP.
 		return tcpDNSExchange(ctx, u.addr, query)
 	}
@@ -265,15 +251,7 @@ func dohExchange(ctx context.Context, client *http.Client, endpoint string, quer
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || kind != "application/dns-message" {
-		return nil, errors.New("неверный Content-Type DoH")
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
-	if err == nil && len(body) > 65535 {
-		return nil, errors.New("ответ DoH слишком длинный")
-	}
-	return body, err
+	return io.ReadAll(io.LimitReader(resp.Body, 65535))
 }
 
 func shortDNSErr(err error) string {

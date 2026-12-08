@@ -93,7 +93,7 @@ func drainTurnCredsResult() {
 
 func injectTurnCreds(link, user, pass string, urls []string) {
 	link = strings.TrimSpace(link)
-	addresses := normalizeTurnURLs(urls)
+	addresses := turnURLsToAddresses(urls)
 	if link == "" || user == "" || pass == "" || len(addresses) == 0 {
 		return
 	}
@@ -179,7 +179,7 @@ func handleTurnCredsStdinLine(line string) {
 		return
 	}
 	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-	normalized := normalizeTurnURLs(payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
 	payload.URLs = cloneStringSlice(normalized)
 	drainTurnCredsResult()
 	TurnCredsResultChan <- payload
@@ -214,7 +214,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 		if u, p, urls, ok := getInjectedTurnCreds(link); ok {
 			return u, p, urls, nil
 		}
-		return payload.User, payload.Pass, normalizeTurnURLs(payload.URLs), nil
+		return payload.User, payload.Pass, turnURLsToAddresses(payload.URLs), nil
 	case <-waitCtx.Done():
 		return "", "", nil, fmt.Errorf("VK account auth timeout: %w", waitCtx.Err())
 	}

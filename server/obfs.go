@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -281,7 +282,7 @@ const socketBufSize = 8 * 1024 * 1024
 // listenWrapped поднимает UDP-листенер с RTP-obfs. name — "dtls", "direct"
 // или "raw": попадает в ответы на диагностические пробы и в журнал.
 func listenWrapped(name string, addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.PacketListener, error) {
-	if keys == nil {
+	if keys == nil || keys.Count() == 0 {
 		return nil, errors.New("wrap: no active keys")
 	}
 	lc := pionudp.ListenConfig{ReadBufferSize: socketBufSize, WriteBufferSize: socketBufSize}
@@ -424,6 +425,39 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 	m, uErr := obfsUnwrapPacket(c.key, raw, p)
 	if uErr != nil {
+		// Если расшифровка старым ключом провалилась — возможно, пароль обновился!
+		// Пробуем пере-верифицировать пакет по всем активным ключам
+		key, keyID, m2, uErr2 := c.keys.Unwrap(raw, p)
+		if uErr2 == nil {
+			if !bytes.Equal(key, c.key) {
+				c.replay = replayWindow{}
+			}
+			if !c.replay.accept(raw) {
+				return 0, addr, errors.New("wrap: replay")
+			}
+			cfg, cfgErr := NewObfsConfig("audio")
+			if cfgErr != nil {
+				return 0, addr, fmt.Errorf("wrap: random config: %w", cfgErr)
+			}
+			writeState, stateErr := NewObfsState()
+			if stateErr != nil {
+				return 0, addr, fmt.Errorf("wrap: random state: %w", stateErr)
+			}
+			c.key = append([]byte(nil), key...) // На лету обновляем ключ сессии!
+			c.keyID = keyID
+			c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
+			wrapCredentialBindings.Store(c.bindingID, keyID)
+			c.obfsCfg = cfg
+			if len(raw) > 1 {
+				c.obfsCfg.PayloadType = raw[1] & 0x7F
+				if c.obfsCfg.PayloadType == 96 {
+					c.obfsCfg.PaddingMax = 60
+				}
+			}
+			c.obfsWrite = writeState
+			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
+			return m2, addr, nil
+		}
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
 	if !c.replay.accept(raw) {

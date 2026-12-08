@@ -68,7 +68,7 @@ func TestMintTeamsCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(creds.ServerAddrs, " "); got != "turn:192.0.2.1:19302 turn:192.0.2.2:19302?transport=udp" {
+	if got := strings.Join(creds.ServerAddrs, " "); got != "192.0.2.1:19302 192.0.2.2:19302" {
 		t.Errorf("addresses = %q", got)
 	}
 	if got := creds.ExpiresAt.Sub(deviceNow); got != 8*time.Hour-teamsExpiryMargin {

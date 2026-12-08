@@ -84,7 +84,7 @@ internal suspend fun addExit(context: Context, entry: ManagedServer, target: Man
     require(host.matches(Regex("[A-Za-z0-9.-]{1,253}"))) { "Выход по IPv6 не поддерживается" }
     require(!host.equals(PeerAddress.host(entry.ip), ignoreCase = true)) { "Выход должен быть на другом VPS" }
     val id = UUID.randomUUID().toString().replace("-", "").take(8)
-    AdminApiClient.configureServer(target.ip, target.apiPort, target.adminCertPin)
+    AdminApiClient.configureServer(target.ip, target.adminCertPin)
     val access = AdminApiClient.createPassword(target.ip, target.apiPort, target.adminApiToken, "", 365, 1,
         "Выход для ${entry.name.ifBlank { entry.ip }}")
     val password = (access as? AdminApiClient.Result.Success)?.value?.password

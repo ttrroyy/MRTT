@@ -109,7 +109,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     val serverPort = server.apiPort
     val adminCertPin = server.adminCertPin
 
-    AdminApiClient.configureServer(deployIp, serverPort, adminCertPin)
+    AdminApiClient.configureServer(deployIp, adminCertPin)
 
     var passwords by remember { mutableStateOf<List<AdminApiClient.AdminPassword>>(emptyList()) }
     // Какие аккаунты VK/MAX сервер выдаёт каждому конфигу (пароль → провайдер → аккаунт).

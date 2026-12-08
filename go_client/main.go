@@ -498,7 +498,7 @@ func main() {
 				attempt := 0
 				for {
 					attempt++
-					tunFile, fdErr = recvTunFD(ctx, *tunFdSock)
+					tunFile, fdErr = recvTunFD(*tunFdSock)
 					if fdErr == nil {
 						break
 					}

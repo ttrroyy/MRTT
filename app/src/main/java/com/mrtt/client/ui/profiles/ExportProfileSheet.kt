@@ -45,23 +45,22 @@ fun ExportProfileSheet(
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
-    val export by produceState<Pair<String?, Bitmap?>?>(null, profile, serverDtlsPort) {
-        value = null
-        val link = withContext(Dispatchers.IO) {
-            runCatching {
-                val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
-                val saved = TurnBindings(context).options(profile.id, exportPeer)
-                val preferred = SettingsStore(context).transportProvider(profile.id).first()
-                val binding = if (saved != null && preferred != null && saved.grants.any { it.provider == preferred })
-                    saved.copy(selected = preferred) else saved
-                LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer), binding)
-            }.getOrNull()
-        }
-        val bitmap = withContext(Dispatchers.Default) { link?.let { generateQrCode(it, 600) } }
-        value = link to bitmap
+    var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    val link by produceState<String?>(null, profile, serverDtlsPort) {
+        val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
+        value = withContext(Dispatchers.IO) { runCatching {
+            val saved = TurnBindings(context).options(profile.id, exportPeer)
+            val preferred = SettingsStore(context).transportProvider(profile.id).first()
+            val binding = if (saved != null && preferred != null && saved.grants.any { it.provider == preferred })
+                saved.copy(selected = preferred) else saved
+            LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer), binding)
+        }.getOrNull() }
     }
-    val link = export?.first
-    val qrBitmap = export?.second
+
+    LaunchedEffect(link) {
+        qrBitmap = withContext(Dispatchers.Default) { link?.let { generateQrCode(it, 600) } }
+    }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -114,23 +113,25 @@ fun ExportProfileSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        bitmap = qrBitmap.asImageBitmap(),
+                        bitmap = qrBitmap!!.asImageBitmap(),
                         contentDescription = "QR Code",
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-            } else if (export == null) {
-                CircularProgressIndicator()
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(220.dp)
+                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
             Text(
-                when {
-                    qrBitmap != null -> "Отсканируйте код в MRTT на другом устройстве"
-                    export == null -> "Подготовка ссылки…"
-                    link == null -> "Не удалось создать ссылку"
-                    else -> "Не удалось создать QR-код. Скопируйте ссылку или сохраните её в файл."
-                },
+                "Отсканируйте код в MRTT на другом устройстве",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center

@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -37,7 +36,7 @@ type bindingLease struct {
 	Password  string   `json:"password"`
 	URLs      []string `json:"urls"`
 	ExpiresAt int64    `json:"expires_at"`
-	Workers   int      `json:"workers,omitempty"`    // the most raw sessions the config may open
+	Workers   int      `json:"workers,omitempty"` // the most raw sessions the config may open
 	DNSDomain string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
 }
 
@@ -80,8 +79,6 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
 	requestSlots := make(chan struct{}, 16)
-	var accountMu sync.Mutex
-	inFlight := make(map[string]int)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -95,19 +92,13 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		registry, err := readBindingRegistry(path)
-		if err != nil {
+		select {
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
+		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		digest := sha256.Sum256(secret)
-		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
-		now := time.Now().Unix()
-		if !exists || grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
 		var request struct {
 			Provider string `json:"provider"`
 			Peer     string `json:"peer"`
@@ -116,31 +107,17 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if grant.Provider != request.Provider || grant.Peer != request.Peer {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		account := grant.Provider + ":" + grant.Account
-		accountMu.Lock()
-		if inFlight[account] >= 4 {
-			accountMu.Unlock()
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		inFlight[account]++
-		accountMu.Unlock()
-		defer func() {
-			accountMu.Lock()
-			if inFlight[account]--; inFlight[account] == 0 {
-				delete(inFlight, account)
-			}
-			accountMu.Unlock()
-		}()
-		select {
-		case requestSlots <- struct{}{}:
-			defer func() { <-requestSlots }()
-		default:
+		registry, err := readBindingRegistry(path)
+		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		digest := sha256.Sum256(secret)
+		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
+		now := time.Now().Unix()
+		if !exists || grant.Provider != request.Provider || grant.Peer != request.Peer ||
+			grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		socket := registry.Sockets[grant.Provider]
@@ -260,7 +237,7 @@ func validBindingLease(lease bindingLease, grant bindingGrant) bool {
 		return false
 	}
 	for _, address := range lease.URLs {
-		if (!strings.HasPrefix(address, "turn:") && !strings.HasPrefix(address, "turns:")) || len(address) > 512 {
+		if !strings.HasPrefix(address, "turn:") || len(address) > 512 {
 			return false
 		}
 	}

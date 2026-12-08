@@ -60,6 +60,7 @@ suspend fun fetchLatestReleaseInfo(
     localVersion: String? = null,
     includePrerelease: Boolean = false,
 ): AppReleaseInfo? = withContext(Dispatchers.IO) {
+    if (BuildConfig.APPLICATION_ID.startsWith("app.mrtt")) return@withContext null
     // Сначала API — там есть assets/.apk. Веб-редирект раньше брался первым и
     // возвращал версию без downloadUrl → в UI всегда «В браузере».
     var latestRelease = fetchReleaseFromLatestEndpoint(includePrerelease)

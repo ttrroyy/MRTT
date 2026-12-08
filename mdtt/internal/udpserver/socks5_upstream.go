@@ -9,12 +9,10 @@ package udpserver
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -80,57 +78,10 @@ func (s *Server) dialSOCKSStreamTargetContext(ctx context.Context, host string, 
 		return nil, err
 	}
 
-	addresses, err := s.resolveSOCKSTarget(ctx, host)
-	if err != nil {
-		return nil, err
+	if !s.useExternalSOCKS5 || len(targetPayload) == 0 {
+		return s.dialTCPTargetContext(ctx, net.JoinHostPort(host, strconv.Itoa(int(port))))
 	}
-	var dialErr error
-	for _, address := range addresses {
-		var conn net.Conn
-		if !s.useExternalSOCKS5 || len(targetPayload) == 0 {
-			conn, dialErr = s.dialTCPTargetContext(ctx, net.JoinHostPort(address.String(), strconv.Itoa(int(port))))
-		} else {
-			kind := byte(4)
-			if address.Is4() {
-				kind = 1
-			}
-			target := binary.BigEndian.AppendUint16(append([]byte{kind}, address.AsSlice()...), port)
-			conn, dialErr = s.dialExternalSOCKS5TargetContext(ctx, target)
-		}
-		if dialErr == nil {
-			return conn, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-	}
-	return nil, dialErr
-}
-
-func (s *Server) resolveSOCKSTarget(ctx context.Context, host string) ([]netip.Addr, error) {
-	host = strings.TrimSpace(host)
-	if address, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{address.Unmap()}, nil // caller already checked the literal
-	}
-	lookup := s.lookupSOCKSTargetIP
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupNetIP
-	}
-	addresses, err := lookup(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	allowed := make([]netip.Addr, 0, len(addresses))
-	for _, address := range addresses {
-		address = address.Unmap()
-		if address.IsValid() && address.Zone() == "" && validateSOCKSTargetHost(address.String()) == nil {
-			allowed = append(allowed, address)
-		}
-	}
-	if len(allowed) == 0 {
-		return nil, &blockedSOCKSTargetError{host: host}
-	}
-	return allowed, nil
+	return s.dialExternalSOCKS5TargetContext(ctx, targetPayload)
 }
 
 func validateSOCKSTargetHost(host string) error {
@@ -146,9 +97,6 @@ func validateSOCKSTargetHost(host string) error {
 
 	ip := net.ParseIP(trimmed)
 	if ip == nil {
-		if address, err := netip.ParseAddr(trimmed); err == nil && address.Zone() != "" {
-			return &blockedSOCKSTargetError{host: host}
-		}
 		return nil
 	}
 

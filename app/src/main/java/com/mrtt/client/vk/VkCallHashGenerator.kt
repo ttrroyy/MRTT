@@ -6,7 +6,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -107,7 +106,6 @@ object VkCallHashGenerator {
         val ua = WebSettings.getDefaultUserAgent(context)
         val cm = android.webkit.CookieManager.getInstance()
         val client = OkHttpClient.Builder()
-            .followRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .build()
@@ -149,14 +147,13 @@ object VkCallHashGenerator {
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
         val ua = WebSettings.getDefaultUserAgent(context)
-        var url = buildAuthorizeUrl().toHttpUrl()
+        var url = buildAuthorizeUrl()
 
         // Без non-local return из use/let/repeat — иначе ART VerifyError на части устройств.
         for (step in 0 until 12) {
             val request = Request.Builder()
                 .url(url)
-                .header("Cookie", cookieHeader.takeIf { url.host == "oauth.vk.com" }
-                    ?: android.webkit.CookieManager.getInstance().getCookie(url.toString()).orEmpty())
+                .header("Cookie", cookieHeader)
                 .header("User-Agent", ua)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .get()
@@ -170,25 +167,14 @@ object VkCallHashGenerator {
             if (token != null) return token
             val next = hop.nextUrl
             if (next.isNullOrBlank()) return null
-            url = url.resolve(next)?.takeIf(::isVkAuthUrl) ?: return null
+            url = next
         }
         return null
     }
 
-    private fun isVkAuthUrl(url: HttpUrl): Boolean =
-        url.isHttps && url.port == 443 && url.username.isEmpty() && url.password.isEmpty() &&
-            url.host in setOf("oauth.vk.com", "oauth.vk.ru", "login.vk.com", "login.vk.ru", "id.vk.com", "id.vk.ru",
-                "vk.com", "vk.ru", "m.vk.com", "m.vk.ru")
-
-    private fun extractRedirectToken(base: HttpUrl, target: String): String? {
-        val url = base.resolve(target) ?: return null
-        if (!isVkAuthUrl(url) || url.host != "oauth.vk.com" || url.encodedPath != "/blank.html") return null
-        return extractAccessToken(url.toString())
-    }
-
     private fun parseAuthorizeResponse(response: okhttp3.Response): HttpHop {
         val location = response.header("Location").orEmpty()
-        val fromLocation = extractRedirectToken(response.request.url, location)
+        val fromLocation = extractAccessToken(location)
         if (fromLocation != null) return HttpHop(token = fromLocation)
 
         if (location.isNotBlank()) return HttpHop(nextUrl = location)
@@ -198,7 +184,7 @@ object VkCallHashGenerator {
         val href = Regex("""location\.href\s*=\s*["']([^"']+)["']""")
             .find(body)?.groupValues?.getOrNull(1)
             .orEmpty()
-        val fromHref = extractRedirectToken(response.request.url, href)
+        val fromHref = extractAccessToken(href)
         if (fromHref != null) return HttpHop(token = fromHref)
 
         val grantUrl = Regex("""(https://login\.vk\.com/\?act=grant_access[^"'\\s<]+)""")

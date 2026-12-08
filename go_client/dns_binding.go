@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -35,8 +34,6 @@ type dnsTunnel struct {
 
 	mu        sync.Mutex
 	endpoint  string
-	childDone <-chan struct{}
-	retryAt   time.Time
 	announced string
 }
 
@@ -102,25 +99,18 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.endpoint != "" {
-		select {
-		case <-t.childDone:
-			t.endpoint = ""
-			t.childDone = nil
-		default:
-			return t.endpoint, nil
-		}
+		return t.endpoint, nil
 	}
-	if time.Now().Before(t.retryAt) {
-		return "", errors.New("MDTT: повторный запуск после ошибки ещё не готов")
-	}
-	defer func() {
-		if t.endpoint == "" {
-			t.retryAt = time.Now().Add(time.Second)
-		}
-	}()
 	if len(t.resolvers) == 0 {
 		return "", errors.New("MDTT: нет DNS-серверов")
 	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
 	// The working directory is the app's private files dir; Android has no /tmp.
 	dir, err := os.MkdirTemp(".", "mdtt-")
 	if err != nil {
@@ -133,7 +123,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	defer os.RemoveAll(dir)
 	config, _ := json.Marshal(map[string]any{
 		"DOMAINS": []string{t.domain}, "DATA_ENCRYPTION_METHOD": 5, "ENCRYPTION_KEY": t.key,
-		"PROTOCOL_TYPE": "TCP", "LISTEN_IP": "127.0.0.1", "LISTEN_PORT": 0,
+		"PROTOCOL_TYPE": "TCP", "LISTEN_IP": "127.0.0.1", "LISTEN_PORT": port,
 		"LOCAL_DNS_ENABLED": false, "LOCAL_DNS_CACHE_PERSIST_TO_FILE": false,
 		"AUTO_SAVE_RANKED_RESOLVERS": false, "SAVE_MTU_SERVERS_TO_FILE": false, "LOG_LEVEL": "WARN",
 		// One short HTTPS exchange, not a long tunnel: skip the throughput probes
@@ -152,59 +142,37 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	}
 	cmd := exec.Command(t.binary, "-json", configPath, "-resolvers", resolversPath)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "MRTT_MDTT_READY=1")
 	setChildDeathSignal(cmd)
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
+	output, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("MDTT не запустился: %w", err)
 	}
-	ready := make(chan string, 1)
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
 		scanner := bufio.NewScanner(output)
 		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if address, ok := strings.CutPrefix(line, "MRTT_MDTT_READY|"); ok {
-				host, port, err := net.SplitHostPort(address)
-				if err == nil && host == "127.0.0.1" && port != "0" {
-					select {
-					case ready <- address:
-					default:
-					}
-				}
-			} else if line != "" {
+			if line := strings.TrimSpace(scanner.Text()); line != "" {
 				log.Printf("[MDTT] %s", line)
 			}
 		}
-		_, _ = io.Copy(io.Discard, output)
-		_ = cmd.Wait()
+		cmd.Wait()
 	}()
 
-	startup := time.NewTimer(20 * time.Second)
-	defer startup.Stop()
-	select {
-	case address := <-ready:
-		select {
-		case <-done:
-			return "", errors.New("MDTT завершился во время запуска")
-		default:
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", address, time.Second)
+		if err == nil {
+			conn.Close()
+			break
 		}
-		log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers))
-		t.endpoint = "https://" + address + "/api/turn-binding"
-		t.childDone = done
-		return t.endpoint, nil
-	case <-done:
-		return "", errors.New("MDTT завершился до запуска локального сервера")
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		return "", ctx.Err()
-	case <-startup.C:
-		_ = cmd.Process.Kill()
-		return "", errors.New("MDTT не поднялся: проверьте домен MDTT и его NS-запись")
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			cmd.Process.Kill()
+			return "", errors.New("MDTT не поднялся: проверьте домен MDTT и его NS-запись")
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
+	log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers))
+	t.endpoint = "https://" + address + "/api/turn-binding"
+	return t.endpoint, nil
 }

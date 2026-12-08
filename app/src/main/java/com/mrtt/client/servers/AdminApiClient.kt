@@ -45,24 +45,20 @@ object AdminApiClient {
         data class Failure(val message: String) : Result<Nothing>()
     }
 
-    private val pins = ConcurrentHashMap<Pair<String, Int>, String>()
+    private val pins = ConcurrentHashMap<String, String>()
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
 
-    private fun endpointKey(host: String, port: Int) = host.trim().removeSurrounding("[", "]").lowercase() to port
-
-    fun configureServer(host: String, port: Int, certPin: String) {
-        pins[endpointKey(host, port)] = certPin.trim()
+    fun configureServer(host: String, certPin: String) {
+        pins[host.trim().lowercase()] = certPin.trim()
     }
 
-    private fun clientForHost(host: String, port: Int): OkHttpClient =
-        pinnedClient(host, port, pins[endpointKey(host, port)].orEmpty())
-
-    internal fun pinnedClient(host: String, port: Int, pin: String): OkHttpClient {
-        require(pin.startsWith("sha256/")) { "Сертификат сервера не сохранён. Обновите ссылку или сервер." }
-        val cacheKey = "${endpointKey(host, port)}|$pin"
+    private fun clientForHost(host: String): OkHttpClient {
+        val key = host.trim().lowercase()
+        val pin = pins[key].orEmpty()
+        require(pin.startsWith("sha256/") && pin.length > 10) { "Сертификат админ-панели не сохранён. Обновите сервер." }
+        val cacheKey = "$key|$pin"
         return clients.getOrPut(cacheKey) {
             val expected = Base64.decode(pin.removePrefix("sha256/"), Base64.DEFAULT)
-            require(expected.size == 32)
             val trustManager = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                     throw CertificateException("Client certificates are not accepted")
@@ -82,8 +78,7 @@ object AdminApiClient {
             sslContext.init(null, arrayOf(trustManager), null)
             OkHttpClient.Builder()
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
-                .hostnameVerifier { name, _ -> name.equals(host.removeSurrounding("[", "]"), ignoreCase = true) }
-                .followRedirects(false)
+                .hostnameVerifier { _, _ -> true }
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(8, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
@@ -145,7 +140,7 @@ object AdminApiClient {
                     .authorize(adminPassword)
                     .get()
                     .build()
-                clientForHost(host, port).newCall(request).execute().use { resp ->
+                clientForHost(host).newCall(request).execute().use { resp ->
                     val text = resp.body?.string()
                     if (!resp.isSuccessful) {
                         return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -179,7 +174,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBuilder.build())
                 .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
+            clientForHost(host).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -217,7 +212,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBuilder.build())
                 .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
+            clientForHost(host).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -243,7 +238,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBody)
                 .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
+            clientForHost(host).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -282,7 +277,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBody)
                 .build()
-            clientForHost(host, port).newCall(request).execute().use { resp ->
+            clientForHost(host).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -303,7 +298,7 @@ object AdminApiClient {
                     .authorize(adminPassword)
                     .post(formBody)
                     .build()
-                clientForHost(host, port).newCall(request).execute().use { resp ->
+                clientForHost(host).newCall(request).execute().use { resp ->
                     val text = resp.body?.string()
                     if (!resp.isSuccessful) {
                         return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -322,7 +317,7 @@ object AdminApiClient {
                 val builder = Request.Builder().url("${baseUrl(host, port)}$path").authorize(adminPassword)
                 if (body == null) builder.get()
                 else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-                clientForHost(host, port).newCall(builder.build()).execute().use { resp ->
+                clientForHost(host).newCall(builder.build()).execute().use { resp ->
                     val text = resp.body?.string()
                     if (resp.code == 404) return@withContext Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
                     if (!resp.isSuccessful) return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))

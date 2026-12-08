@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/pion/turn/v5"
 )
 
+// Транспорт до TURN-relay VK. Сама TURN/RTP-obfs логика от него не зависит,
+// меняется только то, как телефон доходит до сервера VK:
+//   - udp: как раньше;
+//   - tcp: STUN/ChannelData поверх обычного TCP (turn.NewSTUNConn).
+//
+// TURN по TLS проверяли: VK не выдаёт turns:-адресов и не принимает TLS на
+// своих TURN-серверах, поэтому такого транспорта нет.
 const (
 	turnTransportUDP = "udp"
 	turnTransportTCP = "tcp"
@@ -28,13 +33,14 @@ func normalizeTurnTransport(s string) string {
 	return turnTransportUDP
 }
 
-// Keep the advertised scheme and transport until a worker chooses its relay.
-func normalizeTurnURLs(urls []string) []string {
+// turnURLsToAddresses приводит turn_server.urls из ответа VK к виду host:port.
+func turnURLsToAddresses(urls []string) []string {
 	var addresses []string
-	for _, entry := range urls {
-		entry = strings.TrimSpace(entry)
-		if entry != "" && !strings.HasPrefix(entry, "stun:") && !strings.HasPrefix(entry, "stuns:") {
-			addresses = append(addresses, entry)
+	for _, urlStr := range urls {
+		clean := strings.Split(strings.TrimSpace(urlStr), "?")[0]
+		address := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
+		if address != "" {
+			addresses = append(addresses, address)
 		}
 	}
 	return addresses
@@ -77,7 +83,6 @@ func parseTurnHosts(s string) []string {
 type turnTarget struct {
 	Addr      string // host:port для dial и для turn.ClientConfig
 	Transport string
-	TLS       bool
 }
 
 // selectTurnTarget выбирает TURN-адрес для сессии idx: адреса VK по кругу.
@@ -91,32 +96,9 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 		idx = -idx
 	}
 	entry := entries[idx%len(entries)]
-	address, query, _ := strings.Cut(entry, "?")
-	address, secure := strings.CutPrefix(address, "turns:")
-	address, _ = strings.CutPrefix(address, "turn:")
-	transport := normalizeTurnTransport(tp.Transport)
-	defaultPort := defaultTURNPort
-	if secure {
-		transport = turnTransportTCP
-		defaultPort = "5349"
-	}
-	params, err := url.ParseQuery(query)
+	host, port, err := splitHostPortDefault(entry, defaultTURNPort)
 	if err != nil {
-		return turnTarget{}, fmt.Errorf("неверные параметры TURN URL: %w", err)
-	}
-	switch requested := strings.ToLower(params.Get("transport")); requested {
-	case "":
-	case turnTransportTCP, turnTransportUDP:
-		transport = requested
-	default:
-		return turnTarget{}, fmt.Errorf("неподдерживаемый транспорт TURN %q", requested)
-	}
-	if secure && transport != turnTransportTCP {
-		return turnTarget{}, fmt.Errorf("TURN с TLS требует TCP")
-	}
-	host, port, err := splitHostPortDefault(address, defaultPort)
-	if err != nil {
-		return turnTarget{}, fmt.Errorf("разбор TURN URL: %w", err)
+		return turnTarget{}, fmt.Errorf("разбор TURN URL %q: %w", entry, err)
 	}
 	if tp.Port != "" {
 		port = tp.Port
@@ -133,8 +115,7 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 	}
 	return turnTarget{
 		Addr:      net.JoinHostPort(host, port),
-		Transport: transport,
-		TLS:       secure,
+		Transport: normalizeTurnTransport(tp.Transport),
 	}, nil
 }
 
@@ -154,14 +135,7 @@ func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c
 func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer, error) {
 	if t.Transport == turnTransportTCP {
 		d := net.Dialer{Timeout: turnDialTimeout}
-		var c net.Conn
-		var err error
-		if t.TLS {
-			tlsDialer := tls.Dialer{NetDialer: &d, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
-			c, err = tlsDialer.DialContext(ctx, "tcp", t.Addr)
-		} else {
-			c, err = d.DialContext(ctx, "tcp", t.Addr)
-		}
+		c, err := d.DialContext(ctx, "tcp", t.Addr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
 		}

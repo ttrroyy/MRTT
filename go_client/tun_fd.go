@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"os"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -24,7 +22,7 @@ import (
 // первая попытка почти всегда получала connection refused. Инверсия убирает
 // гонку полностью — go_client уже слушает задолго до того, как Android вообще
 // начнёт establish().
-func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
+func recvTunFD(sockPath string) (*os.File, error) {
 	rawDiagf("recvTunFD: listen unix %q", sockPath)
 	addr, err := net.ResolveUnixAddr("unix", sockPath)
 	if err != nil {
@@ -37,11 +35,6 @@ func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock listen: %w", err)
 	}
 	defer ln.Close()
-	stopListener := context.AfterFunc(ctx, func() { ln.Close() })
-	defer stopListener()
-	if err := ln.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
-		return nil, err
-	}
 	rawDiagf("recvTunFD: listening, waiting for Android to connect...")
 
 	uc, err := ln.AcceptUnix()
@@ -50,11 +43,6 @@ func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock accept: %w", err)
 	}
 	defer uc.Close()
-	stopConnection := context.AfterFunc(ctx, func() { uc.Close() })
-	defer stopConnection()
-	if err := uc.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return nil, err
-	}
 	rawDiagf("recvTunFD: accept OK, waiting for SCM_RIGHTS...")
 
 	buf := make([]byte, 4)
@@ -85,13 +73,6 @@ func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock: fd не получен")
 	}
 
-	for _, extra := range fds[1:] {
-		unix.Close(extra)
-	}
-	if err := ctx.Err(); err != nil {
-		unix.Close(fds[0])
-		return nil, err
-	}
 	rawDiagf("recvTunFD: received fd=%d", fds[0])
 	return os.NewFile(uintptr(fds[0]), "tun"), nil
 }
