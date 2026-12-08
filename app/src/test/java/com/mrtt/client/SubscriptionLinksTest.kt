@@ -1,8 +1,8 @@
 package com.mrtt.client
 
-import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
-import java.net.InetSocketAddress
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.util.Base64
 import javax.crypto.Cipher
@@ -39,25 +39,72 @@ class SubscriptionLinksTest {
     }
 
     @Test
+    fun damagedMrttEntriesRejectRefreshButForeignEntriesDoNot() = runBlocking {
+        val valid = link("connect?v=2&host=vpn.example&peer=56000&password=example")
+        val mixed = "vless://skip\n$valid"
+        val broken = listOf("$mixed\nmrtt://!", """["$valid",{"protocol":"mrtt","password":"missing-server"}]""")
+        for (body in broken) {
+            assertTrue(SubscriptionImport.fetch("https://example.com/subscription") { url ->
+                response(url, 200, body = body.toByteArray())
+            }.isFailure)
+        }
+        assertEquals(1, SubscriptionImport.fetch("https://example.com/subscription") { url ->
+            response(url, 200, body = mixed.toByteArray())
+        }.getOrThrow().profiles.size)
+    }
+
+    @Test
+    fun profileVariantsHaveStableSeparateIdentities() {
+        val first = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"yandex"}"""
+        val second = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"google"}"""
+        fun ids(body: String) = SubscriptionImport.parsePayload(body)!!.profiles.map { it.subscriptionIdentity() }
+        val variants = ids("[$first,$second,$first]")
+        assertNotEquals(variants[0], variants[1])
+        assertEquals(variants[0], variants[2])
+        assertEquals(variants.take(2).reversed(), ids("[$second,$first]"))
+        val withId = first.replace("{", """{"id":"stable",""")
+        val updated = withId.replace("yandex", "google").replace("56000", "56003")
+        assertEquals(ids("[$withId]"), ids("[$updated]"))
+    }
+
+    @Test
     fun remoteSubscriptionIsFetchedAndUsesHeaderTitle() = runBlocking {
         val mrtt = link("connect?v=2&host=vpn.example&peer=56800&password=example")
         val body = Base64.getEncoder().encode("vless://skip\n$mrtt".toByteArray())
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/subscription/mrtt") { exchange ->
-            exchange.responseHeaders.add("Profile-Title", "base64:" +
-                Base64.getEncoder().encodeToString("Подписка панели".toByteArray()))
-            exchange.sendResponseHeaders(200, body.size.toLong())
-            exchange.responseBody.use { it.write(body) }
-        }
-        server.start()
-        try {
-            val url = "http://127.0.0.1:${server.address.port}/subscription/mrtt"
-            assertTrue(SubscriptionImport.isRemoteURL(url))
-            val parsed = SubscriptionImport.fetch(url).getOrThrow()
-            assertEquals("Подписка панели", parsed.subscriptionName)
-            assertEquals("vpn.example:56800", parsed.profiles.single().peer)
-        } finally {
-            server.stop(0)
-        }
+        val title = "base64:" + Base64.getEncoder().encodeToString("Подписка панели".toByteArray())
+        val parsed = SubscriptionImport.fetch("https://example.com/subscription") { url ->
+            response(url, 200, mapOf("Profile-Title" to title), body)
+        }.getOrThrow()
+        assertEquals("Подписка панели", parsed.subscriptionName)
+        assertEquals("vpn.example:56800", parsed.profiles.single().peer)
     }
+
+    @Test
+    fun rejectsCleartextAndOversizedSubscriptions() = runBlocking {
+        var requests = 0
+        val redirect = SubscriptionImport.fetch("https://example.com/subscription") { url ->
+            requests++
+            response(url, 302, mapOf("Location" to "http://example.com/subscription"))
+        }
+        assertTrue(redirect.isFailure)
+        assertEquals(1, requests)
+        val cleartext = SubscriptionImport.fetch("http://example.com/subscription") {
+            error("Cleartext subscription must be rejected before opening a connection")
+        }
+        assertTrue(cleartext.isFailure)
+        val oversized = SubscriptionImport.fetch("https://example.com/subscription") { url ->
+            response(url, 200, body = ByteArray(2 * 1024 * 1024 + 1))
+        }
+        assertTrue(oversized.isFailure)
+    }
+
+    private fun response(url: URL, code: Int, headers: Map<String, String> = emptyMap(), body: ByteArray = byteArrayOf()) =
+        object : HttpURLConnection(url) {
+            override fun connect() {}
+            override fun disconnect() {}
+            override fun usingProxy() = false
+            override fun getResponseCode() = code
+            override fun getHeaderField(name: String) = headers[name]
+            override fun getInputStream() = body.inputStream()
+        }
 }

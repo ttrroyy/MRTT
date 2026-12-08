@@ -175,7 +175,7 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 		return "", "", nil, errors.New("неверный ответ сервера привязки TURN")
 	}
 	now := time.Now().Unix()
-	urls := turnURLsToAddresses(result.URLs)
+	urls := normalizeTurnURLs(result.URLs)
 	if len(result.Username) == 0 || len(result.Username) > 512 || len(result.Password) == 0 ||
 		len(result.Password) > 512 || len(urls) == 0 || len(urls) > 8 ||
 		result.ExpiresAt <= now+10 || result.ExpiresAt > now+600 {

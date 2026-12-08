@@ -719,10 +719,52 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveCurrentProfile(id: String, name: String) {
+    internal data class SavedConnection(
+        val id: String,
+        val peer: String,
+        val hashes: String,
+        val secondaryHash: String,
+        val workers: Int,
+        val listenPort: Int,
+        val sni: String,
+        val password: String,
+        val protocol: String,
+        val diagKey: String,
+        val goDns: String
+    )
+
+    internal suspend fun savedConnection(): SavedConnection {
+        val prefs = dataStore.data.first()
+        return SavedConnection(
+            prefs[CURRENT_PROFILE_ID].orEmpty(), prefs[PEER].orEmpty(), prefs[VK_HASHES].orEmpty(),
+            prefs[SECONDARY_VK_HASH].orEmpty(), prefs[WORKERS_PER_HASH] ?: 9, prefs[LISTEN_PORT] ?: 9000,
+            prefs[SNI].orEmpty(), readSecret(prefs, CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD),
+            prefs[PROTOCOL] ?: "udp", readSecret(prefs, DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED),
+            prefs[PROFILE_GO_DNS]?.takeIf(String::isNotBlank)?.let(::profileGoDnsArg) ?: globalGoDnsArg()
+        )
+    }
+
+    internal suspend fun selectProfile(profile: ConnectionProfile, peer: String, hashes: String, defaultTunnel: Boolean) {
         dataStore.edit { prefs ->
-            prefs[CURRENT_PROFILE_ID] = id
-            prefs[CURRENT_PROFILE_NAME] = name
+            prefs[CURRENT_PROFILE_ID] = profile.id
+            prefs[CURRENT_PROFILE_NAME] = profile.name
+            prefs[PEER] = peer
+            prefs[VK_HASHES] = cleanVkHashes(hashes)
+            prefs[SECONDARY_VK_HASH] = ""
+            prefs[WORKERS_PER_HASH] = profile.workersPerHash
+            prefs[PROTOCOL] = "udp"
+            prefs[LISTEN_PORT] = profile.listenPort
+            prefs[SNI] = ""
+            prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, profile.password)
+            prefs.putSecret(DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED, profile.diagKey.trim())
+            val goDns = profile.goDns.orEmpty().trim()
+            val mdttDns = profile.mdttDns.orEmpty().trim()
+            if (goDns.isBlank()) prefs.remove(PROFILE_GO_DNS) else prefs[PROFILE_GO_DNS] = goDns
+            if (mdttDns.isBlank()) prefs.remove(PROFILE_MDTT_DNS) else prefs[PROFILE_MDTT_DNS] = mdttDns
+            if (defaultTunnel) {
+                prefs[CONNECTION_MODE] = normalizeConnectionMode(CONNECTION_MODE_VPN)
+                prefs[NO_DTLS_ENABLED] = false
+            }
         }
     }
 
@@ -783,14 +825,8 @@ class SettingsStore(context: Context) {
         sni: String = "",
     ) {
         dataStore.edit { prefs ->
-            val cleanVkHashes = vkHashes.split(Regex("[,\\s\\n]+"))
-                .map { stripVkUrlStatic(it) }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .joinToString(",")
-
             prefs[PEER] = peer
-            prefs[VK_HASHES] = cleanVkHashes
+            prefs[VK_HASHES] = cleanVkHashes(vkHashes)
             prefs[SECONDARY_VK_HASH] = secondaryVkHash
             prefs[WORKERS_PER_HASH] = workersPerHash
             prefs[PROTOCOL] = protocol
@@ -798,6 +834,12 @@ class SettingsStore(context: Context) {
             prefs[SNI] = sni
         }
     }
+
+    private fun cleanVkHashes(vkHashes: String): String = vkHashes.split(Regex("[,\\s\\n]+"))
+                .map { stripVkUrlStatic(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(",")
 
     suspend fun saveManualPortsEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->

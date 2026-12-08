@@ -45,20 +45,24 @@ object AdminApiClient {
         data class Failure(val message: String) : Result<Nothing>()
     }
 
-    private val pins = ConcurrentHashMap<String, String>()
+    private val pins = ConcurrentHashMap<Pair<String, Int>, String>()
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
 
-    fun configureServer(host: String, certPin: String) {
-        pins[host.trim().lowercase()] = certPin.trim()
+    private fun endpointKey(host: String, port: Int) = host.trim().removeSurrounding("[", "]").lowercase() to port
+
+    fun configureServer(host: String, port: Int, certPin: String) {
+        pins[endpointKey(host, port)] = certPin.trim()
     }
 
-    private fun clientForHost(host: String): OkHttpClient {
-        val key = host.trim().lowercase()
-        val pin = pins[key].orEmpty()
-        require(pin.startsWith("sha256/") && pin.length > 10) { "Сертификат админ-панели не сохранён. Обновите сервер." }
-        val cacheKey = "$key|$pin"
+    private fun clientForHost(host: String, port: Int): OkHttpClient =
+        pinnedClient(host, port, pins[endpointKey(host, port)].orEmpty())
+
+    internal fun pinnedClient(host: String, port: Int, pin: String): OkHttpClient {
+        require(pin.startsWith("sha256/")) { "Сертификат сервера не сохранён. Обновите ссылку или сервер." }
+        val cacheKey = "${endpointKey(host, port)}|$pin"
         return clients.getOrPut(cacheKey) {
             val expected = Base64.decode(pin.removePrefix("sha256/"), Base64.DEFAULT)
+            require(expected.size == 32)
             val trustManager = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                     throw CertificateException("Client certificates are not accepted")
@@ -66,6 +70,7 @@ object AdminApiClient {
 
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                     val certificate = chain?.firstOrNull() ?: throw CertificateException("Server certificate is missing")
+                    certificate.checkValidity()
                     val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
                     if (!MessageDigest.isEqual(expected, actual)) {
                         throw CertificateException("Server certificate does not match saved fingerprint")
@@ -78,7 +83,8 @@ object AdminApiClient {
             sslContext.init(null, arrayOf(trustManager), null)
             OkHttpClient.Builder()
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
-                .hostnameVerifier { _, _ -> true }
+                .hostnameVerifier { name, _ -> name.equals(host.removeSurrounding("[", "]"), ignoreCase = true) }
+                .followRedirects(false)
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(8, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
@@ -140,7 +146,7 @@ object AdminApiClient {
                     .authorize(adminPassword)
                     .get()
                     .build()
-                clientForHost(host).newCall(request).execute().use { resp ->
+                clientForHost(host, port).newCall(request).execute().use { resp ->
                     val text = resp.body?.string()
                     if (!resp.isSuccessful) {
                         return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -174,7 +180,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBuilder.build())
                 .build()
-            clientForHost(host).newCall(request).execute().use { resp ->
+            clientForHost(host, port).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -212,7 +218,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBuilder.build())
                 .build()
-            clientForHost(host).newCall(request).execute().use { resp ->
+            clientForHost(host, port).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -238,7 +244,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBody)
                 .build()
-            clientForHost(host).newCall(request).execute().use { resp ->
+            clientForHost(host, port).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -277,7 +283,7 @@ object AdminApiClient {
                 .authorize(adminPassword)
                 .post(formBody)
                 .build()
-            clientForHost(host).newCall(request).execute().use { resp ->
+            clientForHost(host, port).newCall(request).execute().use { resp ->
                 val text = resp.body?.string()
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -298,7 +304,7 @@ object AdminApiClient {
                     .authorize(adminPassword)
                     .post(formBody)
                     .build()
-                clientForHost(host).newCall(request).execute().use { resp ->
+                clientForHost(host, port).newCall(request).execute().use { resp ->
                     val text = resp.body?.string()
                     if (!resp.isSuccessful) {
                         return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
@@ -317,7 +323,7 @@ object AdminApiClient {
                 val builder = Request.Builder().url("${baseUrl(host, port)}$path").authorize(adminPassword)
                 if (body == null) builder.get()
                 else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-                clientForHost(host).newCall(builder.build()).execute().use { resp ->
+                clientForHost(host, port).newCall(builder.build()).execute().use { resp ->
                     val text = resp.body?.string()
                     if (resp.code == 404) return@withContext Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
                     if (!resp.isSuccessful) return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))

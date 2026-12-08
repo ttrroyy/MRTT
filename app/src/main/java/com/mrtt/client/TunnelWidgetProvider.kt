@@ -3,6 +3,7 @@ package com.mrtt.client
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,10 +23,10 @@ class TunnelWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
+    companion object {
+        const val ACTION_TOGGLE = BuildConfig.APPLICATION_ID + ".ACTION_TOGGLE"
 
-        if (intent.action == ACTION_TOGGLE) {
+        internal fun handleToggle(context: Context) {
             if (TunnelManager.running.value) {
                 TunnelControl.stop(context)
             } else {
@@ -52,10 +53,6 @@ class TunnelWidgetProvider : AppWidgetProvider() {
                 }
             }
         }
-    }
-
-    companion object {
-        const val ACTION_TOGGLE = BuildConfig.APPLICATION_ID + ".ACTION_TOGGLE"
 
         fun updateWidgetState(context: Context, running: Boolean, statsText: String?) {
             val appWidgetManager = AppWidgetManager.getInstance(context)
@@ -80,8 +77,8 @@ class TunnelWidgetProvider : AppWidgetProvider() {
                     views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#3DDC84")) // Green play button
                 }
                 
-                // Set click listener
-                val intent = Intent(context, TunnelWidgetProvider::class.java).apply {
+                // Set click listener (targets non-exported receiver so third-party apps cannot toggle VPN)
+                val intent = Intent(context, TunnelWidgetToggleReceiver::class.java).apply {
                     action = ACTION_TOGGLE
                 }
                 val pendingIntent = PendingIntent.getBroadcast(
@@ -114,7 +111,7 @@ class TunnelWidgetProvider : AppWidgetProvider() {
                 views.setInt(R.id.widget_toggle_button, "setColorFilter", android.graphics.Color.parseColor("#3DDC84"))
             }
             
-            val intent = Intent(context, TunnelWidgetProvider::class.java).apply {
+            val intent = Intent(context, TunnelWidgetToggleReceiver::class.java).apply {
                 action = ACTION_TOGGLE
             }
             val pendingIntent = PendingIntent.getBroadcast(
@@ -145,6 +142,14 @@ class TunnelWidgetProvider : AppWidgetProvider() {
                 )
                 pendingIntent.send()
             }
+        }
+    }
+}
+
+class TunnelWidgetToggleReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == TunnelWidgetProvider.ACTION_TOGGLE) {
+            TunnelWidgetProvider.handleToggle(context)
         }
     }
 }

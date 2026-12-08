@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,27 +25,32 @@ import (
 )
 
 const (
-	localProxyPort    = 10666
-	localProxyMark    = "0x4d52"
-	localProxyTable   = "19794"
-	localProxyPref    = "9000"
-	localProxyChain   = "MRTT_LPROXY"
-	localProxyUDPIdle = 60 * time.Second
-	localProxyTCPMax  = 2048
-	localProxyUDPMax  = 2048
-	socksTimeout      = 5 * time.Second
+	localProxyPort         = 10666
+	localProxyMark         = "0x4d52"
+	localProxyTable        = "19794"
+	localProxyPref         = "10602"
+	localProxyProtocol     = "241"
+	localProxyChain        = "MRTT_LPROXY"
+	localProxyCascadeChain = "MRTT_LPROXY_CASCADE"
+	localProxyUDPIdle      = 60 * time.Second
+	localProxyTCPMax       = 2048
+	localProxyUDPMax       = 2048
+	socksTimeout           = 5 * time.Second
 )
 
 var localProxyBypass = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
 	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
 
 type localProxy struct {
-	mu      sync.Mutex
-	profile *localProxyProfile
-	err     string
-	started bool
-	tcp     chan struct{}
-	flows   map[string]*udpFlow
+	mu             sync.Mutex
+	profile        *localProxyProfile
+	err            string
+	started        bool
+	tcp            chan struct{}
+	flows          map[string]*udpFlow
+	active         context.Context
+	cancel         context.CancelFunc
+	cascadeSources []string
 }
 
 var localProxyRuntime = &localProxy{tcp: make(chan struct{}, localProxyTCPMax), flows: map[string]*udpFlow{}}
@@ -55,14 +61,14 @@ func (p *localProxy) lastError() string {
 	return p.err
 }
 
-func (p *localProxy) current() *localProxyProfile {
+func (p *localProxy) current() (*localProxyProfile, context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.profile == nil {
-		return nil
+		return nil, nil
 	}
 	copy := *p.profile
-	return &copy
+	return &copy, p.active
 }
 
 // apply switches the clients' traffic to the profile, or back to the direct exit when it is nil.
@@ -70,6 +76,7 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if profile == nil {
+		p.stopFlowsLocked()
 		p.profile, p.err = nil, ""
 		if !noNAT {
 			removeLocalProxyRules()
@@ -79,6 +86,21 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	if noNAT {
 		return errLocalProxyUnsupported
 	}
+	control, err := socksDial(profile)
+	if err != nil {
+		p.err = fmt.Sprintf("SOCKS5: не удалось подключиться или пройти авторизацию: %v", err)
+		return errors.New(p.err)
+	}
+	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	control.Close()
+	if err != nil {
+		p.err = fmt.Sprintf("SOCKS5: UDP ASSOCIATE: %v", err)
+		return errors.New(p.err)
+	}
+	if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
+		p.err = "SOCKS5: не выдан UDP-порт"
+		return errors.New(p.err)
+	}
 	if !p.started {
 		if err := p.listen(); err != nil {
 			p.err = err.Error()
@@ -86,16 +108,59 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 		}
 		p.started = true
 	}
+	if p.profile == nil {
+		if err := installLocalProxyRules(p.cascadeSources); err != nil {
+			p.err = err.Error()
+			removeLocalProxyRules()
+			return err
+		}
+	}
+	p.stopFlowsLocked()
+	p.active, p.cancel = context.WithCancel(context.Background())
 	copy := *profile
 	p.profile = &copy
-	if err := installLocalProxyRules(); err != nil {
-		p.profile, p.err = nil, err.Error()
-		removeLocalProxyRules()
-		return err
-	}
 	p.err = ""
 	log.Printf("[LPROXY] Трафик клиентов идёт через SOCKS5 127.0.0.1:%d (%s)", profile.Port, profile.Name)
 	return nil
+}
+
+func (p *localProxy) setCascadeSources(sources []string) error {
+	slices.Sort(sources)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if slices.Equal(p.cascadeSources, sources) {
+		return nil
+	}
+	if p.profile != nil {
+		if err := writeProxyCascadeSources(sources); err != nil {
+			return err
+		}
+	}
+	p.cascadeSources = sources
+	return nil
+}
+
+func writeProxyCascadeSources(sources []string) error {
+	var rules strings.Builder
+	fmt.Fprintf(&rules, "*mangle\n-F %s\n", localProxyCascadeChain)
+	for _, address := range sources {
+		fmt.Fprintf(&rules, "-A %s -s %s/32 -j ACCEPT\n", localProxyCascadeChain, address)
+	}
+	rules.WriteString("COMMIT\n")
+	cmd := exec.Command("iptables-restore", "-w", "--noflush")
+	cmd.Stdin = strings.NewReader(rules.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("не удалось обновить исключения каскада SOCKS5: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (p *localProxy) stopFlowsLocked() {
+	if p.cancel != nil {
+		p.cancel()
+		p.cancel = nil
+	}
+	clear(p.flows)
 }
 
 func transparentControl(recvOrigDst bool) func(string, string, syscall.RawConn) error {
@@ -147,21 +212,42 @@ func removeLocalProxyRules() {
 	}
 	exec.Command("iptables", "-t", "mangle", "-F", localProxyChain).Run()
 	exec.Command("iptables", "-t", "mangle", "-X", localProxyChain).Run()
-	for i := 0; i < 5; i++ {
-		if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref).Run() != nil {
-			break
-		}
+	exec.Command("iptables", "-t", "mangle", "-F", localProxyCascadeChain).Run()
+	exec.Command("iptables", "-t", "mangle", "-X", localProxyCascadeChain).Run()
+	mark := localProxyMark + "/" + localProxyMark
+	// Remove the table route only if the owned rule was present.
+	if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref,
+		"fwmark", mark, "lookup", localProxyTable, "protocol", localProxyProtocol).Run() == nil {
+		exec.Command("ip", "-4", "route", "del", "local", "0.0.0.0/0", "dev", "lo",
+			"table", localProxyTable, "proto", localProxyProtocol).Run()
 	}
-	exec.Command("ip", "-4", "route", "flush", "table", localProxyTable).Run()
 }
 
-func installLocalProxyRules() error {
+func installLocalProxyRules(sources []string) error {
 	if !commandExists("iptables") {
 		return errors.New("локальный прокси: нужен iptables с модулем TPROXY")
 	}
 	removeLocalProxyRules()
+	routes, err := runCmd("ip", "-j", "-4", "route", "show", "table", localProxyTable)
+	if err != nil && !strings.Contains(routes, "FIB table does not exist") {
+		return fmt.Errorf("проверка таблицы SOCKS5: %w (%s)", err, routes)
+	}
+	if err == nil && routes != "[]" {
+		return fmt.Errorf("таблица маршрутизации SOCKS5 %s занята", localProxyTable)
+	}
+	legacyRules, err := runCmd("ip", "-N", "-4", "rule", "show", "pref", "9000")
+	if err != nil {
+		return fmt.Errorf("проверка старых правил SOCKS5: %w", err)
+	}
+	if strings.Contains(legacyRules, "fwmark "+localProxyMark) {
+		return errors.New("обнаружено старое правило SOCKS5 с приоритетом 9000")
+	}
 	port, mark := strconv.Itoa(localProxyPort), localProxyMark+"/"+localProxyMark
-	commands := [][]string{{"iptables", "-t", "mangle", "-N", localProxyChain}}
+	commands := [][]string{
+		{"iptables", "-t", "mangle", "-N", localProxyCascadeChain},
+		{"iptables", "-t", "mangle", "-N", localProxyChain},
+		{"iptables", "-t", "mangle", "-A", localProxyChain, "-j", localProxyCascadeChain},
+	}
 	for _, cidr := range localProxyBypass {
 		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})
 	}
@@ -170,15 +256,19 @@ func installLocalProxyRules() error {
 			"-j", "TPROXY", "--on-port", port, "--tproxy-mark", mark})
 	}
 	commands = append(commands,
-		[]string{"ip", "-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", localProxyTable},
-		[]string{"ip", "-4", "rule", "add", "pref", localProxyPref, "fwmark", mark, "lookup", localProxyTable},
-		[]string{"iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain})
+		[]string{"ip", "-4", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", localProxyTable, "proto", localProxyProtocol},
+		[]string{"ip", "-4", "rule", "add", "pref", localProxyPref, "fwmark", mark, "lookup", localProxyTable, "protocol", localProxyProtocol})
 	for _, args := range commands {
 		if err := runLocalProxyCommand(args...); err != nil {
+			exec.Command("ip", "-4", "route", "del", "local", "0.0.0.0/0", "dev", "lo",
+				"table", localProxyTable, "proto", localProxyProtocol).Run()
 			return fmt.Errorf("локальный прокси: %w", err)
 		}
 	}
-	return nil
+	if err := writeProxyCascadeSources(sources); err != nil {
+		return err
+	}
+	return runLocalProxyCommand("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain)
 }
 
 // fromClient: only the clients' raw subnet may use the interceptor (it listens on 0.0.0.0).
@@ -212,21 +302,26 @@ func (p *localProxy) handleTCP(conn net.Conn) {
 	defer conn.Close()
 	src := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
 	dst := conn.LocalAddr().(*net.TCPAddr).AddrPort()
-	profile := p.current()
+	profile, ctx := p.current()
 	if profile == nil || !fromClient(src.Addr()) {
 		return
 	}
 	upstream, err := socksDial(profile)
-	if err == nil {
-		_, err = socksRequest(upstream, 1, dst)
-	}
 	if err != nil {
-		if upstream != nil {
-			upstream.Close()
-		}
 		return
 	}
 	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() {
+		conn.Close()
+		upstream.Close()
+	})
+	defer stop()
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := socksRequest(upstream, 1, dst); err != nil {
+		return
+	}
 	upstream.SetDeadline(time.Time{})
 	done := make(chan struct{}, 2)
 	pipe := func(to, from net.Conn) {
@@ -243,8 +338,7 @@ func (p *localProxy) handleTCP(conn net.Conn) {
 }
 
 type udpFlow struct {
-	in   chan []byte
-	once sync.Once
+	in chan []byte
 }
 
 func (p *localProxy) serveUDP(conn *net.UDPConn) {
@@ -270,7 +364,7 @@ func (p *localProxy) serveUDP(conn *net.UDPConn) {
 		if flow == nil && p.profile != nil && len(p.flows) < localProxyUDPMax {
 			flow = &udpFlow{in: make(chan []byte, 64)}
 			p.flows[key] = flow
-			go p.runUDPFlow(key, flow, *p.profile, src, dst)
+			go p.runUDPFlow(p.active, key, flow, *p.profile, src, dst)
 		}
 		p.mu.Unlock()
 		if flow != nil {
@@ -298,10 +392,12 @@ func originalDestination(oob []byte) (netip.AddrPort, bool) {
 
 // runUDPFlow opens a SOCKS5 UDP ASSOCIATE for one client→destination pair and answers the client
 // from the destination's address (a transparent socket bound to it and connected to the client).
-func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyProfile, src, dst netip.AddrPort) {
+func (p *localProxy) runUDPFlow(ctx context.Context, key string, flow *udpFlow, profile localProxyProfile, src, dst netip.AddrPort) {
 	defer func() {
 		p.mu.Lock()
-		delete(p.flows, key)
+		if p.flows[key] == flow {
+			delete(p.flows, key)
+		}
 		p.mu.Unlock()
 	}()
 	control, err := socksDial(&profile)
@@ -309,15 +405,27 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		return
 	}
 	defer control.Close()
+	stopControl := context.AfterFunc(ctx, func() { control.Close() })
+	defer stopControl()
+	if ctx.Err() != nil {
+		return
+	}
 	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
 	if err != nil {
 		return
 	}
 	control.SetDeadline(time.Time{})
-	if relay.Addr().IsUnspecified() {
-		relay = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), relay.Port())
+	host, port, err := net.SplitHostPort(relay)
+	if err != nil || port == "0" {
+		return
 	}
-	upstream, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(relay))
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsUnspecified() {
+		host, _, err = net.SplitHostPort(control.RemoteAddr().String())
+		if err != nil {
+			return
+		}
+	}
+	upstream, err := (&net.Dialer{Timeout: socksTimeout}).DialContext(ctx, "udp", net.JoinHostPort(host, port))
 	if err != nil {
 		return
 	}
@@ -340,8 +448,7 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		default:
 		}
 	}
-	stop := make(chan struct{})
-	defer close(stop)
+	relayDone := make(chan struct{}, 2)
 	go func() { // packets of the client that the kernel hands straight to the connected socket
 		buf := make([]byte, 65535)
 		for {
@@ -354,6 +461,7 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		}
 	}()
 	go func() { // answers from the proxy back to the client
+		defer func() { relayDone <- struct{}{} }()
 		buf := make([]byte, 65535)
 		for {
 			n, err := upstream.Read(buf)
@@ -368,7 +476,7 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 	}()
 	go func() { // the proxy closing the control connection ends the association
 		io.Copy(io.Discard, control)
-		upstream.Close()
+		relayDone <- struct{}{}
 	}()
 	idle := time.NewTimer(localProxyUDPIdle)
 	defer idle.Stop()
@@ -380,6 +488,10 @@ func (p *localProxy) runUDPFlow(key string, flow *udpFlow, profile localProxyPro
 		case <-alive:
 			idle.Reset(localProxyUDPIdle)
 		case <-idle.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-relayDone:
 			return
 		}
 	}
@@ -442,19 +554,19 @@ func socksDial(profile *localProxyProfile) (net.Conn, error) {
 }
 
 // socksRequest sends CONNECT (1) or UDP ASSOCIATE (3) and returns the bound address.
-func socksRequest(conn net.Conn, command byte, target netip.AddrPort) (netip.AddrPort, error) {
+func socksRequest(conn net.Conn, command byte, target netip.AddrPort) (string, error) {
 	request := []byte{5, command, 0, 1, 0, 0, 0, 0, 0, 0}
 	copy(request[4:8], target.Addr().Unmap().AsSlice())
 	binary.BigEndian.PutUint16(request[8:], target.Port())
 	head := make([]byte, 4)
 	if _, err := conn.Write(request); err != nil {
-		return netip.AddrPort{}, err
+		return "", err
 	}
 	if _, err := io.ReadFull(conn, head); err != nil {
-		return netip.AddrPort{}, err
+		return "", err
 	}
 	if head[0] != 5 || head[1] != 0 {
-		return netip.AddrPort{}, fmt.Errorf("SOCKS5: отказ %d", head[1])
+		return "", fmt.Errorf("SOCKS5: отказ %d", head[1])
 	}
 	var size int
 	switch head[3] {
@@ -465,20 +577,26 @@ func socksRequest(conn net.Conn, command byte, target netip.AddrPort) (netip.Add
 	case 3:
 		length := make([]byte, 1)
 		if _, err := io.ReadFull(conn, length); err != nil {
-			return netip.AddrPort{}, err
+			return "", err
 		}
 		size = int(length[0])
 	default:
-		return netip.AddrPort{}, errors.New("SOCKS5: неизвестный тип адреса")
+		return "", errors.New("SOCKS5: неизвестный тип адреса")
 	}
 	rest := make([]byte, size+2)
 	if _, err := io.ReadFull(conn, rest); err != nil {
-		return netip.AddrPort{}, err
+		return "", err
 	}
 	port := binary.BigEndian.Uint16(rest[size:])
-	addr, ok := netip.AddrFromSlice(rest[:size])
-	if !ok || head[3] == 3 {
-		addr = netip.IPv4Unspecified()
+	if head[3] == 3 {
+		if size == 0 {
+			return "", errors.New("SOCKS5: пустой адрес UDP-реле")
+		}
+		return net.JoinHostPort(string(rest[:size]), strconv.Itoa(int(port))), nil
 	}
-	return netip.AddrPortFrom(addr.Unmap(), port), nil
+	addr, ok := netip.AddrFromSlice(rest[:size])
+	if !ok {
+		return "", errors.New("SOCKS5: некорректный адрес UDP-реле")
+	}
+	return netip.AddrPortFrom(addr.Unmap(), port).String(), nil
 }

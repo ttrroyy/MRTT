@@ -68,7 +68,8 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	if json.Unmarshal(login["session_key"], &sessionKey) != nil || sessionKey == "" {
 		return lease, errors.New("VK: no authenticated Calls session")
 	}
-	if account.ConversationID == "" {
+	newConversation := account.ConversationID == ""
+	if newConversation {
 		id := newCallID()
 		payload := `{"is_video":false,"with_join_link":false,"join_by_link":false,"community_user_id":0,"caller_app_id":6287487}`
 		call, err := post("vchat.startConversation", url.Values{
@@ -86,9 +87,6 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 			}
 		}
 		account.ConversationID = id
-		if err := p.store.save(grant.Account, account); err != nil {
-			return lease, err
-		}
 	}
 	response, err := post("vchat.getConversationParams", url.Values{
 		"session_key": {sessionKey}, "conversationId": {account.ConversationID},
@@ -98,6 +96,14 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	}
 	lease = parseCallsTURNParameters(response)
 	lease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
+	if !validBindingLease(lease, grant) {
+		return bindingLease{}, errors.New("VK: unusable TURN parameters")
+	}
+	if newConversation {
+		if err := p.store.save(grant.Account, account); err != nil {
+			return bindingLease{}, err
+		}
+	}
 	return lease, nil
 }
 

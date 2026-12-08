@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -101,11 +102,7 @@ func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *P
 	if ownerID != "" {
 		return ownerID == requestedOwnerID
 	}
-	if !isMain && !passwordEntryHasDevice(entry, deviceID) {
-		return false
-	}
-	dev.OwnerID = requestedOwnerID
-	return true
+	return isMain || passwordEntryHasDevice(entry, deviceID)
 }
 
 func setDeviceOwner(dev *ClientDevice, password string) {
@@ -278,6 +275,7 @@ var (
 )
 
 type Database struct {
+	profileKeys     map[string]string         // derived index protected by dbMutex
 	OwnerAppRouting *appRouting               `json:"-"`
 	MainPassword    string                    `json:"-"`
 	Passwords       map[string]*PasswordEntry `json:"passwords"`
@@ -495,8 +493,26 @@ func reloadDB() error {
 	}
 
 	newDB.MainPassword = oldDB.MainPassword
+	if newDB.Passwords == nil {
+		newDB.Passwords = make(map[string]*PasswordEntry)
+	}
+	if newDB.Devices == nil {
+		newDB.Devices = make(map[string]*ClientDevice)
+	}
 
 	db = newDB
+	for password, oldEntry := range oldDB.Passwords {
+		entry := newDB.Passwords[password]
+		if entry == nil || entry.IsDeactivated || isPasswordExpired(entry) {
+			disconnectCredentialConnections(password)
+			continue
+		}
+		for _, id := range entryDeviceIDs(oldEntry) {
+			if !passwordEntryHasDevice(entry, id) || newDB.Devices[id] == nil {
+				disconnectCredentialDeviceConnections(password, id)
+			}
+		}
+	}
 
 	// Очищаем истёкшие
 	cleanupExpiredPasswordsLocked()
@@ -544,11 +560,47 @@ func initDB(dir, mainPass string) {
 	}
 }
 
+// persistPasswordChangeLocked saves an admin or user access change before
+// exposing it to the active transport. dbMutex protects this transition.
+func persistPasswordChangeLocked(password string, entry *PasswordEntry, removedDevices []string) error {
+	next := *db
+	next.Passwords = maps.Clone(db.Passwords)
+	if entry == nil {
+		delete(next.Passwords, password)
+	} else {
+		next.Passwords[password] = entry
+	}
+	if len(removedDevices) != 0 {
+		next.Devices = maps.Clone(db.Devices)
+		for _, id := range removedDevices {
+			if owner, ok := deviceOwnerIDLocked(id); ok && (owner == "" || owner == wrapKeyID(password)) {
+				delete(next.Devices, id)
+			}
+		}
+	}
+	if err := saveDatabase(&next); err != nil {
+		return err
+	}
+	if _, existed := db.Passwords[password]; next.profileKeys != nil && existed != (entry != nil) {
+		if entry == nil {
+			delete(next.profileKeys, profileKeyID(password))
+		} else {
+			next.profileKeys[profileKeyID(password)] = password
+		}
+	}
+	db = &next
+	return nil
+}
+
 func saveDB() error {
 	return saveDatabase(db)
 }
 
 func saveDatabase(database *Database) error {
+	return saveDatabaseWithDirSync(database, (*os.File).Sync)
+}
+
+func saveDatabaseWithDirSync(database *Database, syncDir func(*os.File) error) error {
 	data, err := json.MarshalIndent(database, "", "  ")
 	if err != nil {
 		log.Printf("[DB] Ошибка сериализации: %v", err)
@@ -571,21 +623,25 @@ func saveDatabase(database *Database) error {
 	if err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		err = os.Rename(tmpName, dbFile)
-	}
-	if err == nil {
-		if dir, openErr := os.Open(filepath.Dir(dbFile)); openErr == nil {
-			err = dir.Sync()
-			dir.Close()
-		} else {
-			err = openErr
-		}
-	}
 	if err != nil {
 		log.Printf("[DB] Ошибка атомарного сохранения: %v", err)
+		return err
 	}
-	return err
+	dir, err := os.Open(filepath.Dir(dbFile))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := os.Rename(tmpName, dbFile); err != nil {
+		log.Printf("[DB] Ошибка атомарного сохранения: %v", err)
+		return err
+	}
+	// The new file is already visible. A sync failure affects crash durability;
+	// rolling back only the caller's in-memory state would undo the commit there.
+	if err := syncDir(dir); err != nil {
+		log.Printf("[DB] База обновлена, но синхронизация каталога не удалась: %v", err)
+	}
+	return nil
 }
 
 func isPasswordExpired(entry *PasswordEntry) bool {
@@ -595,7 +651,7 @@ func isPasswordExpired(entry *PasswordEntry) bool {
 	if entry.ExpiresAt == 0 {
 		return false // бессрочный
 	}
-	return time.Now().Unix() > entry.ExpiresAt
+	return time.Now().Unix() >= entry.ExpiresAt
 }
 
 var rawSubnet = netip.MustParsePrefix(rawServerCIDR).Masked()
@@ -640,6 +696,7 @@ func cleanupExpiredPasswordsLocked() int {
 				}
 			}
 			delete(db.Passwords, p)
+			delete(db.profileKeys, profileKeyID(p))
 			serverWrapKeys.RemovePassword(p)
 			removed++
 		}

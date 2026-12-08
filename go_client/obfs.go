@@ -55,8 +55,8 @@ func (w *replayWindow) accept(wire []byte) bool {
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
-		w.seen = make(map[[12]byte]uint64, 4096)
+		w.highestTime = (uint64(1) << 32) | uint64(ts)
+		w.seen = make(map[[12]byte]uint64)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
 		return false
@@ -201,9 +201,14 @@ const (
 //
 //	[V=2,P=1,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
 func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+	aead, err := getAEAD(key)
+	if err != nil {
+		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
+	return sealObfsPacket(aead, payload, cfg, state)
+}
+
+func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
@@ -244,10 +249,6 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 	binary.BigEndian.PutUint32(out[4:8], ts)
 	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
 
-	aead, err := getAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("obfs: cipher init: %w", err)
-	}
 	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
 
 	// Random padding bytes
@@ -269,9 +270,14 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 // obfsUnwrapPacket strips the RTP header+extension, removes padding, and
 // decrypts the payload. Returns number of plaintext bytes written to dst.
 func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
-	if len(key) != wrapKeyLen {
-		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+	aead, err := getAEAD(key)
+	if err != nil {
+		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
+	return openObfsPacket(aead, wire, dst)
+}
+
+func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 	if len(wire) < rtpHeaderLenLegacy+1 { // minimum: bare 12-byte header + at least 1 byte
 		return 0, errors.New("obfs: packet too short")
 	}
@@ -319,10 +325,6 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 
 	// Build nonce and decrypt
 	nonce := obfsBuildNonce(ssrc, seq, ts)
-	aead, err := getAEAD(key)
-	if err != nil {
-		return 0, fmt.Errorf("obfs: cipher init: %w", err)
-	}
 	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)

@@ -243,6 +243,7 @@ func WorkerGroup(
 			quotaStreak := 0 // сколько раз подряд VK ответил «квота исчерпана»
 			workerTransport := *tp
 
+			turnAttempt := 0
 			for {
 				if ctx.Err() != nil {
 					return
@@ -264,7 +265,7 @@ func WorkerGroup(
 
 				sessStarted := time.Now()
 				configDelivered, sessErr := RunSession(ctx, &workerTransport, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 
 				quotaRetry := false
 				fastRetry := false
@@ -317,6 +318,9 @@ func WorkerGroup(
 						return
 					}
 
+					if !isTurnQuota && !isAuthError(sessErr) && len(credsSnapshot.TurnURLs) > 1 {
+						turnAttempt = (turnAttempt + 1) % len(credsSnapshot.TurnURLs)
+					}
 					attempt++
 					if isTurnQuota {
 						quotaStreak++

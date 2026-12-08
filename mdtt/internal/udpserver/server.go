@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,7 @@ type Server struct {
 	dnsFragmentTimeout       time.Duration
 	resolveDNSQueryFn        func([]byte) ([]byte, error)
 	dialStreamUpstreamFn     func(string, string, time.Duration) (net.Conn, error)
+	lookupSOCKSTargetIP      func(context.Context, string, string) ([]netip.Addr, error)
 	uploadCompressionMask    uint8
 	downloadCompressionMask  uint8
 	dropLogIntervalNanos     int64
@@ -345,6 +347,16 @@ func (s *Server) Run(ctx context.Context) error {
 		})
 	}
 	defer closeListeners()
+	var tcpListener net.Listener
+	if s.cfg.DNSTCP {
+		tcpListener, err = net.Listen("tcp", conns[0].LocalAddr().String())
+		if err != nil {
+			return fmt.Errorf("DNS TCP listener: %w", err)
+		}
+		defer tcpListener.Close()
+	} else if s.log != nil {
+		s.log.Warnf("DNS_TCP is disabled; resolvers need an external TCP listener to retry truncated UDP answers")
+	}
 
 	if fallbackAddr != nil {
 		for _, conn := range conns {
@@ -391,6 +403,10 @@ func (s *Server) Run(ctx context.Context) error {
 	s.deferredDNSSession.Start(runCtx)
 	s.deferredConnectSession.Start(runCtx)
 	s.startDNSWorkers(runCtx, conns[0], reqCh, &workerWG)
+	var dnsTCPDone <-chan struct{}
+	if tcpListener != nil {
+		dnsTCPDone = s.startDNSTCP(runCtx, tcpListener)
+	}
 
 	go func() {
 		<-runCtx.Done()
@@ -411,6 +427,9 @@ func (s *Server) Run(ctx context.Context) error {
 	close(reqCh)
 	workerWG.Wait()
 	cancel()
+	if dnsTCPDone != nil {
+		<-dnsTCPDone
+	}
 	<-cleanupDone
 
 	if ctx.Err() != nil {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"net"
@@ -27,6 +26,10 @@ func (c *firstPacket) ReadFrom(dst []byte) (int, net.Addr, error) {
 
 func nativeConnection(ctx context.Context, packet net.PacketConn, peer net.Addr, cert tls.Certificate, router *rawRouter) {
 	defer packet.Close()
+	wrapped, isWrapped := packet.(*wrapPacketConn)
+	if isWrapped {
+		defer wrapped.releaseCredential()
+	}
 	stop := context.AfterFunc(ctx, func() { packet.Close() })
 	defer stop()
 	if packet.SetReadDeadline(time.Now().Add(10*time.Second)) != nil {
@@ -41,12 +44,15 @@ func nativeConnection(ctx context.Context, packet net.PacketConn, peer net.Addr,
 		return
 	}
 	first := &firstPacket{PacketConn: packet, data: buffer[:n], peer: addr}
-	if bytes.HasPrefix(first.data, []byte("GETCONF_RAW:")) || bytes.HasPrefix(first.data, []byte("AUTH:")) || bytes.Equal(first.data, []byte("PING")) {
-		handleConnRaw(ctx, &directConn{pc: first, addr: peer}, router)
+	if isWrapped && isWrapHello(first.data) {
+		first.data, first.peer, err = wrapped.acceptFreshWrap(first.data, peer)
+		if err == nil {
+			handleConnRaw(ctx, &directConn{pc: first, addr: peer}, router)
+		}
 		return
 	}
 	// The first packet has already passed the password-authenticated outer wrapper.
-	if n < 13 || buffer[0] != 22 || buffer[1] != 0xfe {
+	if len(cert.Certificate) == 0 || n < 13 || buffer[0] != 22 || buffer[1] != 0xfe {
 		return
 	}
 	conn, err := dtls.ServerWithOptions(first, peer, dtls.WithCertificates(cert),

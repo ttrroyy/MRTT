@@ -7,9 +7,9 @@
 #  Подсеть клиентов: 10.77.0.0/16 на mrttraw0
 # ==============================================================================
 set -uo pipefail
-readonly UPLOAD_DIR="${MRTT_UPLOAD_DIR:-/tmp}"
+readonly UPLOAD_DIR="${MRTT_UPLOAD_DIR:-}"
 
-readonly SCRIPT_VERSION="1.8"
+readonly SCRIPT_VERSION="1.9"
 readonly LOG_FILE="/var/log/mrtt-install.log"
 readonly DTLS_PORT="${MRTT_DTLS_PORT:-56000}"
 readonly SSH_PORT="${MRTT_SSH_PORT:-22}"
@@ -160,6 +160,25 @@ require_runtime_tools() {
     command -v systemctl >/dev/null 2>&1 || die "systemctl не найден. Нужен VPS с systemd."
 }
 
+check_upload_directory() {
+    local file owner mode
+    [[ "$UPLOAD_DIR" =~ ^/tmp/mrtt-deploy\.[a-zA-Z0-9]{8}$ ]] &&
+        [ -d "$UPLOAD_DIR" ] && [ ! -L "$UPLOAD_DIR" ] ||
+        die "Требуется приватный каталог из mktemp -d /tmp/mrtt-deploy.XXXXXXXX"
+    read -r owner mode < <(stat -c '%u %a' -- "$UPLOAD_DIR")
+    [[ "$owner" = 0 || "$owner" = "${SUDO_UID:-0}" ]] && [ "$mode" = 700 ] ||
+        die "Каталог установки должен принадлежать root или SSH-пользователю и иметь права 0700"
+    for file in mrtt-server mrtt-admin.token mrtt-main.password mdtt-server; do
+        [ "$file" != mdtt-server ] || [ -e "$UPLOAD_DIR/$file" ] || [ -L "$UPLOAD_DIR/$file" ] || continue
+        [ -f "$UPLOAD_DIR/$file" ] && [ ! -L "$UPLOAD_DIR/$file" ] &&
+            [ "$(stat -c %u -- "$UPLOAD_DIR/$file")" = "$owner" ] ||
+            die "Недопустимый файл установки: $file"
+        mode=$(stat -c %a -- "$UPLOAD_DIR/$file") || die "Не удалось проверить $file"
+        [[ "$mode" =~ ^[0-7]{3}$ ]] && (( (8#$mode & 022) == 0 )) ||
+            die "Файл установки доступен для записи другим пользователям: $file"
+    done
+}
+
 check_install_inputs() {
     [ -s "$UPLOAD_DIR/mrtt-server" ] || die "Серверный бинарник не загружен. Повторите установку из нового приложения."
     [ -s "$UPLOAD_DIR/mrtt-admin.token" ] || die "Токен панели не загружен."
@@ -169,6 +188,9 @@ check_install_inputs() {
             [ -s "$MRTT_CONFIG_DIR/turn-bindings.json" ] ||
             die "Для MAX нужны max-accounts, max.key и turn-bindings.json в $MRTT_CONFIG_DIR."
     fi
+}
+
+check_install_ports() {
     # Порты занятой нами же службой (текущей или прежней сборки) не мешают.
     local old_pid
     old_pid=$(systemctl show --property=MainPID --value mrtt.service 2>/dev/null || true)
@@ -176,12 +198,15 @@ check_install_inputs() {
     if command -v docker >/dev/null 2>&1 && timeout 5 docker inspect "$DOCKER_NAME" >/dev/null 2>&1; then
         old_pid=$(timeout 5 docker inspect -f '{{.State.Pid}}' "$DOCKER_NAME" 2>/dev/null || true)
     fi
-    is_mrtt10_installed && old_pid=""
+    if is_mrtt10_installed && command -v docker >/dev/null 2>&1; then
+        local legacy_pid
+        legacy_pid=$(timeout 5 docker inspect -f '{{.State.Pid}}' mrtt 2>/dev/null || true)
+        if [[ "$legacy_pid" =~ ^[1-9][0-9]*$ ]]; then old_pid=$legacy_pid; fi
+    fi
     if is_old_mrtt_build; then
         old_pid=$(systemctl show --property=MainPID --value wdtt.service 2>/dev/null || true)
     fi
     check_listener udp "$DTLS_PORT" "$old_pid"
-    check_listener tcp "$DTLS_PORT" "$old_pid"
     check_listener tcp "$ADMIN_PORT" "$old_pid"
     [ -z "$RAW_PORT" ] || check_listener udp "$RAW_PORT" "$old_pid"
 }
@@ -191,7 +216,8 @@ check_listener() {
     listeners=$(ss -H -lnp "--$protocol" "sport = :$port") || die "Не удалось проверить порт $port/$protocol"
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        if [ -z "$allowed_pid" ] || [ "$allowed_pid" = 0 ] || [[ "$line" != *"pid=$allowed_pid,"* ]]; then
+        if ! [[ "$allowed_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$line" != *"pid=$allowed_pid,"* ||
+              "${line//pid=$allowed_pid,/}" == *pid=* ]]; then
             die "Порт $port/$protocol уже занят. Выберите другой порт или остановите старый сервис после резервного копирования."
         fi
     done <<< "$listeners"
@@ -209,53 +235,6 @@ detect_wan_interface() {
 # ─── Firewall helpers ────────────────────────────────────────────────────────
 FW_BACKEND=""
 
-iptables_add_input() {
-    local proto="$1" port="$2" comment="$3"
-    [ "$FW_BACKEND" = "iptables" ] || return 0
-    case "$proto:$port" in
-        tcp:[0-9]*|udp:[0-9]*) ;;
-        *) return 0 ;;
-    esac
-    [ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 0
-    iptables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || true
-}
-
-mirror_port_to_iptables() {
-    local proto="$1" port="$2" source="$3"
-    iptables_add_input "$proto" "$port" "$IPT_MIRROR_COMMENT"
-    log_info "iptables: сохранён доступ $port/$proto из $source"
-}
-
-mirror_existing_firewall_ports_to_iptables() {
-    [ "$FW_BACKEND" = "iptables" ] || return 0
-    local tmp
-    tmp="$(mktemp)"
-
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-        log_info "UFW активен: переношу разрешённые tcp/udp порты в iptables"
-        ufw status 2>/dev/null | sed -nE 's#^([0-9]{1,5})/(tcp|udp)[[:space:]].*ALLOW IN.*#\2 \1 ufw#p' >> "$tmp" || true
-    fi
-
-    if command -v nft >/dev/null 2>&1; then
-        local nft_ports
-        nft_ports="$(nft -a list ruleset 2>/dev/null | sed -nE 's/.*(tcp|udp) dport ([0-9]{1,5}).*accept.*/\1 \2 nft/p' | sort -u || true)"
-        if [ -n "$nft_ports" ]; then
-            log_info "nftables найден: переношу простые accept dport правила в iptables"
-            printf '%s\n' "$nft_ports" >> "$tmp"
-        fi
-    fi
-
-    if [ -s "$tmp" ]; then
-        sort -u "$tmp" | while read -r proto port source; do
-            mirror_port_to_iptables "$proto" "$port" "$source"
-        done
-    else
-        log_info "UFW/nftables разрешённых tcp/udp портов для переноса не найдено"
-    fi
-    rm -f "$tmp"
-}
-
 detect_firewall() {
     if ! command -v iptables &>/dev/null; then
         log_warn "iptables не найден. Пытаюсь установить firewall-пакеты..."
@@ -265,7 +244,6 @@ detect_firewall() {
     if command -v iptables &>/dev/null; then
         FW_BACKEND="iptables"
         log_info "Firewall backend: iptables (принудительно)"
-        mirror_existing_firewall_ports_to_iptables
     else
         FW_BACKEND="none"
         log_warn "iptables не найден. Установка продолжится, но NAT/firewall нужно настроить вручную."
@@ -369,16 +347,21 @@ fw_add_established() {
     return 0
 }
 
-# Удаляет правила iptables с пометкой в цепочке (с конца, чтобы номера не съезжали).
+# Удаляет правила по полному совпадению, чтобы изменения соседних правил не сдвигали номера.
 delete_marked_rules() {
-    local table="$1" chain="$2" marker="$3" numbers number
+    local table="$1" chain="$2" marker="$3" rules
     command -v iptables >/dev/null 2>&1 || return 0
-    numbers=$(iptables -t "$table" -S "$chain" 2>/dev/null | awk -v c="$chain" -v m="--comment $marker" '
-        $1 == "-A" && $2 == c { n++; if (index($0, m " ") || substr($0, length($0) - length(m) + 1) == m) hit[++h] = n }
-        END { for (i = h; i >= 1; i--) print hit[i] }') || return 0
-    for number in $numbers; do
-        iptables -t "$table" -D "$chain" "$number" 2>/dev/null || true
-    done
+    rules=$(iptables -w -t "$table" -S "$chain" 2>/dev/null | awk -v c="$chain" -v m="$marker" '
+        $1 == "-A" && $2 == c {
+            for (i=3; i<NF; i++) {
+                if ($i == "--comment" && ($(i+1) == m || $(i+1) == "\"" m "\"")) {
+                    sub(/^-A /, "-D "); print; break
+                }
+            }
+        }') || return 0
+    if [ -n "$rules" ]; then
+        printf '*%s\n%s\nCOMMIT\n' "$table" "$rules" | iptables-restore -w --noflush 2>/dev/null || return 1
+    fi
 }
 
 delete_marked_rules_everywhere() {
@@ -386,14 +369,14 @@ delete_marked_rules_everywhere() {
     for marker in "$@"; do
         for table in filter nat mangle; do
             for chain in INPUT FORWARD PREROUTING POSTROUTING OUTPUT; do
-                delete_marked_rules "$table" "$chain" "$marker"
+                delete_marked_rules "$table" "$chain" "$marker" || return 1
             done
         done
     done
 }
 
 fw_cleanup_mrtt_rules() {
-    delete_marked_rules_everywhere "$IPT_COMMENT" MRTT_RAW_MANAGED "$IPT_MIRROR_COMMENT"
+    delete_marked_rules_everywhere "$IPT_COMMENT" MRTT_RAW_MANAGED "$IPT_MIRROR_COMMENT" || return 1
     if command -v nft >/dev/null 2>&1; then
         nft delete table ip mrtt 2>/dev/null || true
         nft delete table inet mrtt 2>/dev/null || true
@@ -416,9 +399,9 @@ cleanup_config_dir_keep_access_db() {
 # Сервер MRTT 1.0: своя служба mrtt (бинарник /usr/local/bin/mrtt) или
 # Docker-контейнер, база /etc/mrtt/mrtt.db.
 is_mrtt10_installed() {
-    [ -e /etc/mrtt/mrtt.db ] && return 0
     # Служба текущей сборки (обычная или в Docker) запускает mrtt-server.
     systemctl cat mrtt.service 2>/dev/null | grep -q 'mrtt-server' && return 1
+    [ -e /etc/mrtt/mrtt.db ] && return 0
     systemctl cat mrtt.service 2>/dev/null | grep -Eq '^ExecStart=.*(/usr/local/bin/mrtt([[:space:]]|$)|/usr/local/lib/mrtt/|docker)' && return 0
     command -v docker >/dev/null 2>&1 && timeout 5 docker inspect mrtt >/dev/null 2>&1
 }
@@ -429,38 +412,48 @@ is_old_mrtt_build() {
     systemctl cat wdtt.service 2>/dev/null | grep -Eq '^ExecStart=/usr/local/bin/wdtt-server .*-native-only'
 }
 
-backup_dir() {
-    local from="$1" to="$2"
-    [ -d "$from" ] || return 0
-    [ -e "$to" ] && to="${to}-$(date +%Y%m%d%H%M%S)"
-    mv -T -- "$from" "$to" && chmod 0700 "$to" && echo "✓ Данные $from сохранены в $to"
+replace_mrtt10() {
+    [ "$legacy10" = 1 ] || return 0
+    echo "♻️  Найден сервер MRTT 1.0, сохраняю его данные для отката"
+    local unit path
+    for unit in "${legacy_units[@]}"; do
+        if [ "${upgrade_active[$unit]:-0}" = 1 ]; then
+            systemctl stop "$unit" || return 1
+        fi
+        if [ "${upgrade_enabled[$unit]:-0}" != 0 ]; then
+            systemctl disable "$unit" || return 1
+        fi
+    done
+    # Keep a standalone container (and its image) available until the upgrade commits.
+    if [ "$legacy_container_running" = 1 ] &&
+        [ "$(timeout 10 docker inspect -f '{{.State.Running}}' mrtt 2>/dev/null)" = true ]; then
+        timeout 20 docker stop mrtt >/dev/null || return 1
+    fi
+    for path in /etc/mrtt /etc/mrtt-cascade; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            mv -T -- "$path" "$legacy_backup/${path##*/}" || return 1
+        fi
+    done
+    for path in "${legacy_unit_paths[@]}"; do
+        rm -rf -- "$path" || return 1
+    done
+    systemctl daemon-reload || return 1
+    ip link del mrtt1 2>/dev/null || true
+    delete_marked_rules_everywhere "${legacy_firewall_markers[@]}" || return 1
 }
 
-# Заменяет сервер MRTT 1.0: его службы останавливаются, данные переносятся в
-# резервную копию (не удаляются), имена освобождаются для 1.1.
-replace_mrtt10() {
-    is_mrtt10_installed || return 0
-    echo "♻️  Найден сервер MRTT 1.0: заменяю его на 1.1 (данные сохраняются в резервной копии)"
-    local unit
-    if command -v docker >/dev/null 2>&1; then
-        timeout 20 docker rm -f mrtt >/dev/null 2>&1 || true
+# Conflicting configuration was moved before startup. Remove remaining 1.0
+# artifacts only after MRTT and MDTT have both started successfully.
+finish_legacy_migration() {
+    [ "$legacy10" = 1 ] || return 0
+    if command -v docker >/dev/null 2>&1 &&
+        timeout 10 docker inspect mrtt >/dev/null 2>&1; then
+        timeout 20 docker rm mrtt >/dev/null || log_warn "Не удалось удалить остановленный контейнер MRTT 1.0"
     fi
-    for unit in mrtt.service mrtt-cascade.service mrtt-letsencrypt.timer mrtt-letsencrypt.service mrtt-docker-prereq.service; do
-        systemctl disable --now "$unit" >/dev/null 2>&1 || true
-        rm -f "/etc/systemd/system/$unit"
-    done
-    rm -rf /etc/systemd/system/mrtt.service.d
-    rm -f /etc/systemd/system/docker.service.requires/mrtt-docker-prereq.service \
-        /etc/systemd/system/docker.service.wants/mrtt-docker-prereq.service /etc/cron.d/mrtt-letsencrypt
-    systemctl daemon-reload
-    ip link del mrtt1 2>/dev/null || true
-    delete_marked_rules_everywhere MRTT_MANAGED MRTT_MIRRORED MRTT_TPROXY MRTT_LOCAL_SOCKS \
-        MRTT_LOCAL_SOCKS_MARK MRTT_SOCKS MRTT_CASCADE_NO_QUIC
     rm -f /usr/local/bin/mrtt /usr/local/bin/mrtt-cascade /usr/local/lib/mrtt-letsencrypt-renew.sh \
         /usr/local/bin/hev-socks5-tunnel /usr/local/bin/hev-socks5-server /etc/sysctl.d/99-mrtt-udp-buffers.conf
     rm -rf /run/mrtt /usr/local/lib/mrtt /var/lib/mrtt /opt/mrtt-certbot
-    backup_dir /etc/mrtt /etc/mrtt-1.0-backup
-    backup_dir /etc/mrtt-cascade /etc/mrtt-cascade-1.0-backup
+    echo "✓ Данные MRTT 1.0 сохранены в $legacy_backup"
 }
 
 # Переносит установку прежней сборки (служба wdtt, /etc/wdtt) на имена MRTT.
@@ -516,7 +509,7 @@ setup_docker_runtime() {
     local ipt=nft
     iptables -V 2>/dev/null | grep -q legacy && ipt=legacy
     install -d -m 0700 "$DOCKER_DIR"
-    install -m 0755 /usr/local/bin/mrtt-server "$DOCKER_DIR/mrtt-server"
+    install -m 0755 "$UPLOAD_DIR/mrtt-server" "$DOCKER_DIR/mrtt-server" || die "Не удалось подготовить бинарник Docker"
     cat > "$DOCKER_DIR/Dockerfile" << DOCKERFILE
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends iptables nftables iproute2 ca-certificates \\
@@ -524,15 +517,182 @@ RUN apt-get update && apt-get install -y --no-install-recommends iptables nftabl
 COPY mrtt-server /usr/local/bin/mrtt-server
 ENTRYPOINT ["/usr/local/bin/mrtt-server"]
 DOCKERFILE
-    timeout 900 docker build -q -t "$DOCKER_IMAGE" "$DOCKER_DIR" >>"$LOG_FILE" 2>&1 || die "Не удалось собрать образ Docker (см. $LOG_FILE)"
+    timeout 900 docker build -q -t "$DOCKER_IMAGE-next" "$DOCKER_DIR" >>"$LOG_FILE" 2>&1 || die "Не удалось собрать образ Docker (см. $LOG_FILE)"
     echo "✓ Образ $DOCKER_IMAGE собран"
+}
+
+upgrade_backup=""
+upgrade_docker_image=""
+upgrade_paths=(
+    /usr/local/bin/mrtt-server /etc/systemd/system/mrtt.service
+    "$MRTT_CONFIG_DIR/admin.token" "$MRTT_CONFIG_DIR/admin.crt"
+    "$MRTT_CONFIG_DIR/admin.key" "$MRTT_CONFIG_DIR/main.password"
+    "$MRTT_CONFIG_DIR/bot.token" /usr/local/bin/mdtt-server
+    /etc/systemd/system/mdtt.service /etc/mdtt /etc/sysctl.d/99-mrtt.conf
+)
+upgrade_started=0
+legacy10=0
+legacy_backup=""
+legacy_container_running=0
+upgrade_units=(mrtt.service mdtt.service)
+legacy_units=(mrtt.service mrtt-cascade.service mrtt-letsencrypt.service mrtt-letsencrypt.timer mrtt-docker-prereq.service)
+legacy_unit_paths=(
+    /etc/systemd/system/mrtt.service /etc/systemd/system/mrtt.service.d
+    /etc/systemd/system/mrtt-cascade.service /etc/systemd/system/mrtt-letsencrypt.service
+    /etc/systemd/system/mrtt-letsencrypt.timer /etc/systemd/system/mrtt-docker-prereq.service
+    /etc/systemd/system/docker.service.requires/mrtt-docker-prereq.service
+    /etc/systemd/system/docker.service.wants/mrtt-docker-prereq.service
+    /etc/cron.d/mrtt-letsencrypt /etc/sysctl.d/99-mrtt-udp-buffers.conf
+)
+legacy_firewall_markers=(MRTT_MANAGED MRTT_MIRRORED MRTT_TPROXY MRTT_LOCAL_SOCKS
+    MRTT_LOCAL_SOCKS_MARK MRTT_SOCKS MRTT_CASCADE_NO_QUIC)
+declare -A upgrade_active=() upgrade_enabled=()
+old_ip_forward=""
+
+save_upgrade_firewall() {
+    local table rules family name marker markers="MRTT_MANAGED|MRTT_RAW_MANAGED|MRTT_MIRRORED"
+    if [ "$legacy10" = 1 ]; then
+        for marker in "${legacy_firewall_markers[@]}"; do markers+="|$marker"; done
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        for table in filter nat mangle; do
+            rules=$(iptables -w -t "$table" -S) || return 1
+            printf '*%s\n' "$table"
+            awk -v tags="$markers" '$1 == "-A" {
+                chain=$2; index_in_chain[chain]++
+                if ($0 ~ ("--comment \"?(" tags ")\"?( |$)"))
+                    print "-I " chain " " index_in_chain[chain] substr($0, length(chain)+4)
+            }' <<<"$rules"
+            printf 'COMMIT\n'
+        done >"$upgrade_backup/iptables.restore"
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        rules=$(nft list tables) || return 1
+        while read -r family name; do
+            if grep -Fxq "table $family $name" <<<"$rules"; then
+                nft list table "$family" "$name" || return 1
+            fi
+        done >"$upgrade_backup/nft.restore" <<'TABLES'
+ip mrtt
+inet mrtt
+inet mrtt_mangle
+ip mrttraw
+inet mrttraw_mangle
+TABLES
+    fi
+}
+
+stage_current_upgrade() {
+    if is_mrtt10_installed; then
+        legacy10=1
+        upgrade_units+=( "${legacy_units[@]:1}" )
+        upgrade_paths+=( "${legacy_unit_paths[@]:1}" )
+        legacy_backup=$(mktemp -d /etc/mrtt-1.0-backup.XXXXXXXX) || die "Не удалось создать резервную копию MRTT 1.0"
+    elif ! [ -f /usr/local/bin/mrtt-server ] && ! [ -e /etc/systemd/system/mrtt.service ] &&
+        ! [ -L /etc/systemd/system/mrtt.service ]; then
+        return 0
+    fi
+    upgrade_backup=$(mktemp -d "${legacy_backup:-$UPLOAD_DIR}/rollback.XXXXXXXX") || die "Не удалось создать резервную копию"
+    local path unit enabled docker_state
+    for path in "${upgrade_paths[@]}"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            cp -a --parents -- "$path" "$upgrade_backup" || die "Резервная копия: $path"
+        fi
+    done
+    if command -v docker >/dev/null 2>&1; then
+        upgrade_docker_image=$(timeout 10 docker image inspect -f '{{.Id}}' "$DOCKER_IMAGE" 2>/dev/null || true)
+        if [ "$legacy10" = 1 ]; then
+            docker_state=$(timeout 10 docker inspect -f '{{.State.Running}} {{.HostConfig.AutoRemove}}' mrtt 2>/dev/null || true)
+            if [[ "$docker_state" == true\ * ]]; then
+                legacy_container_running=1
+                if [ "$docker_state" = "true true" ] && ! systemctl is-active --quiet mrtt.service; then
+                    die "Автоудаляемый контейнер MRTT 1.0 запущен без службы. Сохраните способ его запуска перед миграцией."
+                fi
+            fi
+        fi
+    fi
+    for unit in "${upgrade_units[@]}"; do
+        if systemctl is-active --quiet "$unit"; then upgrade_active[$unit]=1; fi
+        enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        case "$enabled" in enabled|enabled-runtime) upgrade_enabled[$unit]="$enabled" ;; esac
+    done
+    old_ip_forward=$(sysctl -n net.ipv4.ip_forward) || die "Не удалось сохранить IPv4 forwarding"
+    save_upgrade_firewall || die "Не удалось сохранить правила MRTT"
+}
+
+finish_install() {
+    local status=$? path unit restore_failed=0
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$upgrade_started" = 1 ]; then
+        log_warn "Восстанавливаю предыдущую установку MRTT"
+        systemctl stop mrtt mdtt 2>/dev/null || true
+        systemctl disable mrtt mdtt 2>/dev/null || true
+        fw_cleanup_mrtt_rules || restore_failed=1
+        if [ "$legacy10" = 1 ]; then
+            delete_marked_rules_everywhere "${legacy_firewall_markers[@]}" || restore_failed=1
+        fi
+        if [ -s "$upgrade_backup/iptables.restore" ]; then
+            iptables-restore -w --noflush <"$upgrade_backup/iptables.restore" || restore_failed=1
+        fi
+        if [ -s "$upgrade_backup/nft.restore" ]; then
+            nft -f "$upgrade_backup/nft.restore" || restore_failed=1
+        fi
+        for path in "${upgrade_paths[@]}"; do
+            if [ "$path" = /etc/mdtt ] || [ "$path" = /etc/systemd/system/mrtt.service.d ]; then
+                rm -rf -- "$path" || restore_failed=1
+            fi
+            if [ -e "$upgrade_backup$path" ] || [ -L "$upgrade_backup$path" ]; then
+                mkdir -p -- "$(dirname "$path")" || restore_failed=1
+                cp -a --remove-destination -- "$upgrade_backup$path" "$path" || restore_failed=1
+            elif [ "$path" != /etc/mdtt ]; then
+                rm -f -- "$path" || restore_failed=1
+            fi
+        done
+        if [ -n "$legacy_backup" ]; then
+            for path in /etc/mrtt /etc/mrtt-cascade; do
+                if [ -e "$legacy_backup/${path##*/}" ] || [ -L "$legacy_backup/${path##*/}" ]; then
+                    rm -rf -- "$path" && mv -T -- "$legacy_backup/${path##*/}" "$path" || restore_failed=1
+                fi
+            done
+        fi
+        if [ -n "$upgrade_docker_image" ]; then
+            docker tag "$upgrade_docker_image" "$DOCKER_IMAGE" || restore_failed=1
+        fi
+        systemctl daemon-reload || restore_failed=1
+        for unit in "${upgrade_units[@]}"; do
+            case "${upgrade_enabled[$unit]:-}" in
+                enabled) systemctl enable "$unit" || restore_failed=1 ;;
+                enabled-runtime) systemctl enable --runtime "$unit" || restore_failed=1 ;;
+            esac
+            if [ "${upgrade_active[$unit]:-0}" = 1 ]; then systemctl start "$unit" || restore_failed=1; fi
+        done
+        if [ "$legacy_container_running" = 1 ] && [ "${upgrade_active[mrtt.service]:-0}" = 0 ]; then
+            timeout 20 docker start mrtt >/dev/null || restore_failed=1
+        fi
+        if [ "$(sysctl -n net.ipv4.ip_forward)" != "$old_ip_forward" ]; then
+            sysctl -qw "net.ipv4.ip_forward=$old_ip_forward" || restore_failed=1
+        fi
+        if [ "$restore_failed" = 0 ]; then
+            log_info "Предыдущая установка MRTT восстановлена"
+        else
+            log_error "Автоматический откат неполный. Резервная копия: ${legacy_backup:-$upgrade_backup}"
+        fi
+    fi
+    if [ "$restore_failed" = 0 ] && [ -n "$upgrade_backup" ]; then
+        rm -rf -- "$upgrade_backup"
+    fi
+    if [ "$restore_failed" = 0 ] && [ "$status" -ne 0 ] && [ -n "$legacy_backup" ]; then
+        rmdir -- "$legacy_backup" 2>/dev/null || true
+    fi
+    rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"
+    exit "$status"
 }
 
 # ─── Очистка прежней установки MRTT ──────────────────────────────────────────
 mrtt_cleanup() {
     prog 0.05 "Очистка..."
     echo "🧹 Очистка прежней установки MRTT..."
-    replace_mrtt10
+    replace_mrtt10 || return 1
     migrate_old_build
 
     systemctl stop mrtt 2>/dev/null || true
@@ -540,7 +700,7 @@ mrtt_cleanup() {
     rm -f /etc/systemd/system/mrtt.service 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     ip link show "$MRTT_IFACE" >/dev/null 2>&1 && ip link del "$MRTT_IFACE" 2>/dev/null || true
-    fw_cleanup_mrtt_rules
+    fw_cleanup_mrtt_rules || return 1
     rm -f /usr/local/bin/mrtt-server 2>/dev/null || true
     echo "✓ Очистка завершена (конфигурация и база доступа сохранены)"
 }
@@ -579,7 +739,6 @@ setup_nat_and_firewall() {
 
     # === Порты MRTT ===
     fw_add_input_udp "$DTLS_PORT"   # 56000 — DTLS сервер
-    fw_add_input_tcp "$DTLS_PORT"   # 56000 — API (TCP)
     fw_add_input_tcp "$ADMIN_PORT"
     fw_add_input_tcp "$SSH_PORT"    # SSH порт, указанный пользователем в приложении
     if [ -n "$RAW_PORT" ]; then
@@ -613,6 +772,17 @@ setup_mrtt_binary() {
     fi
 
     mkdir -p "$MRTT_CONFIG_DIR"
+}
+
+check_existing_admin_tls() {
+    local cert="$MRTT_CONFIG_DIR/admin.crt" key="$MRTT_CONFIG_DIR/admin.key" since timestamp
+    [ -e "$cert" ] || [ -e "$key" ] || return 0
+    [ -s "$cert" ] && [ -s "$key" ] || die "Неполная пара TLS для API: проверьте admin.crt и admin.key."
+    since=$(openssl x509 -in "$cert" -noout -startdate) &&
+        timestamp=$(LC_ALL=C date -d "${since#notBefore=}" +%s) &&
+        [ "$timestamp" -le "$(date +%s)" ] &&
+        openssl x509 -in "$cert" -noout -checkend 0 >/dev/null ||
+        die "Сертификат API недействителен. Исправьте время VPS или замените сертификат и обновите выданные ссылки с отпечатком."
 }
 
 setup_admin_tls() {
@@ -651,6 +821,46 @@ remove_dns_tunnel() {
     rm -f /usr/local/bin/mdtt-server
 }
 
+mdtt_address=""
+check_dns_tunnel() {
+    [ -n "$DNS_TUNNEL_DOMAIN" ] || return 0
+    if [ "$DTLS_PORT" = 53 ] || [ "$RAW_PORT" = 53 ] || [ "$ADMIN_PORT" = 53 ]; then
+        echo "MRTT_DNS_ERROR|Порт 53 зарезервирован для MDTT"
+        return 1
+    fi
+    if [[ ! "$DNS_TUNNEL_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || [ ${#DNS_TUNNEL_DOMAIN} -gt 120 ]; then
+        echo "MRTT_DNS_ERROR|Некорректный домен MDTT"
+        return 1
+    fi
+    if ! chmod u+x -- "$UPLOAD_DIR/mdtt-server" 2>/dev/null ||
+        ! timeout 10 "$UPLOAD_DIR/mdtt-server" -h >>"$LOG_FILE" 2>&1; then
+        echo "MRTT_DNS_ERROR|Новый бинарник MDTT не запускается на этом VPS"
+        return 1
+    fi
+    local wan
+    wan=$(detect_wan_interface)
+    mdtt_address=$(ip -4 -o addr show dev "$wan" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    [ -n "$mdtt_address" ] || { echo "MRTT_DNS_ERROR|Не найден IPv4-адрес сервера"; return 1; }
+    # Leave unrelated listeners (for example 127.0.0.53) alone.
+    local old_pid listeners endpoint protocol line
+    old_pid=$(systemctl show --property=MainPID --value mdtt.service 2>/dev/null || true)
+    for protocol in udp tcp; do
+        listeners=$(ss -H -lnp "--$protocol" "sport = :53") || return 1
+        while IFS= read -r line; do
+            endpoint=$(awk '{print $4}' <<<"$line")
+            case "$endpoint" in
+                "0.0.0.0:53"|"*:53"|"[::]:53"|"$mdtt_address:53")
+                    if ! [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$line" != *"pid=$old_pid,"* ||
+                        "${line//pid=$old_pid,/}" == *pid=* ]]; then
+                        echo "MRTT_DNS_ERROR|Порт 53/$protocol на $mdtt_address занят другим DNS-сервером"
+                        return 1
+                    fi
+                    ;;
+            esac
+        done <<<"$listeners"
+    done
+}
+
 setup_dns_tunnel() {
     if [ -z "$DNS_TUNNEL_DOMAIN" ]; then
         remove_dns_tunnel
@@ -659,21 +869,7 @@ setup_dns_tunnel() {
     fi
     prog 0.85 "MDTT..."
     echo "🌐 MDTT: ${DNS_TUNNEL_DOMAIN}"
-    if [[ ! "$DNS_TUNNEL_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || [ ${#DNS_TUNNEL_DOMAIN} -gt 120 ]; then
-        echo "MRTT_DNS_ERROR|Некорректный домен MDTT"
-        return 0
-    fi
-    [ -f "$UPLOAD_DIR/mdtt-server" ] || { echo "MRTT_DNS_ERROR|Нет сервера MDTT в установке"; return 0; }
-    local wan address
-    wan=$(detect_wan_interface)
-    address=$(ip -4 -o addr show dev "$wan" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-    [ -n "$address" ] || { echo "MRTT_DNS_ERROR|Не найден IPv4-адрес сервера"; return 0; }
-    # Слушаем только внешний адрес: системный резолвер на 127.0.0.53 не трогаем.
-    if ss -H -lnu "sport = :53" | awk '{print $4}' | grep -Eq "^(0\.0\.0\.0|\*|\[::\]|${address//./\.}):53$" &&
-       ! systemctl is-active --quiet mdtt; then
-        echo "MRTT_DNS_ERROR|Порт 53/udp на ${address} занят другим DNS-сервером"
-        return 0
-    fi
+    local address="$mdtt_address"
     install -d -m 0700 /etc/mdtt
     install -m 0755 "$UPLOAD_DIR/mdtt-server" /usr/local/bin/mdtt-server
     rm -f "$UPLOAD_DIR/mdtt-server"
@@ -681,20 +877,27 @@ setup_dns_tunnel() {
     if [[ ! "$(cat /etc/mdtt/encrypt_key.txt 2>/dev/null)" =~ ^[0-9a-f]{32}$ ]]; then
         (umask 077; openssl rand -hex 16 | tr -d '\n' > /etc/mdtt/encrypt_key.txt)
     fi
-    # Смена домена: сервер продолжает отвечать и на прежний, пока клиенты не получат
-    # новый вместе с TURN (mrtt-server читает /etc/mdtt/current).
-    local current previous domains
-    current=$(cat /etc/mdtt/current 2>/dev/null || true)
-    if [ -n "$current" ] && [ "$current" != "$DNS_TUNNEL_DOMAIN" ]; then
-        printf '%s' "$current" > /etc/mdtt/previous
-    fi
-    previous=$(cat /etc/mdtt/previous 2>/dev/null || true)
-    domains="\"${DNS_TUNNEL_DOMAIN}\""
-    if [[ "$previous" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] && [ "$previous" != "$DNS_TUNNEL_DOMAIN" ]; then
-        domains+=", \"${previous}\""
-        echo "✓ Прежний домен ${previous} продолжает работать, пока клиенты не обновятся"
-    fi
-    printf '%s' "$DNS_TUNNEL_DOMAIN" > /etc/mdtt/current
+    # Сохраняем последние домены, чтобы пропустивший обновления клиент мог
+    # получить текущий домен из ответа TURN по своему старому адресу.
+    local previous domains count=0
+    local -a retained=()
+    local -A seen=(["$DNS_TUNNEL_DOMAIN"]=1)
+    domains="\"$DNS_TUNNEL_DOMAIN\""
+    while IFS= read -r previous; do
+        [[ "$previous" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] &&
+            [ "${#previous}" -le 120 ] || continue
+        [ -z "${seen[$previous]:-}" ] || continue
+        seen["$previous"]=1
+        retained+=("$previous")
+        domains+=", \"$previous\""
+        count=$((count + 1))
+        [ "$count" -lt 7 ] || break
+    done < <(
+        cat /etc/mdtt/current 2>/dev/null || true
+        printf '\n'
+        cat /etc/mdtt/previous 2>/dev/null || true
+        printf '\n'
+    )
     cat > /etc/mdtt/server_config.toml << DNSCFG
 DOMAIN = [${domains}]
 PROTOCOL_TYPE = "TCP"
@@ -702,6 +905,7 @@ FORWARD_IP = "127.0.0.1"
 FORWARD_PORT = ${ADMIN_PORT}
 UDP_HOST = "${address}"
 UDP_PORT = 53
+DNS_TCP = true
 DATA_ENCRYPTION_METHOD = 5
 ENCRYPTION_KEY_FILE = "/etc/mdtt/encrypt_key.txt"
 LOG_LEVEL = "WARN"
@@ -716,7 +920,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/etc/mdtt
-ExecStartPre=-/usr/bin/env bash -c "iptables -C INPUT -p udp --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT"
+ExecStartPre=-/usr/bin/env bash -c "for proto in udp tcp; do iptables -C INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT; done"
 ExecStart=/usr/local/bin/mdtt-server -config /etc/mdtt/server_config.toml -nowait
 Restart=always
 RestartSec=5
@@ -725,15 +929,22 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 DNSSVC
+    fw_add_input_udp 53
+    fw_add_input_tcp 53
     systemctl daemon-reload
     systemctl enable mdtt >/dev/null 2>&1 || true
     systemctl restart mdtt || true
     sleep 2
     if ! systemctl is-active --quiet mdtt; then
         echo "MRTT_DNS_ERROR|MDTT не запустился: $(journalctl -u mdtt -n 1 --no-pager -o cat 2>/dev/null | cut -c1-160)"
-        return 0
+        return 1
     fi
-    echo "✓ MDTT запущен на ${address}:53/udp"
+    (umask 077; printf '%s\n' "${retained[@]}" > /etc/mdtt/previous.new &&
+        mv -fT -- /etc/mdtt/previous.new /etc/mdtt/previous &&
+        printf '%s' "$DNS_TUNNEL_DOMAIN" > /etc/mdtt/current.new &&
+        mv -fT -- /etc/mdtt/current.new /etc/mdtt/current) ||
+        die "Не удалось сохранить домены MDTT"
+    echo "✓ MDTT запущен на ${address}:53 (UDP и TCP)"
     echo "MRTT_DNS_KEY|$(cat /etc/mdtt/encrypt_key.txt)"
     echo "MRTT_DNS_ADDRESS|${address}"
 }
@@ -777,7 +988,7 @@ Wants=network-online.target${unit_deps}
 
 [Service]
 Type=simple${docker_lines}
-ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
+ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
 ExecStart=${exec_start}
 Restart=always
 RestartSec=5
@@ -788,7 +999,7 @@ UMask=0077
 WantedBy=multi-user.target
 MRTTSVC
 
-    systemctl daemon-reload
+    systemctl daemon-reload || die "Не удалось загрузить mrtt.service"
     systemctl unmask mrtt >/dev/null 2>&1 || true
     systemctl enable mrtt >/dev/null 2>&1 || true
     echo "✓ Сервис mrtt.service создан и включён"
@@ -800,15 +1011,27 @@ start_mrtt() {
     echo "🚀 Запуск MRTT Server..."
 
     if [ ! -f /usr/local/bin/mrtt-server ]; then
-        echo "⚠ mrtt-server не установлен — запуск пропущен"
-        return 0
+        die "mrtt-server не установлен"
     fi
 
     systemctl restart mrtt || die "Не удалось запустить mrtt.service"
 
-    sleep 2
-    local status
-    status=$(systemctl is-active mrtt 2>/dev/null || echo "unknown")
+    local status="inactive" attempt expected actual
+    expected=$(openssl x509 -in "$MRTT_CONFIG_DIR/admin.crt" -noout -fingerprint -sha256) ||
+        die "Невозможно прочитать сертификат API"
+    for attempt in {1..15}; do
+        if systemctl is-active --quiet mrtt && ip link show "$MRTT_IFACE" >/dev/null 2>&1 &&
+           [ -n "$(ss -H -lnu "sport = :$DTLS_PORT")" ] &&
+           { [ -z "$RAW_PORT" ] || [ -n "$(ss -H -lnu "sport = :$RAW_PORT")" ]; }; then
+            actual=$(timeout 2 openssl s_client -connect "127.0.0.1:$ADMIN_PORT" </dev/null 2>/dev/null |
+                openssl x509 -noout -fingerprint -sha256 2>/dev/null) || actual=""
+            if [ "$actual" = "$expected" ]; then
+                status="active"
+                break
+            fi
+        fi
+        sleep 1
+    done
 
     prog 1.0 "Готово!"
 
@@ -817,7 +1040,6 @@ start_mrtt() {
 
     if [ "$status" = "active" ]; then
         echo "✅ Деплой успешно завершён!"
-        echo "MRTT_DEPLOY_OK"
         echo "   NAT:  MASQUERADE (стандартный)"
         echo "   MRTT: порт ${DTLS_PORT}/udp, API: ${ADMIN_PORT}/tcp"
         echo "   SSH:  порт ${SSH_PORT}"
@@ -827,6 +1049,7 @@ start_mrtt() {
         echo "   Последние логи:"
         journalctl -u mrtt -n 7 --no-pager 2>/dev/null | sed 's/^/   >> /'
         echo "MRTT_DEPLOY_SERVICE_FAILED"
+        return 1
     fi
 
     echo "   Логи:   journalctl -u mrtt -f"
@@ -851,13 +1074,15 @@ do_uninstall() {
 
     ip link show "$MRTT_IFACE" >/dev/null 2>&1 && ip link del "$MRTT_IFACE" 2>/dev/null || true
 
-    # Выходы каскада принадлежат MRTT и уходят вместе с ним.
+    # New rules are tagged by the MRTT daemon. Legacy priorities can be
+    # shared with other services and must never be purged wholesale.
+    ip -4 rule flush protocol 242 pref 10600 2>/dev/null || true
+    ip -4 rule flush protocol 242 pref 10601 2>/dev/null || true
     for unit in /etc/systemd/system/mrtt-exit-*.service /etc/systemd/system/mrtt-cascade.service; do
         [ -e "$unit" ] || continue
         systemctl disable --now "$(basename "$unit")" 2>/dev/null || true
         rm -f "$unit"
     done
-    while ip -4 rule del pref 10600 2>/dev/null; do :; done
     rm -rf /etc/mrtt-exit /etc/mrtt-cascade
     systemctl daemon-reload
 
@@ -878,19 +1103,19 @@ do_status() {
     echo "Статус MRTT:"
     echo ""
     if systemctl is-active mrtt &>/dev/null; then
-        log_info "Сервис: АКТИВЕН"
+        echo "Сервис: АКТИВЕН"
     else
-        log_warn "Сервис: НЕ АКТИВЕН"
+        echo "Сервис: НЕ АКТИВЕН"
     fi
     if [ -f /usr/local/bin/mrtt-server ]; then
-        log_info "Бинарник: установлен"
+        echo "Бинарник: установлен"
     else
-        log_warn "Бинарник: НЕ найден"
+        echo "Бинарник: НЕ найден"
     fi
     if ip link show "$MRTT_IFACE" &>/dev/null; then
-        log_info "Интерфейс MRTT ($MRTT_IFACE): активен"
+        echo "Интерфейс MRTT ($MRTT_IFACE): активен"
     else
-        log_warn "Интерфейс MRTT ($MRTT_IFACE): не активен"
+        echo "Интерфейс MRTT ($MRTT_IFACE): не активен"
     fi
 }
 
@@ -904,54 +1129,61 @@ main() {
     echo "╚══════════════════════════════════════════════════════════════╝"
 
     local action="${1:-install}"
-    check_root
-    if [ "$UPLOAD_DIR" != /tmp ] && { [[ ! "$UPLOAD_DIR" =~ ^/tmp/mrtt-deploy\.[a-zA-Z0-9]{8}$ ]] || [ ! -d "$UPLOAD_DIR" ] || [ -L "$UPLOAD_DIR" ]; }; then
-        die "Некорректный временный каталог установки"
-    fi
+    case "$action" in
+        status|--status|-s) do_status; return ;;
+        install|--install|-i|uninstall|--uninstall|-u) check_root ;;
+        *) die "Неизвестная команда: $action" ;;
+    esac
     exec 9>/run/lock/mrtt-deploy.lock || die "Не удалось создать блокировку установки"
     flock -n 9 || die "На этом сервере уже выполняется установка"
-    trap 'rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"' EXIT
+    case "$action" in
+        uninstall|--uninstall|-u) do_uninstall; return ;;
+    esac
+    check_upload_directory
+    trap finish_install EXIT
     validate_port "MRTT_DTLS_PORT" "$DTLS_PORT"
     validate_port "MRTT_SSH_PORT" "$SSH_PORT"
     validate_port "MRTT_ADMIN_PORT" "$ADMIN_PORT"
     [ -n "$RAW_PORT" ] && validate_port "MRTT_RAW_PORT" "$RAW_PORT"
-    # Сервер слушает порт MRTT и по UDP, и по TCP: API и отдельный UDP-порт должны быть другими.
-    [ "$ADMIN_PORT" != "$DTLS_PORT" ] || die "TCP-порт API совпадает с портом MRTT ($DTLS_PORT)"
     [ "$ADMIN_PORT" != "$SSH_PORT" ] || die "TCP-порт API совпадает с портом SSH ($SSH_PORT)"
-    [ "$DTLS_PORT" != "$SSH_PORT" ] || die "Порт MRTT совпадает с портом SSH ($SSH_PORT)"
     [ -z "$RAW_PORT" ] || [ "$RAW_PORT" != "$DTLS_PORT" ] || die "Отдельный UDP-порт совпадает с портом MRTT ($DTLS_PORT)"
     case "$USE_DOCKER" in 0|1) ;; *) die "MRTT_DOCKER должен быть 0 или 1" ;; esac
     validate_dns_servers
-    if [[ "$action" != status && "$action" != --status && "$action" != -s &&
-          "$action" != uninstall && "$action" != --uninstall && "$action" != -u ]]; then
-        require_runtime_tools
-        check_install_inputs
-    fi
-
+    check_install_inputs
+    command -v systemctl >/dev/null 2>&1 || die "systemctl не найден. Нужен VPS с systemd."
     mkdir -p "$(dirname "$LOG_FILE")"
     echo "=== MRTT Installer v${SCRIPT_VERSION} — $(date) ===" >> "$LOG_FILE"
 
     detect_os
     install_prerequisites
     require_runtime_tools
+    check_install_ports
+    check_existing_admin_tls
+    check_dns_tunnel || return 1
     detect_firewall
 
-    case "$action" in
-        status|--status|-s)       do_status ;;
-        uninstall|--uninstall|-u) do_uninstall ;;
-        install|--install|-i|*)
-            mrtt_cleanup
-            setup_sysctl
-            setup_nat_and_firewall
-            setup_mrtt_binary
-            [ "$USE_DOCKER" = 1 ] && setup_docker_runtime
-            setup_admin_tls
-            setup_server_secrets
-            setup_mrtt_service
-            setup_dns_tunnel
-            start_mrtt
-            ;;
-    esac
+    chmod u+x -- "$UPLOAD_DIR/mrtt-server" || die "Не удалось подготовить новый бинарник"
+    if ! timeout 10 "$UPLOAD_DIR/mrtt-server" -h >>"$LOG_FILE" 2>&1; then
+        die "Новый бинарник не запускается на этом VPS"
+    fi
+    stage_current_upgrade
+    if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
+
+    if [ -n "$upgrade_backup" ]; then upgrade_started=1; fi
+    mrtt_cleanup || die "Не удалось подготовить прежнюю установку к обновлению"
+    setup_sysctl
+    setup_nat_and_firewall
+    setup_mrtt_binary
+    if [ "$USE_DOCKER" = 1 ]; then
+        docker tag "$DOCKER_IMAGE-next" "$DOCKER_IMAGE" || die "Не удалось переключить Docker-образ"
+    fi
+    setup_admin_tls
+    setup_server_secrets
+    setup_mrtt_service
+    start_mrtt || return 1
+    setup_dns_tunnel || return 1
+    finish_legacy_migration
+    echo "MRTT_DEPLOY_OK"
 }
 
 main "$@"

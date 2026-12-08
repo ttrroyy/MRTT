@@ -31,7 +31,7 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 			return "", err
 		}
-		return readClientConfig(conn, b, resp)
+		return readClientConfig(conn, b, resp, nil)
 	}
 	if resp == "NOCONF" {
 		return "", nil
@@ -54,7 +54,7 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 	return resp, nil
 }
 
-func readClientConfig(conn net.Conn, buffer []byte, frame string) (string, error) {
+func readClientConfig(conn net.Conn, buffer []byte, frame string, retry func() error) (string, error) {
 	const maxChunks = 41 // 32 KiB in chunks of 800 bytes
 	var parts []string
 	for attempts := 0; attempts < 2*maxChunks; attempts++ {
@@ -77,11 +77,19 @@ func readClientConfig(conn net.Conn, buffer []byte, frame string) (string, error
 		if !slices.Contains(parts, "") {
 			return strings.Join(parts, ""), nil
 		}
-		n, err := conn.Read(buffer)
-		if err != nil {
-			return "", fmt.Errorf("чтение фрагмента конфига: %w", err)
+		for {
+			n, err := conn.Read(buffer)
+			if err == nil {
+				frame = string(buffer[:n])
+				break
+			}
+			if timeout, ok := err.(net.Error); retry == nil || !ok || !timeout.Timeout() {
+				return "", fmt.Errorf("чтение фрагмента конфига: %w", err)
+			}
+			if err := retry(); err != nil {
+				return "", err
+			}
 		}
-		frame = string(buffer[:n])
 	}
 	return "", fmt.Errorf("слишком много фрагментов конфига")
 }
@@ -125,10 +133,20 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 
 	resp := string(b[:n])
 	if routing && strings.HasPrefix(resp, "WGCONF2|") {
-		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		if err := conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond)); err != nil {
 			return "", "", 0, "", err
 		}
-		resp, err = readClientConfig(conn, b, resp)
+		retries := 2
+		resp, err = readClientConfig(conn, b, resp, func() error {
+			if retries == 0 {
+				return fmt.Errorf("неполный RAW-конфиг после двух повторов")
+			}
+			retries--
+			if _, err := conn.Write([]byte("GETCONF_RAW_RETRY")); err != nil {
+				return err
+			}
+			return conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		})
 		if err != nil {
 			return "", "", 0, "", err
 		}
@@ -139,6 +157,8 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 	if strings.HasPrefix(resp, "DENIED:") {
 		reason := strings.TrimPrefix(resp, "DENIED:")
 		switch reason {
+		case "worker_limit":
+			return "", "", 0, "", fmt.Errorf("сервер временно исчерпал лимит воркеров")
 		case "wrong_password":
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: неверный пароль подключения")
 		case "expired":

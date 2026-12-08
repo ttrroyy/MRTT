@@ -130,6 +130,8 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
                     AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
                     WorkerLimitSlider("Потоки VK", vkWorkers, !saving) { vkWorkers = it }
                     WorkerLimitSlider("Потоки MAX", maxWorkers, !saving) { maxWorkers = it }
+                    Text("Для каждого профиля действует меньший из настроенных лимитов.",
+                        style = MaterialTheme.typography.bodySmall)
                     for (profile in profiles) {
                         val selected = profile.password in members
                         Row(Modifier.fillMaxWidth().toggleable(selected, enabled = !saving, role = Role.Checkbox, onValueChange = { checked ->

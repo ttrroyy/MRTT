@@ -30,6 +30,7 @@ type ServerConfig struct {
 	ProtocolType                      string   `toml:"PROTOCOL_TYPE"`
 	UDPHost                           string   `toml:"UDP_HOST"`
 	UDPPort                           int      `toml:"UDP_PORT"`
+	DNSTCP                            bool     `toml:"DNS_TCP"`
 	FallbackAddress                   string   `toml:"FALLBACK"`
 	UDPReaders                        int      `toml:"UDP_READERS"`
 	SocketBufferSize                  int      `toml:"SOCKET_BUFFER_SIZE"`
@@ -122,6 +123,7 @@ func defaultServerConfig() ServerConfig {
 		ProtocolType:                      "SOCKS5",
 		UDPHost:                           "",
 		UDPPort:                           53,
+		DNSTCP:                            true,
 		FallbackAddress:                   "",
 		UDPReaders:                        4,
 		SocketBufferSize:                  8 * 1024 * 1024,

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"os"
@@ -14,7 +15,8 @@ import (
 )
 
 // Optional local benchmark. Start the server inside an isolated network namespace
-// with --listen-raw 127.0.0.1:<port> and --password local-benchmark-only.
+// with --no-nat, --listen-raw 127.0.0.1:<port> and --password local-benchmark-only.
+// Set MRTT_RAW_BENCH_GATEWAY to the --tun-addr host when it differs from 10.77.66.1.
 func TestRawVPSLoopback(t *testing.T) {
 	rawPort := os.Getenv("MRTT_RAW_BENCH_PORT")
 	if rawPort == "" {
@@ -61,12 +63,23 @@ func TestRawVPSLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := &obfsDirectConn{relay: relay, peer: peer, wrapKey: key, cfg: cfg, writeState: state}
+	if err := conn.handshakeFreshWrap(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	address, _, mtu, err := RequestRawConfig(conn, "vps-throughput-test", password)
 	if err != nil || address == "" || mtu < 1200 {
 		t.Fatalf("raw config received: address=%t mtu=%d error=%v", address != "", mtu, err)
 	}
 
-	gateway := [4]byte{10, 70, 66, 1}
+	gatewayText := os.Getenv("MRTT_RAW_BENCH_GATEWAY")
+	if gatewayText == "" {
+		gatewayText = "10.77.66.1"
+	}
+	gatewayIP := net.ParseIP(gatewayText).To4()
+	if gatewayIP == nil {
+		t.Fatal("invalid MRTT_RAW_BENCH_GATEWAY")
+	}
+	gateway := [4]byte(gatewayIP)
 	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(gateway[:])})
 	if err != nil {
 		t.Fatal(err)

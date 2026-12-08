@@ -44,7 +44,17 @@ func TestManageExitsKeepsConfigChoices(t *testing.T) {
 	if _, err := manageExits(path, strings.NewReader(`{"op":"config","password":"p2","exit":"cccccccc"}`)); err == nil {
 		t.Fatal("accepted an unknown exit")
 	}
-	run(`{"op":"set","exits":[],"default_exit":"","exit_priority":"config"}`)
+	upsert := `{"op":"upsert","record":{"id":"aaaaaaaa","name":"NL","host":"1.2.3.4","table":2001,
+		"access_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`
+	run(upsert)
+	run(upsert)
+	got = run(`{"op":"get","passwords":["p1"]}`)
+	exits := got["exits"].([]any)
+	if len(exits) != 1 || exits[0].(map[string]any)["access_id"] == nil || got["configs"].([]any)[0] != "aaaaaaaa" {
+		t.Fatalf("retry changed the exit or its assignments: %v", got)
+	}
+	run(`{"op":"remove","exit":"aaaaaaaa"}`)
+	run(`{"op":"remove","exit":"aaaaaaaa"}`)
 	if configs := run(`{"op":"get","passwords":["p1"]}`)["configs"].([]any); configs[0] != "" {
 		t.Fatal("removing an exit must return its configs to the server setting")
 	}

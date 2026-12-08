@@ -61,6 +61,9 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	stop := context.AfterFunc(ctx, func() { socket.SetReadDeadline(time.Now()) })
 	defer stop()
 	conn := &obfsDirectConn{relay: cascadeSocket{socket}, peer: peer, wrapKey: key, cfg: cfg, writeState: state}
+	if err := conn.handshakeFreshWrap(ctx); err != nil {
+		return fmt.Errorf("cascade WRAP: %w", err)
+	}
 	address, _, mtu, err := RequestRawConfig(conn, deviceID, password)
 	if err != nil {
 		return err

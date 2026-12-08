@@ -182,6 +182,32 @@ FALLBACK = "  fallback.example.com:5353  "
 	}
 }
 
+func TestLoadServerConfigDNSTCPDefaultAndOptOut(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		flag string
+		want bool
+	}{
+		{name: "existing config defaults to DNS over TCP", want: true},
+		{name: "explicit opt-out", flag: "DNS_TCP = false\n", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server_config.toml")
+			data := "PROTOCOL_TYPE = \"SOCKS5\"\nDOMAIN = [\"mdtt.example\"]\n" + tt.flag
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadServerConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.DNSTCP != tt.want {
+				t.Fatalf("DNSTCP = %v, want %v", cfg.DNSTCP, tt.want)
+			}
+		})
+	}
+}
+
 func TestServerConfigFallbackAddressValidation(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -271,6 +271,9 @@ internal fun MrttProfiles(onOpened: () -> Unit, onTransport: () -> Unit, scanQr:
                 if (!rename) {
                     OutlinedTextField(peer, { peer = it.filterNot(Char::isWhitespace).take(270) }, enabled = canChangePeer,
                         label = { Text("Адрес сервера") }, singleLine = true, shape = CircleShape)
+                    if (peer != profile.peer && profile.serverAccess.isNotBlank()) {
+                        Text("Для нового адреса потребуется новая серверная привязка.")
+                    }
                     OutlinedTextField(password, { password = it.take(256) }, label = { Text("Пароль подключения") }, singleLine = true,
                         shape = CircleShape, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
                 }

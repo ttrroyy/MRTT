@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
@@ -55,7 +54,7 @@ func (w *replayWindow) accept(wire []byte) bool {
 	if !w.initialized {
 		w.ssrc = ssrc
 		w.highestTime = uint64(ts)
-		w.seen = make(map[[12]byte]uint64, 4096)
+		w.seen = make(map[[12]byte]uint64)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
 		return false
@@ -168,9 +167,14 @@ const rtpHeaderLen = 12
 // всегда аллоцировать новый — используется клиентской стороной go_client,
 // отдельным модулем, где эта функция не переиспользуется построчно).
 func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte) ([]byte, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+	aead, err := getAEAD(key)
+	if err != nil {
+		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
+	return sealObfsPacket(aead, payload, cfg, state, dst)
+}
+
+func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
@@ -206,10 +210,6 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 	binary.BigEndian.PutUint32(out[4:8], ts)
 	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
 
-	aead, err := getAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("obfs: cipher init: %w", err)
-	}
 	sealed := aead.Seal(out[rtpHeaderLen:rtpHeaderLen], nonce, payload, out[:rtpHeaderLen])
 	padStart := rtpHeaderLen + len(sealed)
 	if padRand > 0 {
@@ -222,9 +222,14 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 }
 
 func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
-	if len(key) != wrapKeyLen {
-		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+	aead, err := getAEAD(key)
+	if err != nil {
+		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
+	return openObfsPacket(aead, wire, dst)
+}
+
+func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 	if len(wire) < rtpHeaderLen+1 {
 		return 0, errors.New("obfs: packet too short")
 	}
@@ -251,10 +256,6 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 		return 0, errors.New("obfs: dst buffer too small")
 	}
 	nonce := obfsBuildNonce(ssrc, seq, ts)
-	aead, err := getAEAD(key)
-	if err != nil {
-		return 0, fmt.Errorf("obfs: cipher init: %w", err)
-	}
 	plain, err := aead.Open(dst[:0], nonce, wire[rtpHeaderLen:payloadEnd], wire[:rtpHeaderLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
@@ -282,7 +283,7 @@ const socketBufSize = 8 * 1024 * 1024
 // listenWrapped поднимает UDP-листенер с RTP-obfs. name — "dtls", "direct"
 // или "raw": попадает в ответы на диагностические пробы и в журнал.
 func listenWrapped(name string, addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.PacketListener, error) {
-	if keys == nil || keys.Count() == 0 {
+	if keys == nil {
 		return nil, errors.New("wrap: no active keys")
 	}
 	lc := pionudp.ListenConfig{ReadBufferSize: socketBufSize, WriteBufferSize: socketBufSize}
@@ -315,17 +316,19 @@ func (l *wrapPacketListener) Close() error   { return l.inner.Close() }
 func (l *wrapPacketListener) Addr() net.Addr { return l.inner.Addr() }
 
 type wrapPacketConn struct {
-	inner     net.PacketConn
-	keys      *wrapKeyStore
-	listener  string // dtls / direct / raw — см. listenWrapped
-	key       []byte
-	keyID     string
-	bindingID string
-	selected  int32
-	authLog   int32
-	obfsCfg   *ObfsConfig
-	obfsWrite *ObfsState
-	replay    replayWindow
+	inner      net.PacketConn
+	keys       *wrapKeyStore
+	listener   string // dtls / direct / raw — см. listenWrapped
+	key        []byte
+	keyID      string
+	bindingID  string
+	selected   int32
+	authLog    int32
+	obfsCfg    *ObfsConfig
+	obfsWrite  *ObfsState
+	replay     replayWindow
+	sessionIn  cipher.AEAD
+	sessionOut cipher.AEAD
 }
 
 func wrapConnectionBindingID(local, remote net.Addr) string {
@@ -341,7 +344,8 @@ func connectionCredentialMatches(conn net.Conn, password string) bool {
 	}
 	id := wrapConnectionBindingID(conn.LocalAddr(), conn.RemoteAddr())
 	value, ok := wrapCredentialBindings.Load(id)
-	return ok && value == "pass:"+wrapKeyID(password)
+	wrapped, valid := value.(*wrapPacketConn)
+	return ok && valid && wrapped.keyID == "pass:"+wrapKeyID(password)
 }
 
 // wrapReadBufPool — промежуточный буфер под RTP-заголовок+AEAD-тег+padding
@@ -401,10 +405,10 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if stateErr != nil {
 			return 0, addr, fmt.Errorf("wrap: random state: %w", stateErr)
 		}
-		c.key = append([]byte(nil), key...) // Клонируем ключ в независимую память!
+		c.key = key // Unwrap returns a copy owned by this connection.
 		c.keyID = keyID
 		c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
-		wrapCredentialBindings.Store(c.bindingID, keyID)
+		wrapCredentialBindings.Store(c.bindingID, c)
 		c.obfsCfg = cfg
 		if len(raw) > 1 {
 			c.obfsCfg.PayloadType = raw[1] & 0x7F
@@ -423,41 +427,14 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		return m, addr, nil
 	}
 
-	m, uErr := obfsUnwrapPacket(c.key, raw, p)
+	var m int
+	var uErr error
+	if c.sessionIn != nil {
+		m, uErr = openObfsPacket(c.sessionIn, raw, p)
+	} else {
+		m, uErr = obfsUnwrapPacket(c.key, raw, p)
+	}
 	if uErr != nil {
-		// Если расшифровка старым ключом провалилась — возможно, пароль обновился!
-		// Пробуем пере-верифицировать пакет по всем активным ключам
-		key, keyID, m2, uErr2 := c.keys.Unwrap(raw, p)
-		if uErr2 == nil {
-			if !bytes.Equal(key, c.key) {
-				c.replay = replayWindow{}
-			}
-			if !c.replay.accept(raw) {
-				return 0, addr, errors.New("wrap: replay")
-			}
-			cfg, cfgErr := NewObfsConfig("audio")
-			if cfgErr != nil {
-				return 0, addr, fmt.Errorf("wrap: random config: %w", cfgErr)
-			}
-			writeState, stateErr := NewObfsState()
-			if stateErr != nil {
-				return 0, addr, fmt.Errorf("wrap: random state: %w", stateErr)
-			}
-			c.key = append([]byte(nil), key...) // На лету обновляем ключ сессии!
-			c.keyID = keyID
-			c.bindingID = wrapConnectionBindingID(c.LocalAddr(), addr)
-			wrapCredentialBindings.Store(c.bindingID, keyID)
-			c.obfsCfg = cfg
-			if len(raw) > 1 {
-				c.obfsCfg.PayloadType = raw[1] & 0x7F
-				if c.obfsCfg.PayloadType == 96 {
-					c.obfsCfg.PaddingMax = 60
-				}
-			}
-			c.obfsWrite = writeState
-			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
-			return m2, addr, nil
-		}
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
 	if !c.replay.accept(raw) {
@@ -484,7 +461,13 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
-	wrapped, wErr := obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+	var wrapped []byte
+	var wErr error
+	if c.sessionOut != nil {
+		wrapped, wErr = sealObfsPacket(c.sessionOut, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+	} else {
+		wrapped, wErr = obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+	}
 	if wErr != nil {
 		return 0, fmt.Errorf("obfs wrap: %w", wErr)
 	}
@@ -494,15 +477,13 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (c *wrapPacketConn) Close() error {
+func (c *wrapPacketConn) releaseCredential() {
 	if c.bindingID != "" {
-		wrapCredentialBindings.Delete(c.bindingID)
+		wrapCredentialBindings.CompareAndDelete(c.bindingID, c)
 	}
-	evikey := c.key
-	c.key = nil
-	zeroBytes(evikey)
-	return c.inner.Close()
+	zeroBytes(c.key)
 }
+func (c *wrapPacketConn) Close() error                       { return c.inner.Close() }
 func (c *wrapPacketConn) LocalAddr() net.Addr                { return c.inner.LocalAddr() }
 func (c *wrapPacketConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
 func (c *wrapPacketConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }

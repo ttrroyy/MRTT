@@ -29,6 +29,33 @@ func TestBuildTunnelQuestionNameSplitsLabels(t *testing.T) {
 	}
 }
 
+func TestUDPResponseLimitIsSpecificToTheRequest(t *testing.T) {
+	const name = "x.v.example.com"
+	for _, udpSize := range []uint16{0, 256, 512, 1232} {
+		query, err := BuildTXTQuestionPacket(name, Enums.DNS_RECORD_TYPE_TXT, udpSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := buildTXTAnswerChunk(make([]byte, 240), false)
+		response, err := BuildTXTResponsePacket(query, name, [][]byte{chunk, chunk, chunk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		limited := LimitUDPResponse(query, response)
+		parsed, err := ParsePacket(limited)
+		if err != nil || len(limited) > max(512, int(udpSize)) {
+			t.Fatalf("limit %d: size=%d err=%v", udpSize, len(limited), err)
+		}
+		if udpSize < 1232 {
+			if parsed.Header.TC == 0 || len(parsed.Answers) != 0 || len(parsed.Questions) != 1 {
+				t.Fatalf("limit %d: malformed truncation: %+v", udpSize, parsed.Header)
+			}
+		} else if !bytes.Equal(response, limited) {
+			t.Fatal("response fits the advertised EDNS limit")
+		}
+	}
+}
+
 func TestBuildAndExtractVPNResponsePacketSingleAnswer(t *testing.T) {
 	query, err := BuildTXTQuestionPacket("x.v.example.com", Enums.DNS_RECORD_TYPE_TXT, 4096)
 	if err != nil {

@@ -267,6 +267,45 @@ func extractOPTRecordsFromOffset(request []byte, header Header, questionEndOffse
 	return [][]byte{request[start : start+length]}, length
 }
 
+// LimitUDPResponse applies the limit advertised for this DNS request. A
+// tunnel frame cannot be sent as partial TXT records, so a resolver gets TC
+// and can repeat the question over TCP.
+func LimitUDPResponse(query, response []byte) []byte {
+	const udpMinimum = 512
+	if len(response) <= udpMinimum || len(query) < dnsHeaderSize {
+		return response
+	}
+	header := parseHeader(query)
+	question, count, end := extractQuestionSection(query, header)
+	optStart, optLen := findOPTRecordRange(query, header, end)
+	limit := udpMinimum
+	if optLen > 0 {
+		if nameEnd, err := skipName(query, optStart); err == nil && nameEnd+4 <= optStart+optLen {
+			limit = max(limit, int(binary.BigEndian.Uint16(query[nameEnd+2:nameEnd+4])))
+		}
+	}
+	if len(response) <= limit {
+		return response
+	}
+
+	if dnsHeaderSize+len(question) > limit {
+		question, count = nil, 0
+	}
+	if dnsHeaderSize+len(question)+optLen > limit {
+		optLen = 0
+	}
+	truncated := make([]byte, dnsHeaderSize+len(question)+optLen)
+	copy(truncated[:4], response[:4])
+	truncated[2] |= 0x02 // TC
+	binary.BigEndian.PutUint16(truncated[4:6], count)
+	copy(truncated[dnsHeaderSize:], question)
+	if optLen > 0 {
+		binary.BigEndian.PutUint16(truncated[10:12], 1)
+		copy(truncated[dnsHeaderSize+len(question):], query[optStart:optStart+optLen])
+	}
+	return truncated
+}
+
 func findOPTRecordRange(request []byte, header Header, questionEndOffset int) (int, int) {
 	if header.ARCount == 0 || questionEndOffset < dnsHeaderSize || questionEndOffset > len(request) {
 		return 0, 0

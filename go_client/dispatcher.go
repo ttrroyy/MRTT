@@ -162,12 +162,31 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 // AttachTUN подключает полученный от Android TUN-fd к уже запущенному
 // диспетчеру и снимает блокировку с readLoop/writeLoop.
 func (d *Dispatcher) AttachTUN(f *os.File) {
+	d.mu.Lock()
+	if d.ctx.Err() != nil {
+		d.mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+		return
+	}
 	d.tunFile = f
+	d.mu.Unlock()
 	close(d.ready)
 }
 
 func (d *Dispatcher) Shutdown() {
 	d.cancel()
+	d.mu.Lock()
+	tunFile := d.tunFile
+	d.mu.Unlock()
+	if tunFile != nil {
+		_ = tunFile.SetReadDeadline(time.Now())
+		_ = tunFile.Close()
+	}
+	if d.localConn != nil {
+		_ = d.localConn.SetReadDeadline(time.Now())
+	}
 	d.wg.Wait()
 }
 

@@ -8,6 +8,8 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -61,6 +63,7 @@ object RawTunEngine {
                 }
                 diag("RawTunVpnService instance obtained")
 
+                currentCoroutineContext().ensureActive()
                 val existingTun = vpn.currentTunFd()
                 val canReuseTun = reuseTunOnNextStart &&
                     existingTun?.fileDescriptor?.valid() == true &&
@@ -90,6 +93,7 @@ object RawTunEngine {
                 try {
                     diag("TunFdBridge.sendOnce(sockName=$sockName) — waiting for go_client to connect and receive fd...")
                     TunFdBridge.sendOnce(sockName, pfd)
+                    currentCoroutineContext().ensureActive()
                     running = true
                     diag("TunFdBridge.sendOnce() returned OK — fd handed off to go_client")
                     TunnelManager.addNetworkLog("[RAW] TUN fd передан в go_client")

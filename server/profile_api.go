@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,39 +15,16 @@ import (
 
 // ==================== HTTP Control API ====================
 
-func unbindDevices(entry *PasswordEntry, targetDeviceID string) {
-	if targetDeviceID == "" {
-		if entry.DeviceID != "" {
-			removeDeviceFromSystem(entry.DeviceID)
-			entry.DeviceID = ""
-		}
-		for _, id := range entry.DeviceIDs {
-			removeDeviceFromSystem(id)
-		}
-		entry.DeviceIDs = nil
-	} else {
-		if entry.DeviceID == targetDeviceID {
-			entry.DeviceID = ""
-		}
-		newIDs := []string{}
-		for _, id := range entry.DeviceIDs {
-			if id == targetDeviceID {
-				removeDeviceFromSystem(id)
-			} else {
-				newIDs = append(newIDs, id)
-			}
-		}
-		entry.DeviceIDs = newIDs
-		if len(entry.DeviceIDs) == 1 {
-			entry.DeviceID = entry.DeviceIDs[0]
-		} else if len(entry.DeviceIDs) > 1 {
-			entry.DeviceID = "multi"
-		}
+func unbindDeviceLocked(password string, entry *PasswordEntry, deviceID string) error {
+	if !passwordEntryHasDevice(entry, deviceID) {
+		return nil
 	}
-}
-
-func removeDeviceFromSystem(devID string) {
-	delete(db.Devices, devID)
+	removeEntryDeviceBinding(entry, deviceID)
+	if err := persistPasswordChangeLocked(password, entry, []string{deviceID}); err != nil {
+		return err
+	}
+	disconnectCredentialDeviceConnections(password, deviceID)
+	return nil
 }
 
 var profileChallenges = struct {
@@ -122,35 +98,31 @@ func authenticateProfileRequest(r *http.Request, action string) (string, string,
 	}
 	now := time.Now()
 	profileChallenges.Lock()
-	expires, exists := profileChallenges.items[nonce]
+	expires := profileChallenges.items[nonce]
+	delete(profileChallenges.items, nonce)
 	profileChallenges.Unlock()
-	if !exists || !expires.After(now) {
+	if !expires.After(now) {
 		return "", "", false
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
-	for password, entry := range db.Passwords {
-		candidateKeyID := profileKeyID(password)
-		if subtle.ConstantTimeCompare([]byte(candidateKeyID), []byte(keyID)) != 1 || isPasswordExpired(entry) || entry.IsDeactivated {
-			continue
+	if db.profileKeys == nil {
+		db.profileKeys = make(map[string]string, len(db.Passwords))
+		for password := range db.Passwords {
+			db.profileKeys[profileKeyID(password)] = password
 		}
-		mac := hmac.New(sha256.New, []byte(password))
-		mac.Write([]byte(action + "\n" + deviceID + "\n" + nonce))
-		if hmac.Equal(proof, mac.Sum(nil)) {
-			profileChallenges.Lock()
-			currentExpiry, stillExists := profileChallenges.items[nonce]
-			if stillExists && currentExpiry.After(time.Now()) {
-				delete(profileChallenges.items, nonce)
-			}
-			profileChallenges.Unlock()
-			if !stillExists || !currentExpiry.After(time.Now()) {
-				return "", "", false
-			}
-			return password, deviceID, true
-		}
+	}
+	password, found := db.profileKeys[keyID]
+	entry := db.Passwords[password]
+	if !found || isPasswordExpired(entry) || entry.IsDeactivated {
 		return "", "", false
 	}
-	return "", "", false
+	mac := hmac.New(sha256.New, []byte(password))
+	mac.Write([]byte(action + "\n" + deviceID + "\n" + nonce))
+	if !hmac.Equal(proof, mac.Sum(nil)) || !expires.After(time.Now()) {
+		return "", "", false
+	}
+	return password, deviceID, true
 }
 
 func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
@@ -233,9 +205,11 @@ func handleAPIProfileUnbind(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
-	disconnectCredentialDeviceConnections(password, deviceID)
-	unbindDevices(entry, deviceID)
-	saveDB()
+	updated := *entry
+	if err := unbindDeviceLocked(password, &updated, deviceID); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))

@@ -187,11 +187,15 @@ func (s *maxAppSession) exchange(op uint16, request map[string]any) (map[string]
 			return decodeMAXAppBody(header[6], body)
 		case 3:
 			// Only a refused session (login.*) asks the owner to rebind; other refusals name the step.
-			refusal, _ := decodeMAXAppBody(header[6], body)
-			if name, _ := refusal["error"].(string); name != "" && !strings.HasPrefix(name, "login.") {
-				return nil, fmt.Errorf("MAX refused opcode %d: %s", op, name)
+			refusal, err := decodeMAXAppBody(header[6], body)
+			if err != nil {
+				return nil, fmt.Errorf("MAX refused opcode %d: invalid response: %w", op, err)
 			}
-			return nil, errMAXLogin
+			name, _ := refusal["error"].(string)
+			if strings.HasPrefix(name, "login.") {
+				return nil, errMAXLogin
+			}
+			return nil, fmt.Errorf("MAX refused opcode %d", op)
 		}
 	}
 	return nil, errors.New("MAX: expected application response did not arrive")

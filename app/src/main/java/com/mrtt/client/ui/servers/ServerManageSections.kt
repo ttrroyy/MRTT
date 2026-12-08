@@ -69,7 +69,7 @@ internal fun parseServerGroups(o: JSONObject) = o.optJSONArray("groups").objects
 private fun lines(text: String) = text.split('\n', ',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
 
 private suspend fun ManagedServer.manage(path: String, body: JSONObject? = null): AdminApiClient.Result<JSONObject> {
-    AdminApiClient.configureServer(ip, adminCertPin)
+    AdminApiClient.configureServer(ip, apiPort, adminCertPin)
     return AdminApiClient.manage(ip, apiPort, adminApiToken, path, body)
 }
 

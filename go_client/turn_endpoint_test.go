@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,16 +14,90 @@ import (
 	"github.com/pion/turn/v5"
 )
 
-func TestTurnURLsToAddresses(t *testing.T) {
-	got := turnURLsToAddresses([]string{
+func TestUDPRelayDialHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, closer, err := dialTURNConn(ctx, turnTarget{Addr: "127.0.0.1:3478", Transport: "udp"})
+	if closer != nil {
+		defer closer.Close()
+	}
+	if conn != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled UDP dial returned conn=%v error=%v", conn, err)
+	}
+}
+
+func TestVKCallsFailureKeepsContextWithoutCredentials(t *testing.T) {
+	const secret = "private-test-marker"
+	addr := &url.Error{Op: "Post", URL: "https://example.test/?token=" + secret, Err: context.Canceled}
+	failure := &vkCallsFailure{Step: "anonymous", Kind: vkCallsFailureNetwork, HTTPStatus: 429, Err: addr}
+	if text := failure.Error(); strings.Contains(text, secret) || !strings.Contains(text, "status=429") {
+		t.Fatalf("unexpected error description: %q", text)
+	}
+	if !errors.Is(failure, context.Canceled) {
+		t.Fatal("cancellation lost when wrapping the error")
+	}
+	failure.Err = &vkCallsVKAPIError{Code: 5, Message: secret}
+	if text := failure.Error(); strings.Contains(text, secret) || !strings.Contains(text, "error_code=5") {
+		t.Fatalf("unexpected provider error description: %q", text)
+	}
+}
+
+func TestRunSessionCancelsAnInFlightAllocation(t *testing.T) {
+	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunSession(ctx, &TurnParams{}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000},
+			nil, "", false, nil, 1, 0, &Credentials{User: "test", Pass: "test", TurnURLs: []string{server.LocalAddr().String()}},
+			"test-device", "test-password", NewStats(), nil)
+		done <- err
+	}()
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.ReadFrom(make([]byte, 1500)); err != nil {
+		t.Fatalf("no allocation request: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("allocation returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled allocation did not release the session")
+	}
+}
+
+func TestNormalizeTurnURLs(t *testing.T) {
+	got := normalizeTurnURLs([]string{
 		"turn:1.2.3.4:3478?transport=udp",
 		"turns:turn.example.com:443?transport=tcp",
 		"  ",
 		"5.6.7.8:3478",
 	})
-	want := []string{"1.2.3.4:3478", "turn.example.com:443", "5.6.7.8:3478"}
+	want := []string{"turn:1.2.3.4:3478?transport=udp", "turns:turn.example.com:443?transport=tcp", "5.6.7.8:3478"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestTurnURISchemeIgnoresCase(t *testing.T) {
+	for _, uri := range []string{"turn:relay.example:3478?transport=udp", "turns:relay.example?transport=tcp"} {
+		scheme, endpoint, _ := strings.Cut(uri, ":")
+		lower, err := selectTurnTarget(&TurnParams{}, []string{uri}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		upper, err := selectTurnTarget(&TurnParams{}, []string{strings.ToUpper(scheme) + ":" + endpoint}, 0)
+		if err != nil || upper != lower {
+			t.Fatalf("uppercase scheme: %v, %v; want %v", upper, err, lower)
+		}
 	}
 }
 
@@ -78,6 +155,22 @@ func TestSelectTurnTarget(t *testing.T) {
 			name: "-port overrides VK port",
 			tp:   TurnParams{Port: "1000"}, entries: vk, idx: 0,
 			want: turnTarget{Addr: "1.1.1.1:1000", Transport: "udp"},
+		},
+		{
+			name: "provider TCP and TLS",
+			tp:   TurnParams{Transport: "udp"}, entries: []string{"turns:turn.example.com?transport=tcp"},
+			want: turnTarget{Addr: "turn.example.com:5349", Transport: "tcp", TLS: true},
+		},
+		{
+			name:    "provider TLS with a pinned address",
+			tp:      TurnParams{Hosts: []string{"turn.example.com@192.0.2.1:443"}},
+			entries: []string{"turns:turn.example.com"},
+			want:    turnTarget{Addr: "192.0.2.1:443", Transport: "tcp", TLS: true, TLSName: "turn.example.com"},
+		},
+		{
+			name: "provider explicit UDP",
+			tp:   TurnParams{Transport: "tcp"}, entries: []string{"turn:turn.example.com?transport=udp"},
+			want: turnTarget{Addr: "turn.example.com:3478", Transport: "udp"},
 		},
 		{
 			name: "own IPv6 host",

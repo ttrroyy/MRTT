@@ -148,8 +148,16 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         when (intent?.action) {
-            AppShortcuts.ACTION_START_TUNNEL -> startTunnelFromShortcut()
-            AppShortcuts.ACTION_STOP_TUNNEL -> TunnelControl.stop(applicationContext)
+            AppShortcuts.ACTION_START_TUNNEL, AppShortcuts.ACTION_STOP_TUNNEL -> {
+                val start = intent.action == AppShortcuts.ACTION_START_TUNNEL
+                val label = if (start) R.string.shortcut_start_long else R.string.shortcut_stop_long
+                android.app.AlertDialog.Builder(this)
+                    .setMessage(label)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        if (start) startTunnelFromShortcut() else TunnelControl.stop(applicationContext)
+                    }.show()
+            }
             Intent.ACTION_VIEW -> {
                 val uri = intent.data
                 if (uri != null) {
@@ -397,7 +405,7 @@ fun MainScreen(
     }
 
     LaunchedEffect(updateCheckIntervalHours, includeBetaUpdates) {
-        if (BuildConfig.APPLICATION_ID.startsWith("app.mrtt") || updateCheckIntervalHours == UPDATE_CHECK_NEVER) {
+        if (BuildConfig.DEBUG || updateCheckIntervalHours == UPDATE_CHECK_NEVER) {
             return@LaunchedEffect
         }
 

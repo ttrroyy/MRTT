@@ -264,3 +264,45 @@ func TestValidateDNSReply(t *testing.T) {
 		t.Fatalf("NXDOMAIN must be accepted: %v", err)
 	}
 }
+
+func TestDNSChainFallsBackOnMismatchedQuestion(t *testing.T) {
+	chain := udpChain([]string{"first", "second"}, nil)
+	query := dnsQueryA(17, "login.example")
+	chain.exchangeFn = func(_ context.Context, upstream dnsUpstream, _ []byte) ([]byte, error) {
+		if upstream.addr == "first" {
+			packet := dnsQueryA(17, "wrong.example")
+			packet[2] |= 0x80
+			return packet, nil
+		}
+		packet := append([]byte(nil), query...)
+		packet[2] |= 0x80
+		packet[3] = 3
+		return packet, nil
+	}
+	response, err := chain.resolve(context.Background(), query)
+	if err != nil || response[3] != 3 {
+		t.Fatalf("expected fallback for mismatched question, response %x, error %v", response, err)
+	}
+}
+
+func TestDNSChainLeavesTimeForFallback(t *testing.T) {
+	chain := udpChain([]string{"first", "second"}, nil)
+	query := dnsQueryA(17, "login.example")
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	chain.exchangeFn = func(ctx context.Context, upstream dnsUpstream, _ []byte) ([]byte, error) {
+		if upstream.addr == "first" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		packet := append([]byte(nil), query...)
+		packet[2] |= 0x80
+		return packet, nil
+	}
+	if _, err := chain.resolve(ctx, query); err != nil {
+		t.Fatalf("fallback was starved: %v", err)
+	}
+	if len(chain.failedUntil) != 0 {
+		t.Fatal("budget expiration incorrectly changed upstream health")
+	}
+}

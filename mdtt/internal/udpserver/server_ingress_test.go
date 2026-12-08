@@ -1,12 +1,54 @@
 package udpserver
 
 import (
+	"context"
 	"encoding/binary"
+	"io"
+	"net"
 	"testing"
+	"time"
 
 	domainMatcher "mdtt/internal/domainmatcher"
 	Enums "mdtt/internal/enums"
 )
+
+func TestDNSOverTCPHandlesMultipleRequests(t *testing.T) {
+	server := &Server{domainMatcher: domainMatcher.New([]string{"vpn.example.com"}, 3)}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := server.startDNSTCP(ctx, listener)
+	defer func() { cancel(); <-done }()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint16{0x4242, 0x5151} {
+		query := buildTestDNSQuery(id, "example.org", Enums.DNS_RECORD_TYPE_A)
+		packet := binary.BigEndian.AppendUint16(nil, uint16(len(query)))
+		if _, err := client.Write(append(packet, query...)); err != nil {
+			t.Fatal(err)
+		}
+		var length [2]byte
+		if _, err := io.ReadFull(client, length[:]); err != nil {
+			t.Fatal(err)
+		}
+		response := make([]byte, binary.BigEndian.Uint16(length[:]))
+		if _, err := io.ReadFull(client, response); err != nil {
+			t.Fatal(err)
+		}
+		if len(response) < 12 || binary.BigEndian.Uint16(response[:2]) != id ||
+			response[3]&0x0F != Enums.DNSR_CODE_NAME_ERROR {
+			t.Fatalf("unexpected DNS response: %x", response)
+		}
+	}
+}
 
 func TestHandlePacketRejectsUnauthorizedDomainAsNXDOMAIN(t *testing.T) {
 	server := &Server{

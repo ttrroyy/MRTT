@@ -109,7 +109,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     val serverPort = server.apiPort
     val adminCertPin = server.adminCertPin
 
-    AdminApiClient.configureServer(deployIp, adminCertPin)
+    AdminApiClient.configureServer(deployIp, serverPort, adminCertPin)
 
     var passwords by remember { mutableStateOf<List<AdminApiClient.AdminPassword>>(emptyList()) }
     // Какие аккаунты VK/MAX сервер выдаёт каждому конфигу (пароль → провайдер → аккаунт).
@@ -769,6 +769,8 @@ private fun PasswordFormSheet(
                 if (accounts.isNotEmpty()) {
                     WorkerLimitSlider("Потоки VK", limits["vk"] ?: 0, !saving) { limits = limits + ("vk" to it) }
                     WorkerLimitSlider("Потоки MAX", limits["max"] ?: 0, !saving) { limits = limits + ("max" to it) }
+                    Text("Для этого профиля действует меньший из настроенных лимитов.",
+                        style = MaterialTheme.typography.bodySmall)
                 }
                 if (isEdit && accounts.isNotEmpty()) Text("Для выбранных аккаунтов будет создана новая ссылка.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

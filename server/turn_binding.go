@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,7 +38,7 @@ type bindingLease struct {
 	Password  string   `json:"password"`
 	URLs      []string `json:"urls"`
 	ExpiresAt int64    `json:"expires_at"`
-	Workers   int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	Workers   int      `json:"workers,omitempty"`    // the most raw sessions the config may open
 	DNSDomain string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
 }
 
@@ -79,6 +81,8 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
 	requestSlots := make(chan struct{}, 16)
+	var accountMu sync.Mutex
+	inFlight := make(map[string]int)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -99,14 +103,6 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		var request struct {
-			Provider string `json:"provider"`
-			Peer     string `json:"peer"`
-		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
 		registry, err := readBindingRegistry(path)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -115,11 +111,40 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		digest := sha256.Sum256(secret)
 		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
 		now := time.Now().Unix()
-		if !exists || grant.Provider != request.Provider || grant.Peer != request.Peer ||
-			grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
+		if !exists || grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
+		var request struct {
+			Provider string `json:"provider"`
+			Peer     string `json:"peer"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if grant.Provider != request.Provider || grant.Peer != request.Peer {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		account := grant.Provider + ":" + grant.Account
+		accountMu.Lock()
+		if inFlight[account] >= 4 {
+			accountMu.Unlock()
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		inFlight[account]++
+		accountMu.Unlock()
+		defer func() {
+			accountMu.Lock()
+			if inFlight[account]--; inFlight[account] == 0 {
+				delete(inFlight, account)
+			}
+			accountMu.Unlock()
+		}()
+
 		socket := registry.Sockets[grant.Provider]
 		var lease bindingLease
 		switch {
@@ -167,9 +192,16 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		limits, _ := readWorkerLimits(workerLimitsFile)
-		lease.Workers = limits.limitFor(grant.PasswordID, grant.Provider, grant.Account)
-		rememberLeaseLimit(grant.PasswordID, lease.Workers)
+		limits, err := readWorkerLimits(workerLimitsFile)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if grant.PasswordID == "" {
+			lease.Workers = limits.limitFor("", grant.Provider, grant.Account)
+		} else {
+			lease.Workers = limits.profileLimit(grant.PasswordID, maps.Values(current.Grants), time.Now().Unix())
+		}
 		lease.DNSDomain = currentMDTTDomain()
 		writeAdminJSON(w, http.StatusOK, lease)
 	}
@@ -237,7 +269,8 @@ func validBindingLease(lease bindingLease, grant bindingGrant) bool {
 		return false
 	}
 	for _, address := range lease.URLs {
-		if !strings.HasPrefix(address, "turn:") || len(address) > 512 {
+		scheme, _, hasScheme := strings.Cut(address, ":")
+		if !hasScheme || (!strings.EqualFold(scheme, "turn") && !strings.EqualFold(scheme, "turns")) || len(address) > 512 {
 			return false
 		}
 	}

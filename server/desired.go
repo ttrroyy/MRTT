@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"unicode"
-
 )
 
 type desiredFile struct {
@@ -120,6 +119,7 @@ func (d *desiredFile) reload() error {
 	}
 	next := *db
 	next.Passwords = passwords
+	next.profileKeys = nil
 	next.OwnerAppRouting = globalRule
 	next.Devices = make(map[string]*ClientDevice, len(db.Devices))
 	for id, dev := range db.Devices {
