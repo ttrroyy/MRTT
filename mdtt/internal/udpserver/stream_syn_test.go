@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -1043,6 +1044,9 @@ func TestDialSOCKSStreamTargetUsesExternalProxyWhenEnabled(t *testing.T) {
 	s := newTestServerForStreamSyn("SOCKS5")
 	s.useExternalSOCKS5 = true
 	s.externalSOCKS5Address = "203.0.113.10:1080"
+	s.lookupSOCKSTargetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("203.0.113.1")}, nil
+	}
 
 	conn := &scriptedSOCKS5Conn{
 		readBufs: [][]byte{
@@ -1080,11 +1084,12 @@ func TestDialSOCKSStreamTargetUsesExternalProxyWhenEnabled(t *testing.T) {
 	if got := conn.writes[0]; len(got) != 3 || got[0] != 0x05 || got[1] != 0x01 || got[2] != 0x00 {
 		t.Fatalf("unexpected greeting bytes: %v", got)
 	}
-	if got := conn.writes[1]; len(got) != 3+len(targetPayload) || got[0] != 0x05 || got[1] != 0x01 || got[2] != 0x00 {
+	if got := conn.writes[1]; len(got) != 10 || got[0] != 0x05 || got[1] != 0x01 || got[2] != 0x00 {
 		t.Fatalf("unexpected connect request header: %v", got)
 	}
-	if got := conn.writes[1][3:]; !equalBytes(got, targetPayload) {
-		t.Fatalf("unexpected target payload forwarded to external proxy: got=%v want=%v", got, targetPayload)
+	expected := []byte{1, 203, 0, 113, 1, 0x01, 0xbb}
+	if got := conn.writes[1][3:]; !equalBytes(got, expected) {
+		t.Fatalf("external proxy target: got=%v want=%v", got, expected)
 	}
 	if conn.deadlineActive {
 		t.Fatal("expected SOCKS5 path to clear connection deadline after successful handshake")
@@ -1095,6 +1100,9 @@ func TestDialSOCKSStreamTargetExternalProxyDetachesSuccessfulConnFromHandshakeCo
 	s := newTestServerForStreamSyn("SOCKS5")
 	s.useExternalSOCKS5 = true
 	s.externalSOCKS5Address = "203.0.113.10:1080"
+	s.lookupSOCKSTargetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("203.0.113.1")}, nil
+	}
 
 	conn := &scriptedSOCKS5Conn{
 		readBufs: [][]byte{
@@ -1163,4 +1171,26 @@ func equalBytes(a []byte, b []byte) bool {
 		}
 	}
 	return true
+}
+
+func TestDialSOCKSStreamTargetDialsOnlyValidatedAddress(t *testing.T) {
+	s := newTestServerForStreamSyn("SOCKS5")
+	s.lookupSOCKSTargetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("203.0.113.1")}, nil
+	}
+	s.dialStreamUpstreamFn = func(_, address string, _ time.Duration) (net.Conn, error) {
+		if address != "203.0.113.1:443" {
+			t.Errorf("unexpected dial destination %s", address)
+		}
+		return &testNetConn{}, nil
+	}
+	if _, err := s.dialSOCKSStreamTarget("example.com", 443, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.lookupSOCKSTargetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
+	}
+	if _, err := s.dialSOCKSStreamTarget("example.com", 443, nil); err == nil {
+		t.Fatal("expected blocked DNS destination")
+	}
 }
