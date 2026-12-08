@@ -491,23 +491,6 @@ func RunSession(
 	})
 	defer stopConn()
 
-	if tp.RawMode {
-		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
-		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
-		// намеренном отключении, чтобы сервер сразу освободил слот в
-		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
-		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
-		// при быстром переподключении того же устройства.
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
-			}
-		}()
-	}
-
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
@@ -604,6 +587,10 @@ func RunSession(
 			// сокет-буфер ОС, плохая сеть) держала бы Writer колом полчаса,
 			// пока очередь SendCh/PrioCh этого воркера копится и/или дропается
 			// диспетчером выше (см. readLoop в dispatcher.go).
+			if sessCtx.Err() != nil {
+				putPktBuf(pkt)
+				return
+			}
 			_ = activeConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 			if atomic.CompareAndSwapUint32(&firstWireWrite, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt))
@@ -628,6 +615,9 @@ func RunSession(
 		b := make([]byte, 2000)
 		for {
 			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+			if sessCtx.Err() != nil {
+				return
+			}
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
 				if sessCtx.Err() != nil {
@@ -647,6 +637,9 @@ func RunSession(
 			// Ответ сервера на keepalive — пульс для проверки живости.
 			if n == 1 && b[0] == keepaliveByte {
 				liveness.notePong(time.Now())
+				continue
+			}
+			if tp.RawMode && (n < 20 || b[0]>>4 != 4) {
 				continue
 			}
 			liveness.noteRx(time.Now())
@@ -679,7 +672,26 @@ func RunSession(
 	}()
 
 	proxyWg.Wait()
+	stopConn()
+	if tp.RawMode && ctx.Err() != nil {
+		// The packet writer has stopped, so this cannot race with a data write.
+		_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			turnConnCloser.Close()
+			tc.Close()
+			<-done
+		}
+	}
 	sessCancel()
+	turnConnCloser.Close()
+	tc.Close()
 	relayWg.Wait()
 	sessionWg.Wait()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
