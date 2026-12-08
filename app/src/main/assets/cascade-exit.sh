@@ -21,7 +21,9 @@ table_of() { cat "$dir/table" 2>/dev/null || true; }
 state() {
     local table
     table=$(table_of)
-    if [[ -n $table ]] && systemctl is-active --quiet "$unit" && ip -4 route show table "$table" | grep -q "default dev $iface"; then
+    if [[ -n $table ]] && systemctl is-active --quiet "$unit" &&
+        ip -4 route show table "$table" | grep -Fq "default dev $iface" &&
+        iptables -t nat -S "MRTTX$id" | grep -Fq -- "-j SNAT --to-source "; then
         echo active
     elif [[ -f /etc/systemd/system/$unit ]]; then
         echo blocked
@@ -82,6 +84,7 @@ printf '%s\n' "$peer" > "$dir/peer"
 
 cat > "$dir/pre" <<PRE
 #!/bin/sh
+set -e
 sysctl -qw net.ipv4.ip_forward=1
 ip -4 route replace blackhole default metric 32767 table $table
 iptables -t nat -N MRTTX$id 2>/dev/null || true
@@ -98,6 +101,8 @@ PRE
 # (it may equal a client of this server), traffic is SNATed to it instead.
 cat > "$dir/up" <<UP
 #!/bin/sh
+set -e
+ip -4 route del default dev $iface metric 10 table $table 2>/dev/null || true
 case "\$2" in *[!0-9.]*|"") echo "bad exit address" >&2; exit 1 ;; esac
 sysctl -qw net.ipv4.conf.$iface.rp_filter=2
 iptables -t nat -F MRTTX$id

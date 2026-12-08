@@ -46,13 +46,13 @@ func isNetTimeout(err error) bool {
 }
 
 func getDefaultInterface() string {
-	out := runCmdSilent("bash", "-c", "ip route show default | awk '/default/ {print $5}' | head -1")
-	if out != "" {
-		return strings.TrimSpace(out)
+	for _, line := range strings.Split(runCmdSilent("ip", "-o", "-4", "route", "show", "default"), "\n") {
+		fields := strings.Fields(line)
+		for i, field := range fields {
+			if field == "dev" && i+1 < len(fields) {
+				return fields[i+1]
+			}
+		}
 	}
-	out = runCmdSilent("bash", "-c", "ip -o link show | awk -F': ' '{print $2}' | grep -v -E 'lo|wg|tun|wdtt|mrtt' | head -1")
-	if out != "" {
-		return strings.TrimSpace(out)
-	}
-	return "eth0"
+	return ""
 }

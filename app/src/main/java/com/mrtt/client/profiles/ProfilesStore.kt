@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
@@ -171,37 +172,35 @@ class ProfilesStore(context: Context) {
         }
     }
 
-    suspend fun saveSubscription(sub: ProfileSubscription) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[subscriptionsIdsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            if (!ids.contains(sub.id)) ids.add(sub.id)
-            prefs[subscriptionsIdsKey()] = ids.joinToString(",")
-            prefs[subNameKey(sub.id)] = sub.name
-            prefs[subUrlKey(sub.id)] = sub.url
-            prefs[subDescKey(sub.id)] = sub.description
-            prefs[subGroupIdKey(sub.id)] = sub.groupId
-            prefs[subTrafficLimitKey(sub.id)] = sub.trafficLimitMb
-            prefs[subRemoteTrafficKey(sub.id)] = sub.remoteTrafficUsedMb
-            prefs[subRemoteUpdatedKey(sub.id)] = sub.remoteUpdatedAt
-            prefs[subLastSyncKey(sub.id)] = sub.lastSyncAt
-            prefs[subLastErrorKey(sub.id)] = sub.lastSyncError
-        }
+    private fun writeSubscription(prefs: MutablePreferences, sub: ProfileSubscription) {
+        val idsRaw = prefs[subscriptionsIdsKey()] ?: ""
+        val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        if (!ids.contains(sub.id)) ids.add(sub.id)
+        prefs[subscriptionsIdsKey()] = ids.joinToString(",")
+        prefs[subNameKey(sub.id)] = sub.name
+        prefs[subUrlKey(sub.id)] = sub.url
+        prefs[subDescKey(sub.id)] = sub.description
+        prefs[subGroupIdKey(sub.id)] = sub.groupId
+        prefs[subTrafficLimitKey(sub.id)] = sub.trafficLimitMb
+        prefs[subRemoteTrafficKey(sub.id)] = sub.remoteTrafficUsedMb
+        prefs[subRemoteUpdatedKey(sub.id)] = sub.remoteUpdatedAt
+        prefs[subLastSyncKey(sub.id)] = sub.lastSyncAt
+        prefs[subLastErrorKey(sub.id)] = sub.lastSyncError
     }
 
     suspend fun deleteSubscription(id: String) = withContext(Dispatchers.IO) {
-        val sub = getSubscriptionOnce(id)
-        if (sub?.groupId?.isNotBlank() == true) {
-            deleteProfilesInGroup(sub.groupId)
-            dataStore.edit { prefs ->
-                val idsRaw = prefs[groupsIdsKey()] ?: ""
-                val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-                ids.remove(sub.groupId)
-                prefs[groupsIdsKey()] = ids.joinToString(",")
-                prefs.remove(groupNameKey(sub.groupId))
+        val removed = mutableListOf<String>()
+        dataStore.edit { prefs ->
+            val groupId = prefs[subGroupIdKey(id)].orEmpty()
+            if (groupId.isNotBlank()) {
+                removed += (prefs[idsKey()] ?: "").split(',').filter { prefs[groupIdKey(it)] == groupId }
+                removed.forEach { removeProfile(prefs, it) }
+                prefs[groupsIdsKey()] = (prefs[groupsIdsKey()] ?: "").split(',').filterNot { it == groupId }.joinToString(",")
+                prefs.remove(groupNameKey(groupId))
             }
+            removeSubscriptionMetadata(prefs, id)
         }
-        clearSubscriptionMetadata(id)
+        removed.forEach { settings.clearCurrentProfile(it) }
     }
 
     suspend fun getSubscriptionOnce(id: String): ProfileSubscription? {
@@ -234,8 +233,6 @@ class ProfilesStore(context: Context) {
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: java.net.URI(trimmedUrl).host ?: "Подписка MRTT"
             val groupId = UUID.randomUUID().toString()
-            saveGroup(ProfileGroup(groupId, groupName))
-            syncSubscriptionProfiles(groupId, parsed.profiles)
             val id = UUID.randomUUID().toString()
             val sub = ProfileSubscription(
                 id = id,
@@ -249,7 +246,7 @@ class ProfilesStore(context: Context) {
                 lastSyncAt = System.currentTimeMillis(),
                 lastSyncError = ""
             )
-            saveSubscription(sub)
+            syncSubscriptionProfiles(sub, parsed.profiles, expected = null)
             Result.success(sub)
         } catch (e: CancellationException) {
             throw e
@@ -266,9 +263,7 @@ class ProfilesStore(context: Context) {
             val parsed = SubscriptionImport.fetch(sub.url).getOrThrow()
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() } ?: sub.name
             val groupId = sub.groupId.ifBlank { UUID.randomUUID().toString() }
-            saveGroup(ProfileGroup(groupId, groupName))
-            syncSubscriptionProfiles(groupId, parsed.profiles)
-            saveSubscription(
+            syncSubscriptionProfiles(
                 sub.copy(
                     name = groupName,
                     description = parsed.description.ifBlank { sub.description },
@@ -278,36 +273,68 @@ class ProfilesStore(context: Context) {
                     remoteUpdatedAt = parsed.updatedAt,
                     lastSyncAt = System.currentTimeMillis(),
                     lastSyncError = ""
-                )
+                ),
+                parsed.profiles,
+                expected = sub
             )
             Result.success(parsed.profiles.size)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            saveSubscription(
-                sub.copy(
-                    lastSyncAt = System.currentTimeMillis(),
-                    lastSyncError = e.message ?: "Ошибка"
-                )
-            )
+            dataStore.edit { prefs ->
+                if (prefs[subUrlKey(id)] == sub.url && (prefs[subLastSyncKey(id)] ?: 0L) == sub.lastSyncAt) {
+                    prefs[subLastSyncKey(id)] = System.currentTimeMillis()
+                    prefs[subLastErrorKey(id)] = e.message ?: "Ошибка"
+                }
+            }
             Result.failure(e)
         }
     }
 
-    private suspend fun syncSubscriptionProfiles(groupId: String, incoming: List<ConnectionProfile>) {
-        val remaining = profiles.first().filter { it.groupId == groupId }.toMutableList()
-        for (profile in incoming.distinctBy { it.peer to it.password }) {
-            val previous = remaining.firstOrNull { it.peer == profile.peer && it.password == profile.password }
-            remaining.remove(previous)
-            val id = previous?.id ?: profile.id
-            saveProfile(profile.copy(id = id, groupId = groupId, trafficMb = previous?.trafficMb ?: profile.trafficMb),
-                fromSubscriptionSync = true)
-            if (id == settings.currentProfileId.first() && !TunnelManager.running.value && !TunnelManager.isConnecting.value &&
+    private suspend fun syncSubscriptionProfiles(
+        sub: ProfileSubscription, incoming: List<ConnectionProfile>, expected: ProfileSubscription?
+    ) {
+        val removed = mutableListOf<String>()
+        val synced = mutableListOf<ConnectionProfile>()
+        dataStore.edit { prefs ->
+            if (expected == null) {
+                val ids = (prefs[subscriptionsIdsKey()] ?: "").split(',')
+                check(ids.none { prefs[subUrlKey(it)] == sub.url }) { "Подписка уже добавлена" }
+            } else {
+                check(prefs[subUrlKey(sub.id)] == expected.url &&
+                    prefs[subGroupIdKey(sub.id)].orEmpty() == expected.groupId &&
+                    (prefs[subLastSyncKey(sub.id)] ?: 0L) == expected.lastSyncAt) { "Подписка изменилась во время обновления" }
+            }
+            val remaining = (prefs[idsKey()] ?: "").split(',')
+                .filter { prefs[groupIdKey(it)] == sub.groupId }.toMutableList()
+            val previousByIdentity = remaining.associateBy {
+                prefs[peerKey(it)] to secureStore.decrypt(prefs[passKey(it)].orEmpty()).orEmpty()
+            }
+            for (profile in incoming.distinctBy { it.peer to it.password }) {
+                val previous = previousByIdentity[profile.peer to profile.password]
+                remaining.remove(previous)
+                val updated = profile.copy(
+                    id = previous ?: UUID.randomUUID().toString(),
+                    groupId = sub.groupId,
+                    trafficMb = previous?.let { prefs[trafficKey(it)] } ?: profile.trafficMb
+                )
+                writeProfile(prefs, updated)
+                synced += updated
+            }
+            remaining.forEach { removeProfile(prefs, it) }
+            removed += remaining
+            writeGroup(prefs, ProfileGroup(sub.groupId, sub.name))
+            writeSubscription(prefs, sub)
+        }
+        removed.forEach { settings.clearCurrentProfile(it) }
+        val active = settings.currentProfileId.first()
+        for (profile in synced) {
+            if (profile.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(profile.id) }
+            if (profile.id == active && !TunnelManager.running.value && !TunnelManager.isConnecting.value &&
                 !TunnelManager.isReconnecting.value) {
-                applyProfile(appContext, id)
+                applyProfile(appContext, profile.id)
             }
         }
-        remaining.forEach { deleteProfile(it.id) }
     }
 
     data class SubscriptionAutoRefreshResult(
@@ -349,22 +376,24 @@ class ProfilesStore(context: Context) {
         return subscriptions.first().any { it.groupId == groupId }
     }
 
-    private suspend fun clearSubscriptionMetadata(id: String) {
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[subscriptionsIdsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            ids.remove(id)
-            prefs[subscriptionsIdsKey()] = ids.joinToString(",")
-            prefs.remove(subNameKey(id))
-            prefs.remove(subUrlKey(id))
-            prefs.remove(subDescKey(id))
-            prefs.remove(subGroupIdKey(id))
-            prefs.remove(subTrafficLimitKey(id))
-            prefs.remove(subRemoteTrafficKey(id))
-            prefs.remove(subRemoteUpdatedKey(id))
-            prefs.remove(subLastSyncKey(id))
-            prefs.remove(subLastErrorKey(id))
-        }
+    private suspend fun clearSubscriptionMetadata(id: String) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> removeSubscriptionMetadata(prefs, id) }
+    }
+
+    private fun removeSubscriptionMetadata(prefs: MutablePreferences, id: String) {
+        val idsRaw = prefs[subscriptionsIdsKey()] ?: ""
+        val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        ids.remove(id)
+        prefs[subscriptionsIdsKey()] = ids.joinToString(",")
+        prefs.remove(subNameKey(id))
+        prefs.remove(subUrlKey(id))
+        prefs.remove(subDescKey(id))
+        prefs.remove(subGroupIdKey(id))
+        prefs.remove(subTrafficLimitKey(id))
+        prefs.remove(subRemoteTrafficKey(id))
+        prefs.remove(subRemoteUpdatedKey(id))
+        prefs.remove(subLastSyncKey(id))
+        prefs.remove(subLastErrorKey(id))
     }
 
     internal suspend fun encryptedBinding(id: String): String? = dataStore.data.first()[bindingKey(id)]
@@ -377,79 +406,91 @@ class ProfilesStore(context: Context) {
     }
 
     suspend fun saveProfile(profile: ConnectionProfile, fromSubscriptionSync: Boolean = false) = withContext(Dispatchers.IO) {
-        val binding = profile.importedBinding?.let {
-            require(ProfileTurnBindings.parse(it).active.peer == profile.peer)
-            secureStore.encrypt(it)
-        }
         if (!fromSubscriptionSync && profile.groupId.isNotBlank() && isSubscriptionGroup(profile.groupId)) {
             val existing = getProfileOnce(profile.id)
             if (existing == null || existing.groupId != profile.groupId) {
                 throw IllegalArgumentException("В папку подписки нельзя добавлять профили вручную")
             }
         }
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[idsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            if (!ids.contains(profile.id)) ids.add(profile.id)
-            prefs[idsKey()] = ids.joinToString(",")
-
-            prefs[nameKey(profile.id)] = profile.name
-            prefs[peerKey(profile.id)] = profile.peer
-            prefs[hashesKey(profile.id)] = profile.vkHashes
-            prefs[workersKey(profile.id)] = profile.workersPerHash
-            prefs[portKey(profile.id)] = profile.listenPort
-            prefs[passKey(profile.id)] = secureStore.encrypt(profile.password)
-            prefs[trafficKey(profile.id)] = profile.trafficMb
-            prefs[groupIdKey(profile.id)] = profile.groupId
-            prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
-            if (binding != null) prefs[bindingKey(profile.id)] = binding
-            if (profile.diagKey.isBlank()) {
-                prefs.remove(diagKeyKey(profile.id))
-            } else {
-                prefs[diagKeyKey(profile.id)] = secureStore.encrypt(profile.diagKey)
-            }
-            // Пустое значение не стирает сохранённое: формы правки профиля его не знают.
-            if (profile.serverAccess.isNotBlank()) prefs[serverAccessKey(profile.id)] = secureStore.encrypt(profile.serverAccess)
-            // null — форма не знает DNS профиля (импорт, подписка): сохранённый выбор остаётся.
-            profile.goDns?.let { if (it.isBlank()) prefs.remove(goDnsKey(profile.id)) else prefs[goDnsKey(profile.id)] = it }
-            profile.mdttDns?.let { if (it.isBlank()) prefs.remove(mdttDnsKey(profile.id)) else prefs[mdttDnsKey(profile.id)] = it }
-        }
+        dataStore.edit { prefs -> writeProfile(prefs, profile) }
         // Ссылка с MDTT: сразу сервис по умолчанию и серверная привязка, без ручной настройки.
         if (profile.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(profile.id) }
     }
 
-    suspend fun saveGroup(group: ProfileGroup) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[groupsIdsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            if (!ids.contains(group.id)) ids.add(group.id)
-            prefs[groupsIdsKey()] = ids.joinToString(",")
-            prefs[groupNameKey(group.id)] = group.name
+    private fun writeProfile(prefs: MutablePreferences, profile: ConnectionProfile) {
+        val binding = profile.importedBinding?.let {
+            require(ProfileTurnBindings.parse(it).active.peer == profile.peer)
+            secureStore.encrypt(it)
         }
+        val previousPeer = prefs[peerKey(profile.id)]
+        if (previousPeer != null && (previousPeer != profile.peer ||
+                secureStore.decrypt(prefs[passKey(profile.id)].orEmpty()).orEmpty() != profile.password)) {
+            prefs.remove(bindingKey(profile.id))
+            prefs.remove(serverAccessKey(profile.id))
+        }
+        val idsRaw = prefs[idsKey()] ?: ""
+        val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        if (!ids.contains(profile.id)) ids.add(profile.id)
+        prefs[idsKey()] = ids.joinToString(",")
+
+        prefs[nameKey(profile.id)] = profile.name
+        prefs[peerKey(profile.id)] = profile.peer
+        prefs[hashesKey(profile.id)] = profile.vkHashes
+        prefs[workersKey(profile.id)] = profile.workersPerHash
+        prefs[portKey(profile.id)] = profile.listenPort
+        prefs[passKey(profile.id)] = secureStore.encrypt(profile.password)
+        prefs[trafficKey(profile.id)] = profile.trafficMb
+        prefs[groupIdKey(profile.id)] = profile.groupId
+        prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
+        if (binding != null) prefs[bindingKey(profile.id)] = binding
+        if (profile.diagKey.isBlank()) {
+            prefs.remove(diagKeyKey(profile.id))
+        } else {
+            prefs[diagKeyKey(profile.id)] = secureStore.encrypt(profile.diagKey)
+        }
+        // Пустое значение не стирает сохранённое: формы правки профиля его не знают.
+        if (profile.serverAccess.isNotBlank()) prefs[serverAccessKey(profile.id)] = secureStore.encrypt(profile.serverAccess)
+        // null — форма не знает DNS профиля (импорт, подписка): сохранённый выбор остаётся.
+        profile.goDns?.let { if (it.isBlank()) prefs.remove(goDnsKey(profile.id)) else prefs[goDnsKey(profile.id)] = it }
+        profile.mdttDns?.let { if (it.isBlank()) prefs.remove(mdttDnsKey(profile.id)) else prefs[mdttDnsKey(profile.id)] = it }
+    }
+
+    suspend fun saveGroup(group: ProfileGroup) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> writeGroup(prefs, group) }
+    }
+
+    private fun writeGroup(prefs: MutablePreferences, group: ProfileGroup) {
+        val idsRaw = prefs[groupsIdsKey()] ?: ""
+        val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        if (!ids.contains(group.id)) ids.add(group.id)
+        prefs[groupsIdsKey()] = ids.joinToString(",")
+        prefs[groupNameKey(group.id)] = group.name
     }
 
     suspend fun deleteProfile(id: String) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[idsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            ids.remove(id)
-            prefs[idsKey()] = ids.joinToString(",")
-            prefs.remove(nameKey(id))
-            prefs.remove(peerKey(id))
-            prefs.remove(hashesKey(id))
-            prefs.remove(workersKey(id))
-            prefs.remove(portKey(id))
-            prefs.remove(passKey(id))
-            prefs.remove(useGlobalHashesKey(id))
-            prefs.remove(trafficKey(id))
-            prefs.remove(groupIdKey(id))
-            prefs.remove(diagKeyKey(id))
-            prefs.remove(serverAccessKey(id))
-            prefs.remove(goDnsKey(id))
-            prefs.remove(mdttDnsKey(id))
-            prefs.remove(bindingKey(id))
-        }
+        dataStore.edit { prefs -> removeProfile(prefs, id) }
         settings.clearCurrentProfile(id)
+    }
+
+    private fun removeProfile(prefs: MutablePreferences, id: String) {
+        val idsRaw = prefs[idsKey()] ?: ""
+        val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        ids.remove(id)
+        prefs[idsKey()] = ids.joinToString(",")
+        prefs.remove(nameKey(id))
+        prefs.remove(peerKey(id))
+        prefs.remove(hashesKey(id))
+        prefs.remove(workersKey(id))
+        prefs.remove(portKey(id))
+        prefs.remove(passKey(id))
+        prefs.remove(useGlobalHashesKey(id))
+        prefs.remove(trafficKey(id))
+        prefs.remove(groupIdKey(id))
+        prefs.remove(diagKeyKey(id))
+        prefs.remove(serverAccessKey(id))
+        prefs.remove(goDnsKey(id))
+        prefs.remove(mdttDnsKey(id))
+        prefs.remove(bindingKey(id))
     }
 
     suspend fun findGroupByName(name: String): ProfileGroup? {
@@ -465,7 +506,7 @@ class ProfilesStore(context: Context) {
         toDelete.forEach { deleteProfile(it.id) }
     }
 
-    /** Существующая папка с тем же именем: профили в ней удаляются, затем импортируются новые. */
+    /** Папка с таким именем переиспользуется с сохранением существующих профилей. */
     suspend fun resolveGroupIdForImport(groupName: String, fromSubscription: Boolean = false): String = withContext(Dispatchers.IO) {
         val trimmed = groupName.trim()
         if (trimmed.isEmpty()) return@withContext ""
@@ -474,7 +515,6 @@ class ProfilesStore(context: Context) {
             if (!fromSubscription && isSubscriptionGroup(existing.id)) {
                 throw IllegalArgumentException("Папка «$trimmed» — подписка, добавлять профили вручную нельзя")
             }
-            deleteProfilesInGroup(existing.id)
             return@withContext existing.id
         }
         val newId = UUID.randomUUID().toString()

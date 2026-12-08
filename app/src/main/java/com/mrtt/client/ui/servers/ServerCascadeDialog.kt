@@ -76,7 +76,7 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                             ssh.runRoot("umask 077; cat > '$stage/client'; chmod 700 '$stage/client'", binary, 180_000)
                             val route = context.assets.open("cascade.sh").use { it.readBytes() }
                             ssh.runRoot("umask 077; cat > '$stage/route'; chmod 700 '$stage/route'", route)
-                            AdminApiClient.configureServer(target.ip, target.adminCertPin)
+                            AdminApiClient.configureServer(target.ip, target.apiPort, target.adminCertPin)
                             val name = "Каскад · ${entry.name.ifBlank { entry.ip }}"
                             val access = AdminApiClient.createPassword(target.ip, target.apiPort, target.adminApiToken, "", 365, 1, name)
                             val password = (access as? AdminApiClient.Result.Success)?.value?.password

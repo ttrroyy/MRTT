@@ -41,10 +41,13 @@ func (p *accountBindingProvider) callLease(ctx context.Context, grant bindingGra
 	if json.Unmarshal(login["session_key"], &sessionKey) != nil || sessionKey == "" {
 		return lease, errMAXAuthorize
 	}
-	if account.ConversationID == "" {
+	newConversation := account.ConversationID == ""
+	var startErr error
+	if newConversation {
 		id := newCallID()
 		payload, _ := json.Marshal(map[string]any{"chat_id": account.GroupID, "is_video": false})
-		started, _ := p.postCalls(ctx, "vchat.startConversation", url.Values{
+		var started map[string]json.RawMessage
+		started, startErr = p.postCalls(ctx, "vchat.startConversation", url.Values{
 			"session_key": {sessionKey}, "conversationId": {id},
 			"isVideo": {"false"}, "protocolVersion": {"5"}, "payload": {string(payload)},
 		})
@@ -57,21 +60,26 @@ func (p *accountBindingProvider) callLease(ctx context.Context, grant bindingGra
 			}
 		}
 		account.ConversationID = id
-		if err := p.store.save(grant.Account, account); err != nil {
-			return lease, err
-		}
 	}
 	response, err := p.postCalls(ctx, "vchat.getConversationParams", url.Values{
 		"session_key": {sessionKey}, "conversationId": {account.ConversationID},
 	})
 	if err != nil {
-		return lease, fmt.Errorf("%w: %w", errMAXReadTURN, err)
+		return lease, fmt.Errorf("%w: %w", errMAXReadTURN, errors.Join(err, startErr))
 	}
 	lease = parseCallsTURNParameters(response)
 	if lease.Username == "" || lease.Password == "" || len(lease.URLs) == 0 {
-		return bindingLease{}, errMAXReadTURN
+		return bindingLease{}, errors.Join(errMAXReadTURN, startErr)
 	}
 	lease.ExpiresAt = min(time.Now().Add(2*time.Minute).Unix(), grant.ExpiresAt)
+	if !validBindingLease(lease, grant) {
+		return bindingLease{}, errors.Join(errMAXReadTURN, startErr)
+	}
+	if newConversation {
+		if err := p.store.save(grant.Account, account); err != nil {
+			return bindingLease{}, err
+		}
+	}
 	return lease, nil
 }
 

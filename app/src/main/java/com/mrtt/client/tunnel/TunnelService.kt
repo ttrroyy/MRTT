@@ -157,6 +157,8 @@ class TunnelService : Service() {
                 val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
                 startPersistentForeground(notification)
                 acquireWakeLock()
+                if (!TunnelManager.running.value && !TunnelManager.isConnecting.value &&
+                    !TunnelManager.isReconnecting.value) return START_NOT_STICKY
             }
             "DEPLOY_CANCEL" -> {
                 DeployManager.writeError("[!] ❌ Установка отменена пользователем")

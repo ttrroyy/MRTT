@@ -41,6 +41,7 @@ jobs:
           cache-dependency-path: |
             go.sum
             go_client/go.sum
+            mdtt/go.sum
 
       - name: Install Android SDK packages
         shell: bash
@@ -57,8 +58,8 @@ jobs:
       - name: Test Go server and transport
         run: |
           go test ./server
-          cd go_client
-          go test -ldflags=-checklinkname=0 ./...
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
 
       - name: Build Linux cascade client
         run: |

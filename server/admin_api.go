@@ -266,8 +266,12 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 		VkHash:     vkHash,
 		Ports:      ports,
 	}
-	db.Passwords[newPass] = entry
-	saveDB()
+	if err := persistPasswordChangeLocked(newPass, entry, nil); err != nil {
+		serverWrapKeys.RemovePassword(newPass)
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
 	view := toAdminPasswordView(newPass, entry)
 	dbMutex.Unlock()
 
@@ -312,11 +316,12 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	updated := *entry
 	if r.Form.Has("label") {
-		entry.Label = r.FormValue("label")
+		updated.Label = r.FormValue("label")
 	}
 	if r.Form.Has("vk_hash") {
-		entry.VkHash = r.FormValue("vk_hash")
+		updated.VkHash = r.FormValue("vk_hash")
 	}
 	if r.Form.Has("max_devices") {
 		parsed, err := strconv.Atoi(r.FormValue("max_devices"))
@@ -325,7 +330,7 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 			writeAdminError(w, http.StatusBadRequest, "max_devices must be positive or -1 for unlimited")
 			return
 		}
-		entry.MaxDevices = parsed
+		updated.MaxDevices = parsed
 	}
 	if r.Form.Has("days") {
 		parsed, err := strconv.Atoi(r.FormValue("days"))
@@ -334,11 +339,15 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 			writeAdminError(w, http.StatusBadRequest, "days must be between 1 and 365")
 			return
 		}
-		entry.ExpiresAt = time.Now().Add(time.Duration(parsed) * 24 * time.Hour).Unix()
+		updated.ExpiresAt = time.Now().Add(time.Duration(parsed) * 24 * time.Hour).Unix()
 	}
 
-	saveDB()
-	view := toAdminPasswordView(pass, entry)
+	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
+	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, view)
@@ -373,11 +382,16 @@ func handleAdminDeactivatePassword(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "password not found")
 		return
 	}
-	entry.IsDeactivated = true
+	updated := *entry
+	updated.IsDeactivated = true
+	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
 	disconnectCredentialConnections(pass)
 	serverWrapKeys.RemovePassword(pass)
-	saveDB()
-	view := toAdminPasswordView(pass, entry)
+	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, view)
@@ -417,9 +431,17 @@ func handleAdminActivatePassword(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, "failed to activate password")
 		return
 	}
-	entry.IsDeactivated = false
-	saveDB()
-	view := toAdminPasswordView(pass, entry)
+	updated := *entry
+	updated.IsDeactivated = false
+	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {
+		if entry.IsDeactivated {
+			serverWrapKeys.RemovePassword(pass)
+		}
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
+	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, view)
@@ -454,19 +476,13 @@ func handleAdminDeletePassword(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "password not found")
 		return
 	}
-	deviceIDs := entry.DeviceIDs
-	if len(deviceIDs) == 0 && entry.DeviceID != "" {
-		deviceIDs = []string{entry.DeviceID}
+	if err := persistPasswordChangeLocked(pass, nil, entryDeviceIDs(entry)); err != nil {
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
 	}
-	for _, id := range deviceIDs {
-		if _, devExists := db.Devices[id]; devExists {
-			delete(db.Devices, id)
-		}
-	}
-	delete(db.Passwords, pass)
 	disconnectCredentialConnections(pass)
 	serverWrapKeys.RemovePassword(pass)
-	saveDB()
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -508,10 +524,13 @@ func handleAdminUnbindDevice(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "password not found")
 		return
 	}
-	disconnectCredentialDeviceConnections(pass, deviceID)
-	unbindDevices(entry, deviceID)
-	saveDB()
-	view := toAdminPasswordView(pass, entry)
+	updated := *entry
+	if err := unbindDeviceLocked(pass, &updated, deviceID); err != nil {
+		dbMutex.Unlock()
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
+	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, view)

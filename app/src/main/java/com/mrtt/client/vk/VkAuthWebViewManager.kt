@@ -18,13 +18,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
-import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.net.http.SslError
 import android.os.Message
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -623,18 +621,6 @@ object VkAuthWebViewManager {
                             return url.startsWith("intent://") || url.startsWith("vk://")
                         }
 
-                        override fun onReceivedSslError(
-                            view: WebView?,
-                            handler: SslErrorHandler?,
-                            error: SslError?
-                        ) {
-                            val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                            if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                handler?.proceed()
-                            } else {
-                                handler?.cancel()
-                            }
-                        }
                     }
                     webChromeClient = WebChromeClient()
                     // Без attach к иерархии со 2-го раза Chromium часто не дорисовывает SPA-кнопки.
@@ -1366,18 +1352,6 @@ class VkAuthActivity : ComponentActivity() {
                                                 return false
                                             }
 
-                                            override fun onReceivedSslError(
-                                                view: WebView?,
-                                                handler: SslErrorHandler?,
-                                                error: SslError?
-                                            ) {
-                                                val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                                    handler?.proceed()
-                                                } else {
-                                                    handler?.cancel()
-                                                }
-                                            }
                                         }
                                         webChromeClient = object : WebChromeClient() {
                                             override fun onCreateWindow(

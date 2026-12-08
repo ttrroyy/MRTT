@@ -16,39 +16,16 @@ import (
 
 // ==================== HTTP Control API ====================
 
-func unbindDevices(entry *PasswordEntry, targetDeviceID string) {
-	if targetDeviceID == "" {
-		if entry.DeviceID != "" {
-			removeDeviceFromSystem(entry.DeviceID)
-			entry.DeviceID = ""
-		}
-		for _, id := range entry.DeviceIDs {
-			removeDeviceFromSystem(id)
-		}
-		entry.DeviceIDs = nil
-	} else {
-		if entry.DeviceID == targetDeviceID {
-			entry.DeviceID = ""
-		}
-		newIDs := []string{}
-		for _, id := range entry.DeviceIDs {
-			if id == targetDeviceID {
-				removeDeviceFromSystem(id)
-			} else {
-				newIDs = append(newIDs, id)
-			}
-		}
-		entry.DeviceIDs = newIDs
-		if len(entry.DeviceIDs) == 1 {
-			entry.DeviceID = entry.DeviceIDs[0]
-		} else if len(entry.DeviceIDs) > 1 {
-			entry.DeviceID = "multi"
-		}
+func unbindDeviceLocked(password string, entry *PasswordEntry, deviceID string) error {
+	if !passwordEntryHasDevice(entry, deviceID) {
+		return nil
 	}
-}
-
-func removeDeviceFromSystem(devID string) {
-	delete(db.Devices, devID)
+	removeEntryDeviceBinding(entry, deviceID)
+	if err := persistPasswordChangeLocked(password, entry, []string{deviceID}); err != nil {
+		return err
+	}
+	disconnectCredentialDeviceConnections(password, deviceID)
+	return nil
 }
 
 var profileChallenges = struct {
@@ -233,9 +210,11 @@ func handleAPIProfileUnbind(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
-	disconnectCredentialDeviceConnections(password, deviceID)
-	unbindDevices(entry, deviceID)
-	saveDB()
+	updated := *entry
+	if err := unbindDeviceLocked(password, &updated, deviceID); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))

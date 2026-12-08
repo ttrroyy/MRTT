@@ -3,17 +3,10 @@ package com.mrtt.client
 import android.content.Context
 import org.json.JSONObject
 import org.json.JSONArray
-import java.net.InetSocketAddress
 import java.net.URI
 import java.security.MessageDigest
-import java.security.cert.X509Certificate
 import java.util.Base64
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.X509TrustManager
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
 
 internal const val BINDING_PORT = 56002
 
@@ -21,27 +14,6 @@ internal const val BINDING_PORT = 56002
 internal fun bindingKey(provider: String, password: String): String =
     Base64.getUrlEncoder().withoutPadding().encodeToString(
         MessageDigest.getInstance("SHA-256").digest("mrtt-turn-binding\u0000$provider\u0000$password".toByteArray()))
-
-/**
- * Первое подключение запоминает сертификат API сервера (как SSH-ключ в TOFU),
- * дальше Go-клиент проверяет TLS по этому отпечатку.
- */
-@android.annotation.SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-internal suspend fun serverCertificatePin(host: String, port: Int): String = withContext(Dispatchers.IO) {
-    val collect = object : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-    }
-    val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(collect), null) }
-    (tls.socketFactory.createSocket() as SSLSocket).use { socket ->
-        socket.connect(InetSocketAddress(host, port), 8_000)
-        socket.soTimeout = 8_000
-        socket.startHandshake()
-        "sha256/" + Base64.getEncoder().encodeToString(
-            MessageDigest.getInstance("SHA-256").digest(socket.session.peerCertificates.first().encoded))
-    }
-}
 
 internal class TurnBindingConfig private constructor(
     val provider: String,
@@ -250,7 +222,7 @@ internal class TurnBindings(context: Context) {
         // Ссылка несёт отпечаток сертификата и DNS-туннель: в белых списках VPS напрямую недоступен.
         val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull()
         val apiPort = access?.optInt("bp", BINDING_PORT)?.takeIf { it in 1..65535 } ?: BINDING_PORT
-        val pin = access?.optString("pin")?.takeIf { it.startsWith("sha256/") } ?: serverCertificatePin(host, apiPort)
+        val pin = access?.optString("pin")?.takeIf { it.startsWith("sha256/") } ?: error("Обновите ссылку профиля: для серверной привязки нужен отпечаток сертификата.")
         val dnsDomain = access?.optString("dns").orEmpty()
         val dnsKey = access?.optString("dk").orEmpty()
         val grants = listOf("vk", "max").map { provider ->

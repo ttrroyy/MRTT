@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -70,6 +72,8 @@ type downlinkWorker struct {
 	deviceID string
 	sendCh   chan []byte
 	done     chan struct{}
+	mu       sync.Mutex
+	closed   bool
 }
 
 func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
@@ -85,10 +89,20 @@ func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
 
 func (w *downlinkWorker) run() {
 	defer close(w.done)
+	failed := false
 	for pkt := range w.sendCh {
-		if _, err := w.conn.Write(pkt); err == nil {
-			atomic.AddInt64(&totalBytesToClient, int64(len(pkt)))
-			addRawDownlinkBytes(w.deviceID, int64(len(pkt)))
+		if !failed {
+			err := w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err == nil {
+				_, err = w.conn.Write(pkt)
+			}
+			if err == nil {
+				atomic.AddInt64(&totalBytesToClient, int64(len(pkt)))
+				addRawDownlinkBytes(w.deviceID, int64(len(pkt)))
+			} else {
+				failed = true
+				_ = w.conn.Close()
+			}
 		}
 		putBuf2048(pkt)
 	}
@@ -99,17 +113,27 @@ func (w *downlinkWorker) run() {
 // записи, отставший relay не должен задерживать остальных или копить
 // неограниченную очередь просроченных данных.
 func (w *downlinkWorker) enqueue(pkt []byte) bool {
-	select {
-	case w.sendCh <- pkt:
-		return true
-	default:
-		putBuf2048(pkt)
-		return false
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.closed {
+		select {
+		case w.sendCh <- pkt:
+			return true
+		default:
+		}
 	}
+	putBuf2048(pkt)
+	return false
 }
 
 func (w *downlinkWorker) stop() {
-	close(w.sendCh)
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.sendCh)
+	}
+	w.mu.Unlock()
+	_ = w.conn.Close()
 	<-w.done
 }
 
@@ -118,6 +142,28 @@ type rawClientSessions struct {
 	rrIndex      int
 	rrCount      int
 	chunkStartTs int64 // unix millis начала текущего chunk'а — для downlinkMaxDwellMS
+}
+
+var allowPrivateRaw bool
+
+var rawRestrictedRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+func rawPublicDestination(address netip.Addr) bool {
+	if !address.IsGlobalUnicast() || address.IsPrivate() {
+		return false
+	}
+	for _, prefix := range rawRestrictedRanges {
+		if prefix.Contains(address) {
+			return false
+		}
+	}
+	return true
 }
 
 type rawRouter struct {
@@ -166,7 +212,36 @@ func createRawTUNFile(name string) (*os.File, error) {
 	return createBasicTUNFile(name, false)
 }
 
+func checkRawSubnet() error {
+	out, err := runCmd("ip", "-j", "-4", "route", "show", "table", "main")
+	if err != nil {
+		return fmt.Errorf("проверка подсети RAW: %w (%s)", err, out)
+	}
+	var routes []struct {
+		Destination string `json:"dst"`
+		Interface   string `json:"dev"`
+	}
+	if err := json.Unmarshal([]byte(out), &routes); err != nil {
+		return fmt.Errorf("проверка подсети RAW: %w", err)
+	}
+	for _, route := range routes {
+		prefix, err := netip.ParsePrefix(route.Destination)
+		if err != nil {
+			if address, parseErr := netip.ParseAddr(route.Destination); parseErr == nil {
+				prefix = netip.PrefixFrom(address, 32)
+			}
+		}
+		if prefix.IsValid() && prefix.Bits() != 0 && rawSubnet.Overlaps(prefix) {
+			return fmt.Errorf("подсеть RAW %s пересекается с маршрутом %s (%s)", rawSubnet, route.Destination, route.Interface)
+		}
+	}
+	return nil
+}
+
 func newRawRouter() (*rawRouter, error) {
+	if err := checkRawSubnet(); err != nil {
+		return nil, err
+	}
 	if _, err := net.InterfaceByName(rawIfaceName); err == nil {
 		return nil, fmt.Errorf("интерфейс %s уже существует", rawIfaceName)
 	}
@@ -315,6 +390,82 @@ func (r *rawRouter) writeUplink(pkt []byte) error {
 	return err
 }
 
+// authorizeRawLocked checks the device owner before binding or updating a device.
+func authorizeRawLocked(deviceID, password string, getConfig bool) (string, *appRouting, string) {
+	var routing *appRouting
+	isMain := password != "" && password == db.MainPassword
+	entry := db.Passwords[password]
+	if !isMain {
+		switch {
+		case entry == nil:
+			return "", routing, "DENIED:wrong_password"
+		case isPasswordExpired(entry):
+			return "", routing, "DENIED:expired"
+		case entry.IsDeactivated:
+			return "", routing, "DENIED:deactivated"
+		}
+	}
+	if !authorizeDeviceOwnerLocked(deviceID, password, isMain, entry) {
+		return "", routing, "DENIED:device_mismatch"
+	}
+	dev := db.Devices[deviceID]
+	if !getConfig && dev == nil {
+		return "", routing, "NOCONF"
+	}
+	address := ""
+	if dev != nil && isRawClientIP(dev.RawIP) {
+		address = dev.RawIP
+	} else {
+		address = getNextRawIP()
+	}
+	if address == "" {
+		return "", routing, "NOCONF"
+	}
+	var updatedEntry PasswordEntry
+	changedBinding := false
+	if !isMain {
+		if (getConfig && !entry.wouldBindDevice(deviceID)) || (!getConfig && !passwordEntryHasDevice(entry, deviceID)) {
+			return "", routing, "DENIED:device_mismatch"
+		}
+		updatedEntry = *entry
+		if getConfig && !passwordEntryHasDevice(entry, deviceID) {
+			updatedEntry.DeviceIDs = append([]string(nil), entry.DeviceIDs...)
+			updatedEntry.canConnectAndBind(deviceID)
+			changedBinding = true
+		}
+		routing = effectiveRoutingLocked(entry)
+	} else {
+		routing = db.OwnerAppRouting
+	}
+	var updatedDevice ClientDevice
+	if dev != nil {
+		updatedDevice = *dev
+	} else {
+		updatedDevice.DeviceID = deviceID
+	}
+	owner := wrapKeyID(password)
+	if changedBinding || updatedDevice.RawIP != address || updatedDevice.RawOwnerID != owner || updatedDevice.OwnerID != owner {
+		updatedDevice.RawIP, updatedDevice.RawOwnerID, updatedDevice.OwnerID = address, owner, owner
+		db.Devices[deviceID] = &updatedDevice
+		if !isMain {
+			db.Passwords[password] = &updatedEntry
+		}
+		if err := saveDB(); err != nil {
+			if dev == nil {
+				delete(db.Devices, deviceID)
+			} else {
+				db.Devices[deviceID] = dev
+			}
+			if !isMain {
+				db.Passwords[password] = entry
+			}
+			log.Printf("[RAW] Сохранение привязки: %v", err)
+			return "", routing, "NOCONF"
+		}
+	}
+	return address, routing, ""
+}
+
 // handleConnRaw обслуживает клиента в raw-IP режиме: сначала GETCONF_RAW
 // (пароль + deviceID), выдаём IP/DNS/MTU, дальше просто перекачиваем сырые
 // IP-пакеты между activeConn и общим TUN-роутером. Никакого WireGuard.
@@ -366,128 +517,50 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		return
 	}
 
-	var assignedIP string
-
-	if isGetConf {
-		// Только этот воркер проверяет пароль и (при необходимости) создаёт
-		// устройство — как и в классическом GETCONF-пути handleConn.
-		dbMutex.Lock()
-		isMainPass := password != "" && password == db.MainPassword
-		entry, isGenPass := db.Passwords[password]
-		valid := isMainPass || (isGenPass && !isPasswordExpired(entry))
-		if !isMainPass && valid && isGenPass && entry.IsDeactivated {
-			dbMutex.Unlock()
-			clientConn.Write([]byte("DENIED:deactivated"))
-			return
-		}
-		if !isMainPass && valid && isGenPass && !entry.canConnectAndBind(deviceID) {
-			dbMutex.Unlock()
-			clientConn.Write([]byte("DENIED:device_mismatch"))
-			return
-		}
-		if !valid {
-			dbMutex.Unlock()
-			if isGenPass && isPasswordExpired(entry) {
-				clientConn.Write([]byte("DENIED:expired"))
-			} else {
-				clientConn.Write([]byte("DENIED:wrong_password"))
-			}
-			return
-		}
-		if isGenPass {
-			saveDB()
-		}
-
-		dev, exists := db.Devices[deviceID]
-		if !exists {
-			dev = &ClientDevice{DeviceID: deviceID, RawIP: getNextRawIP()}
-			setDeviceOwner(dev, password)
-			dev.RawOwnerID = wrapKeyID(password)
-			db.Devices[deviceID] = dev
-			saveDB()
-		} else {
-			changed := false
-			setDeviceOwner(dev, password)
-			dev.RawOwnerID = wrapKeyID(password)
-			changed = true
-			if !isRawClientIP(dev.RawIP) {
-				dev.RawIP = getNextRawIP()
-				changed = true
-			}
-			if changed {
-				saveDB()
-			}
-		}
-		assignedIP = dev.RawIP
-		routing := db.OwnerAppRouting
-		if !isMainPass {
-			routing = effectiveRoutingLocked(entry)
-		}
-		dbMutex.Unlock()
-
-		if assignedIP == "" {
-			clientConn.Write([]byte("NOCONF"))
-			return
-		}
-		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
-		if len(parts) == 3 && parts[2] == "app-routing2" {
-			if comment := routing.wireComment(); comment != "" {
-				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
-			}
-			writeClientConfig(clientConn, config)
-		} else if _, err := clientConn.Write([]byte(config)); err != nil {
-			return
-		}
-	} else {
-		dbMutex.Lock()
-		isMainPass := password != "" && password == db.MainPassword
-		entry, isGenPass := db.Passwords[password]
-		valid := isMainPass || (isGenPass && !isPasswordExpired(entry) && !entry.IsDeactivated)
-		bound := isMainPass
-		if !isMainPass && valid && isGenPass {
-			bound = entry.DeviceID == deviceID
-			if !bound {
-				for _, id := range entry.DeviceIDs {
-					if id == deviceID {
-						bound = true
-						break
-					}
-				}
-			}
-		}
-		if !valid || !bound {
-			dbMutex.Unlock()
-			clientConn.Write([]byte("DENIED:device_mismatch"))
-			return
-		}
-		dev, exists := db.Devices[deviceID]
-		if exists {
-			setDeviceOwner(dev, password)
-			dev.RawOwnerID = wrapKeyID(password)
-		}
-		if exists && !isRawClientIP(dev.RawIP) {
-			dev.RawIP = getNextRawIP()
-			saveDB()
-		}
-		if exists {
-			assignedIP = dev.RawIP
-		}
-		dbMutex.Unlock()
-
-		if assignedIP == "" {
-			// Устройство ещё не создано GETCONF_RAW-воркером — подождём следующей попытки.
-			return
-		}
-	}
-	untrackCredential := trackCredentialConnection(password, deviceID, clientConn)
-	defer untrackCredential()
-
 	releaseSession, allowed := acquireRawSession(wrapKeyID(password))
 	if !allowed {
 		clientConn.Write([]byte("DENIED:worker_limit"))
 		return
 	}
 	defer releaseSession()
+
+	dbMutex.Lock()
+	assignedIP, routing, denial := authorizeRawLocked(deviceID, password, isGetConf)
+	if denial != "" {
+		dbMutex.Unlock()
+		clientConn.Write([]byte(denial))
+		return
+	}
+	untrackCredential := trackCredentialConnection(password, deviceID, clientConn)
+	ownerPassword := db.MainPassword
+	dbMutex.Unlock()
+	defer untrackCredential()
+
+	address, _ := netip.ParseAddr(assignedIP)
+	isolate := !noNAT && !allowPrivateRaw && password != ownerPassword
+	owner := wrapKeyID(password)
+	if exitsFile != "" {
+		exitSyncMu.RLock()
+		allowed := exitAllowed[address] == owner
+		exitSyncMu.RUnlock()
+		if !allowed {
+			syncExitRules()
+		}
+	}
+
+	if isGetConf {
+		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
+		if len(parts) == 3 && parts[2] == "app-routing2" {
+			if comment := routing.wireComment(); comment != "" {
+				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
+			}
+			if err := writeClientConfig(clientConn, config); err != nil {
+				return
+			}
+		} else if _, err := clientConn.Write([]byte(config)); err != nil {
+			return
+		}
+	}
 
 	dlWorker := router.register(assignedIP, clientConn, deviceID)
 	defer router.unregister(assignedIP, dlWorker)
@@ -556,9 +629,16 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		if nn < 20 || (*b)[0]>>4 != 4 || assignedAddr == nil || !bytes.Equal((*b)[12:16], assignedAddr) {
 			continue
 		}
+		if isolate && !rawPublicDestination(netip.AddrFrom4([4]byte((*b)[16:20]))) {
+			continue
+		}
+		written, wErr := router.writeRoutedUplink((*b)[:nn], address, owner)
+		if !written {
+			continue
+		}
 		atomic.AddInt64(&totalBytesFromClient, int64(nn))
 		addRawUplinkBytes(deviceID, int64(nn))
-		if wErr := router.writeUplink((*b)[:nn]); wErr != nil {
+		if wErr != nil {
 			if atomic.CompareAndSwapUint32(&router.uplinkErrLogged, 0, 1) {
 				log.Printf("[RAW] Ошибка записи в TUN (ip=%s): %v", assignedIP, wErr)
 			}
@@ -570,18 +650,19 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 
 // writeClientConfig sends a long config in chunks; the client protocol keeps
 // the historical WGCONF2 chunk marker.
-func writeClientConfig(conn net.Conn, config string) {
+func writeClientConfig(conn net.Conn, config string) error {
 	const chunkSize = 800
 	if len(config) <= chunkSize {
-		conn.Write([]byte(config))
-		return
+		_, err := conn.Write([]byte(config))
+		return err
 	}
 	count := (len(config) + chunkSize - 1) / chunkSize
 	for index := 0; index < count; index++ {
 		start := index * chunkSize
 		part := config[start:min(start+chunkSize, len(config))]
 		if _, err := fmt.Fprintf(conn, "WGCONF2|%d|%d|%s", index, count, part); err != nil {
-			return
+			return err
 		}
 	}
+	return nil
 }

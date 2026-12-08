@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"log"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -24,7 +24,9 @@ import (
 const (
 	exitDirect         = "direct" // a config that always leaves through this server
 	exitPriorityConfig = "config" // the config's choice beats the server default
-	exitRulePref       = 10600
+	exitRulePref       = "10600"
+	exitGuardPref      = "10601"
+	exitRuleProtocol   = "242"
 )
 
 var exitIDPattern = regexp.MustCompile(`^[a-f0-9]{8}$`)
@@ -193,83 +195,153 @@ func manageExits(path string, input io.Reader) (any, error) {
 	return map[string]string{"status": "ok"}, nil
 }
 
-// desiredExitRules maps each raw client address to the table of its exit.
-func desiredExitRules(settings exitSettings) map[netip.Addr]int {
-	rules := map[netip.Addr]int{}
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
-	if db == nil {
-		return rules
-	}
-	for _, device := range db.Devices {
-		if device == nil || device.RawIP == "" || device.RawOwnerID == "" {
-			continue
-		}
-		address, err := netip.ParseAddr(device.RawIP)
-		table := settings.table(settings.exitFor(device.RawOwnerID))
-		if err == nil && table != 0 {
-			rules[address] = table
-		}
-	}
-	return rules
-}
+var (
+	exitSyncMu  sync.RWMutex
+	exitAllowed = map[netip.Addr]string{} // address -> owner ID of the last verified route
+)
 
-var exitRuleLine = regexp.MustCompile(`from (\S+) lookup (\d+)`)
-
-func currentExitRules() map[netip.Addr]int {
-	rules := map[netip.Addr]int{}
-	output, err := exec.Command("ip", "-4", "rule", "show", "pref", fmt.Sprint(exitRulePref)).Output()
+// readSourceRules only considers an exact source match inside the MRTT
+// subnet. Extra selectors belong to other policy routing rules.
+func readSourceRules(priority, action string) (map[netip.Addr][]string, error) {
+	out, err := runCmd("ip", "-N", "-4", "rule", "show", "pref", priority)
 	if err != nil {
-		return rules
+		return nil, fmt.Errorf("ip rule show: %w (%s)", err, out)
 	}
-	for _, line := range strings.Split(string(output), "\n") {
-		match := exitRuleLine.FindStringSubmatch(line)
-		if match == nil {
+	rules := map[netip.Addr][]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != priority+":" || fields[1] != "from" || fields[3] != action {
 			continue
 		}
-		address, err := netip.ParseAddr(match[1])
-		var table int
-		if _, scanErr := fmt.Sscan(match[2], &table); err == nil && scanErr == nil {
-			rules[address] = table
+		address, err := netip.ParseAddr(strings.TrimSuffix(fields[2], "/32"))
+		if err != nil || !isRawClientIP(address.String()) {
+			continue
+		}
+		if action == "lookup" && (len(fields) == 5 || len(fields) == 7 && fields[5] == "proto" && fields[6] == exitRuleProtocol) {
+			var table int
+			if _, err := fmt.Sscan(fields[4], &table); err == nil && table >= 2000 && table <= 2999 {
+				rules[address] = append(rules[address], fields[4])
+			}
+		} else if action == "7" && len(fields) == 6 && fields[4] == "proto" && fields[5] == exitRuleProtocol {
+			rules[address] = append(rules[address], action)
 		}
 	}
-	return rules
+	return rules, nil
 }
 
-var exitSyncMu sync.Mutex
+func updateExitRule(operation, priority string, address netip.Addr, action ...string) error {
+	args := append([]string{"-4", "rule", operation, "pref", priority, "from", address.String()}, action...)
+	out, err := runCmd("ip", args...)
+	if err != nil {
+		return fmt.Errorf("%s: %w (%s)", address, err, out)
+	}
+	return nil
+}
 
 func syncExitRules() {
 	exitSyncMu.Lock()
 	defer exitSyncMu.Unlock()
-	if exitsFile == "" {
-		return
-	}
+	exitAllowed = map[netip.Addr]string{}
 	settings, err := readExitSettings(exitsFile)
 	if err != nil {
 		log.Printf("[EXIT] %v", err)
 		return
 	}
-	want, have := desiredExitRules(settings), currentExitRules()
-	for address, table := range have {
-		if want[address] != table {
-			exec.Command("ip", "-4", "rule", "del", "pref", fmt.Sprint(exitRulePref), "from", address.String(), "lookup", fmt.Sprint(table)).Run()
+	have, err := readSourceRules(exitRulePref, "lookup")
+	if err != nil {
+		log.Printf("[EXIT] %v", err)
+		return
+	}
+	guards, err := readSourceRules(exitGuardPref, "7")
+	if err != nil {
+		log.Printf("[EXIT] %v", err)
+		return
+	}
+	owners := map[netip.Addr]string{}
+	dbMutex.Lock()
+	for _, device := range db.Devices {
+		if device == nil || device.RawOwnerID == "" {
+			continue
+		}
+		if address, err := netip.ParseAddr(device.RawIP); err == nil {
+			owners[address] = device.RawOwnerID
 		}
 	}
-	for address, table := range want {
-		if have[address] != table {
-			if output, err := exec.Command("ip", "-4", "rule", "add", "pref", fmt.Sprint(exitRulePref),
-				"from", address.String(), "lookup", fmt.Sprint(table)).CombinedOutput(); err != nil {
-				log.Printf("[EXIT] %s → таблица %d: %v %s", address, table, err, strings.TrimSpace(string(output)))
-			}
+	dbMutex.Unlock()
+	for address := range have {
+		if _, ok := owners[address]; !ok {
+			owners[address] = ""
+		}
+	}
+	for address := range guards {
+		if _, ok := owners[address]; !ok {
+			owners[address] = ""
+		}
+	}
+	for address, owner := range owners {
+		table := settings.table(settings.exitFor(owner))
+		if owner == "" {
+			table = 0
+		}
+		if err := reconcileExitRoute(address, table, have[address], len(guards[address]) != 0); err != nil {
+			log.Printf("[EXIT] Маршрут %s заблокирован: %v", address, err)
+			continue
+		}
+		if owner != "" {
+			exitAllowed[address] = owner
 		}
 	}
 }
 
-// runExitRules keeps the rules in step with new devices and changed settings.
-func runExitRules(configDir string) {
-	exitsFile = filepath.Join(configDir, "exits.json")
+func reconcileExitRoute(address netip.Addr, table int, existing []string, guarded bool) error {
+	if table != 0 && !guarded {
+		if err := updateExitRule("add", exitGuardPref, address, "unreachable", "protocol", exitRuleProtocol); err != nil {
+			return err
+		}
+	}
+	wanted := fmt.Sprint(table)
+	found := false
+	for _, old := range existing {
+		if old == wanted && !found {
+			found = true
+			continue
+		}
+		if err := updateExitRule("del", exitRulePref, address, "lookup", old); err != nil {
+			return err
+		}
+	}
+	if table != 0 && !found {
+		return updateExitRule("add", exitRulePref, address, "lookup", wanted, "protocol", exitRuleProtocol)
+	}
+	if table == 0 && guarded {
+		return updateExitRule("del", exitGuardPref, address, "unreachable", "protocol", exitRuleProtocol)
+	}
+	return nil
+}
+
+// Packet submission shares the synchronization lock so a route cannot be
+// switched between the check and writing into the kernel.
+func (r *rawRouter) writeRoutedUplink(packet []byte, address netip.Addr, owner string) (bool, error) {
+	if exitsFile == "" {
+		return true, r.writeUplink(packet)
+	}
+	exitSyncMu.RLock()
+	defer exitSyncMu.RUnlock()
+	if exitAllowed[address] != owner {
+		return false, nil
+	}
+	return true, r.writeUplink(packet)
+}
+
+func runExitRules(ctx context.Context) {
+	ticks := time.NewTicker(3 * time.Second)
+	defer ticks.Stop()
 	for {
-		syncExitRules()
-		time.Sleep(3 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks.C:
+			syncExitRules()
+		}
 	}
 }
