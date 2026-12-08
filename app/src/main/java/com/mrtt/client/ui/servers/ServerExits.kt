@@ -97,8 +97,6 @@ internal suspend fun addExit(context: Context, entry: ManagedServer, target: Man
                 "armv7l", "armv8l" -> "armv7"
                 else -> error("Архитектура входного VPS не поддерживается")
             }
-            val legacy = context.assets.open("cascade-deploy.sh").bufferedReader().use { it.readText() }
-            ssh.runRoot("if [ -f /etc/systemd/system/mrtt-cascade.service ]; then bash -c ${quoted(legacy)} mrtt-cascade remove; fi")
             val stage = ssh.runRoot("umask 077; mktemp -d /etc/.mrtt-exit.XXXXXXXX").trim()
             check(stage.matches(Regex("/etc/\\.mrtt-exit\\.[A-Za-z0-9]{8}")))
             try {
@@ -108,8 +106,14 @@ internal suspend fun addExit(context: Context, entry: ManagedServer, target: Man
                 try { ssh.runRoot("umask 077; cat > '$stage/password'", secret) } finally { secret.fill(0) }
                 val device = "mrtt-exit-" + UUID.randomUUID().toString().replace("-", "")
                 val output = ssh.runRoot("bash -c ${quoted(exitScript(context))} mrtt-exit install $id '$stage' '$host:$port' '$device'", timeoutMs = 120_000)
-                val table = Regex("EXIT_TABLE (\\d+)").find(output)?.groupValues?.get(1)?.toInt()
-                    ?: error("Выход не настроился")
+                val table = activeExitTable(output) ?: error("Выход не настроился")
+                val legacy = context.assets.open("cascade-deploy.sh").bufferedReader().use { it.readText() }
+                try {
+                    ssh.runRoot("if [ -f /etc/systemd/system/mrtt-cascade.service ]; then bash -c ${quoted(legacy)} mrtt-cascade remove; fi")
+                } catch (e: Exception) {
+                    runCatching { ssh.runRoot("bash -c ${quoted(exitScript(context))} mrtt-exit remove $id") }
+                    throw e
+                }
                 ServerExit(id, target.name.ifBlank { target.ip }, host, table)
             } finally {
                 runCatching { ssh.runRoot("rm -rf -- '$stage'") }
@@ -119,6 +123,13 @@ internal suspend fun addExit(context: Context, entry: ManagedServer, target: Man
         withContext(NonCancellable) { AdminApiClient.deletePassword(target.ip, target.apiPort, target.adminApiToken, password) }
         throw e
     }
+}
+
+internal fun activeExitTable(output: String): Int? {
+    val lines = output.trimEnd().lineSequence().map(String::trim).toList()
+    if (lines.lastOrNull() != "active") return null
+    return lines.asSequence().mapNotNull { Regex("EXIT_TABLE (\\d+)").matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
+        .singleOrNull()?.takeIf { it in 2001..2999 }
 }
 
 internal suspend fun removeExit(context: Context, server: ManagedServer, exit: ServerExit) = withContext(Dispatchers.IO) {

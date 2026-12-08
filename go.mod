@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/klauspost/compress v1.18.2
+	github.com/klauspost/compress v1.20.2
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/transport/v4 v4.0.2

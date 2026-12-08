@@ -354,6 +354,8 @@ func (s *Server) Run(ctx context.Context) error {
 			return fmt.Errorf("DNS TCP listener: %w", err)
 		}
 		defer tcpListener.Close()
+	} else if s.log != nil {
+		s.log.Warnf("DNS_TCP is disabled; resolvers need an external TCP listener to retry truncated UDP answers")
 	}
 
 	if fallbackAddr != nil {

@@ -133,17 +133,19 @@ private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseIn
         return null
     }
 
+    return selectPublishedRelease(releases, includePrerelease, android.os.Build.SUPPORTED_ABIS)
+}
+
+internal fun selectPublishedRelease(releases: JSONArray, includePrerelease: Boolean, abis: Array<String>): AppReleaseInfo? {
     var bestRelease: AppReleaseInfo? = null
     for (i in 0 until releases.length()) {
         val json = releases.optJSONObject(i) ?: continue
         if (json.optBoolean("draft")) continue
         if (!includePrerelease && json.optBoolean("prerelease")) continue
-        val release = json.toAppReleaseInfo() ?: continue
+        val release = json.toAppReleaseInfo(abis) ?: continue
         if (release.versionTag.contains("-legacy", ignoreCase = true)) continue
         val previous = bestRelease
-        if (previous == null || (previous.downloadUrl == null && release.downloadUrl != null) ||
-            ((previous.downloadUrl == null) == (release.downloadUrl == null) &&
-                isNewerVersion(previous.versionTag, release.versionTag, includePrerelease))) {
+        if (previous == null || isNewerVersion(previous.versionTag, release.versionTag, includePrerelease)) {
             bestRelease = release
         }
     }
@@ -323,7 +325,7 @@ private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? {
     )
 }
 
-private fun pickApkAssetUrl(assets: JSONArray): String? {
+private fun pickApkAssetUrl(assets: JSONArray, abis: Array<String>): String? {
     data class ApkAsset(val name: String, val url: String)
     val apks = mutableListOf<ApkAsset>()
     for (i in 0 until assets.length()) {
@@ -334,19 +336,19 @@ private fun pickApkAssetUrl(assets: JSONArray): String? {
         apks += ApkAsset(name, url)
     }
     if (apks.isEmpty()) return null
-    for (abi in android.os.Build.SUPPORTED_ABIS) {
+    for (abi in abis) {
         apks.firstOrNull { it.name.contains(abi, ignoreCase = true) }?.let { return it.url }
     }
     return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.url
 }
 
-private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
+private fun JSONObject.toAppReleaseInfo(abis: Array<String> = android.os.Build.SUPPORTED_ABIS): AppReleaseInfo? {
     val versionTag = normalizeVersionTag(optString("tag_name"))
     val releaseUrl = optString("html_url").trim()
     if (versionTag.isBlank() || releaseUrl.isBlank()) return null
 
     val assets = optJSONArray("assets")
-    val downloadUrl = if (assets != null) pickApkAssetUrl(assets) else null
+    val downloadUrl = if (assets != null) pickApkAssetUrl(assets, abis) else null
 
     return AppReleaseInfo(
         versionTag,

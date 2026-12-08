@@ -17,7 +17,6 @@ import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -115,7 +114,7 @@ private object VkAuthJoinScripts {
                     ts = data.response.turn_server;
                 }
                 if (ts && ts.username && ts.credential && ts.urls) {
-                    window.MrttVkAuth.onTurnServer(JSON.stringify(ts));
+                    if (window.MrttVkAuth) window.MrttVkAuth.postMessage(JSON.stringify({type: 'turn', data: ts}));
                 }
             }
 
@@ -464,7 +463,7 @@ object VkAuthWebViewManager {
                 try {
                     wv.stopLoading()
                     wv.loadUrl("about:blank")
-                    try { wv.removeJavascriptInterface("MrttVkAuth") } catch (_: Exception) {}
+                    VkAuthBridge.detach(wv)
                     wv.webViewClient = WebViewClient()
                     wv.webChromeClient = null
                     wv.onPause()
@@ -479,25 +478,6 @@ object VkAuthWebViewManager {
         fun finishWith(result: Result<VkTurnCreds>) {
             if (!deferred.isCompleted) deferred.complete(result)
             destroyWebView()
-        }
-
-        fun parseTurnJson(json: String): VkTurnCreds? {
-            return try {
-                val obj = JSONObject(json)
-                val user = obj.optString("username")
-                val pass = obj.optString("credential")
-                val urlsRaw = obj.optJSONArray("urls") ?: JSONArray()
-                val urls = buildList {
-                    for (i in 0 until urlsRaw.length()) {
-                        val url = urlsRaw.optString(i)
-                        if (url.isNotBlank()) add(url)
-                    }
-                }
-                if (user.isBlank() || pass.isBlank() || urls.isEmpty()) null
-                else VkTurnCreds(user, pass, urls)
-            } catch (_: Exception) {
-                null
-            }
         }
 
         fun resetAutoJoinForNewPage(view: WebView?) {
@@ -570,55 +550,37 @@ object VkAuthWebViewManager {
         val latch = CountDownLatch(1)
         val createAction = Runnable {
             try {
+                check(VkAuthBridge.supported()) { "Обновите Android System WebView для входа в звонок VK" }
                 val wv = WebView(context)
                 webViewRef = wv
                 wv.apply {
                     applyAuthWebSettings(this, context, 0)
-                    addJavascriptInterface(object {
-                        @JavascriptInterface
-                        fun onDebugLog(message: String) {
-                            logAuth("JS: $message", verbose = true)
-                        }
-
-                        @JavascriptInterface
-                        fun onTurnServer(json: String) {
-                            val creds = parseTurnJson(json)
-                            if (creds == null) {
-                                logAuth("Ответ VK не содержит полного набора параметров TURN", isError = true)
-                                return
-                            }
+                    VkAuthBridge.attach(this) { view, type, message ->
+                        if (type == "turn" && VkAuthBridge.isCallPage(view.url)) {
+                            val creds = message.optJSONObject("data")?.let(VkAuthBridge::turnCredentials)
+                                ?: return@attach
                             logAuth("TURN получены")
                             finishWith(Result.success(creds))
                         }
-
-                        @JavascriptInterface
-                        fun onLoginPageError(message: String) {
-                            finishWith(Result.failure(Exception(message)))
-                        }
-
-                        @JavascriptInterface
-                        fun onError(message: String) {
-                            finishWith(Result.failure(Exception(message)))
-                        }
-                    }, "MrttVkAuth")
+                    }
 
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                             super.onPageStarted(view, url, favicon)
                             resetAutoJoinForNewPage(view)
-                            view?.evaluateJavascript(VkAuthJoinScripts.INTERCEPTOR, null)
+                            if (VkAuthBridge.isCallPage(url)) view?.evaluateJavascript(VkAuthJoinScripts.INTERCEPTOR, null)
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
+                            if (!VkAuthBridge.isCallPage(url)) return
                             view?.evaluateJavascript(VkAuthJoinScripts.INTERCEPTOR, null)
                             checkJoinPageOrRetry(view, url)
                             scheduleAutoJoinClicks(view)
                         }
 
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val url = request?.url?.toString().orEmpty()
-                            return url.startsWith("intent://") || url.startsWith("vk://")
+                            return request?.isForMainFrame == true && request.url.scheme != "https"
                         }
 
                     }
@@ -914,7 +876,7 @@ object VkAuthWebViewManager {
                     var t = (document.body && document.body.innerText) || '';
                     var low = t.toLowerCase();
                     if (low.indexOf('unknown method') !== -1) {
-                        window.MrttVkAuth.onLoginPageError('Unknown method passed');
+                        if (window.MrttVkAuth) window.MrttVkAuth.postMessage(JSON.stringify({type: 'login_error'}));
                     }
                 } catch(e) {}
             }
@@ -1170,6 +1132,13 @@ class VkAuthActivity : ComponentActivity() {
             finish()
             return
         }
+        if (screenMode == VkAuthScreenMode.JOIN_CALL && !VkAuthBridge.supported()) {
+            VkAuthWebViewManager.notifyTurnResult(Result.failure(IllegalStateException(
+                "Обновите Android System WebView для входа в звонок VK"
+            )))
+            finish()
+            return
+        }
 
         awaitingLoginBeforeJoin =
             screenMode == VkAuthScreenMode.JOIN_CALL && !VkAuthWebViewManager.hasVkSessionCookie()
@@ -1267,42 +1236,18 @@ class VkAuthActivity : ComponentActivity() {
                                             loginFlowAttempt
                                         )
 
-                                        addJavascriptInterface(object {
-                                            @JavascriptInterface
-                                            fun onDebugLog(message: String) {
-                                                VkAuthWebViewManager.logAuth("JS: $message", verbose = true)
-                                            }
-
-                                            @JavascriptInterface
-                                            fun onTurnServer(json: String) {
-                                                if (screenMode != VkAuthScreenMode.JOIN_CALL) return
-                                                runOnUiThread {
-                                                    parseAndFinishTurn(json)
-                                                }
-                                            }
-
-                                            @JavascriptInterface
-                                            fun onLoginPageError(message: String) {
-                                                runOnUiThread {
-                                                    maybeRetryLogin(message)
-                                                }
-                                            }
-
-                                            @JavascriptInterface
-                                            fun onError(message: String) {
-                                                when (screenMode) {
-                                                    VkAuthScreenMode.LOGIN ->
-                                                        VkAuthWebViewManager.notifyLoginFailure(Exception(message))
-                                                    VkAuthScreenMode.JOIN_CALL ->
-                                                        VkAuthWebViewManager.notifyTurnResult(
-                                                            Result.failure(Exception(message))
-                                                        )
-                                                    VkAuthScreenMode.TOKEN ->
-                                                        VkAuthWebViewManager.notifyTokenFailure(Exception(message))
-                                                }
+                                        VkAuthBridge.attach(this) { view, type, message ->
+                                            if (type == "turn" && screenMode == VkAuthScreenMode.JOIN_CALL &&
+                                                !awaitingLoginBeforeJoin && VkAuthBridge.isCallPage(view.url)) {
+                                                val credentials = message.optJSONObject("data")?.let(VkAuthBridge::turnCredentials)
+                                                    ?: return@attach
+                                                VkAuthWebViewManager.logAuth("TURN получены")
+                                                VkAuthWebViewManager.notifyTurnResult(Result.success(credentials))
                                                 finish()
+                                            } else if (type == "login_error") {
+                                                maybeRetryLogin("Unknown method passed")
                                             }
-                                        }, "MrttVkAuth")
+                                        }
 
                                         webViewClient = object : WebViewClient() {
                                             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -1310,19 +1255,21 @@ class VkAuthActivity : ComponentActivity() {
                                                 loginRetryInProgress = false
                                                 if (screenMode == VkAuthScreenMode.JOIN_CALL) {
                                                     resetAutoJoinForNewPage(view)
-                                                    view?.evaluateJavascript(interceptorJSCode, null)
+                                                    if (VkAuthBridge.isCallPage(url)) view?.evaluateJavascript(interceptorJSCode, null)
                                                 }
                                             }
 
                                             override fun onPageFinished(view: WebView?, url: String?) {
                                                 super.onPageFinished(view, url)
+                                                if (!VkAuthBridge.isVkPage(url)) return
                                                 if (screenMode == VkAuthScreenMode.TOKEN) {
                                                     if (awaitingLoginBeforeToken) checkLoginThenOpenToken(view, url)
                                                     else checkTokenAndClose(url)
                                                     injectLoginErrorWatcher(view)
                                                     return
                                                 }
-                                                if (screenMode == VkAuthScreenMode.JOIN_CALL) {
+                                                if (screenMode == VkAuthScreenMode.JOIN_CALL && !awaitingLoginBeforeJoin &&
+                                                    VkAuthBridge.isCallPage(url)) {
                                                     view?.evaluateJavascript(interceptorJSCode, null)
                                                     checkJoinPageOrRetry(view, url)
                                                     scheduleAutoJoinClicks(view)
@@ -1338,16 +1285,12 @@ class VkAuthActivity : ComponentActivity() {
                                             }
 
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                                val url = request?.url?.toString().orEmpty()
-                                                if (url.startsWith("intent://") || url.startsWith("vk://")) {
-                                                    return true
-                                                }
-                                                if (screenMode == VkAuthScreenMode.TOKEN) {
-                                                    VkCallHashGenerator.extractAccessToken(url)?.let { token ->
-                                                        VkAuthWebViewManager.notifyTokenSuccess(token)
-                                                        finish()
-                                                        return true
-                                                    }
+                                                if (request?.isForMainFrame != true) return false
+                                                val url = request.url.toString()
+                                                if (request.url.scheme != "https") return true
+                                                if (VkAuthBridge.isTokenCallback(url)) {
+                                                    checkTokenAndClose(url)
+                                                    return tokenHandled
                                                 }
                                                 return false
                                             }
@@ -1373,8 +1316,8 @@ class VkAuthActivity : ComponentActivity() {
                                                 result: android.webkit.JsResult?
                                             ): Boolean {
                                                 val msg = message.orEmpty()
-                                                if (msg.contains("Unknown method", ignoreCase = true)) {
-                                                    maybeRetryLogin(msg)
+                                                if (VkAuthBridge.isVkPage(url) && msg.contains("Unknown method", ignoreCase = true)) {
+                                                    maybeRetryLogin("Unknown method passed")
                                                     result?.cancel()
                                                     return true
                                                 }
@@ -1402,7 +1345,8 @@ class VkAuthActivity : ComponentActivity() {
     }
 
     private fun checkTokenAndClose(pageUrl: String?) {
-        if (screenMode != VkAuthScreenMode.TOKEN || tokenHandled) return
+        if (screenMode != VkAuthScreenMode.TOKEN || tokenHandled || awaitingLoginBeforeToken ||
+            !VkAuthBridge.isTokenCallback(pageUrl)) return
         val token = VkCallHashGenerator.extractAccessToken(pageUrl.orEmpty())
         if (token != null) {
             tokenHandled = true
@@ -1421,7 +1365,7 @@ class VkAuthActivity : ComponentActivity() {
     }
 
     private fun injectLoginErrorWatcher(view: WebView?) {
-        view?.evaluateJavascript(VkAuthWebViewManager.LOGIN_ERROR_WATCHER_JS, null)
+        if (VkAuthBridge.isVkPage(view?.url)) view?.evaluateJavascript(VkAuthWebViewManager.LOGIN_ERROR_WATCHER_JS, null)
     }
 
     private fun maybeRetryLogin(reason: String) {
@@ -1533,31 +1477,9 @@ class VkAuthActivity : ComponentActivity() {
         finish()
     }
 
-    private fun parseAndFinishTurn(json: String) {
-        try {
-            val obj = JSONObject(json)
-            val user = obj.optString("username")
-            val pass = obj.optString("credential")
-            val urlsRaw = obj.optJSONArray("urls") ?: JSONArray()
-            val urls = mutableListOf<String>()
-            for (i in 0 until urlsRaw.length()) {
-                val url = urlsRaw.optString(i)
-                if (url.isNotBlank()) urls.add(url)
-            }
-            if (user.isBlank() || pass.isBlank() || urls.isEmpty()) {
-                VkAuthWebViewManager.logAuth("Ответ VK не содержит полного набора параметров TURN", isError = true)
-                return
-            }
-            VkAuthWebViewManager.logAuth("TURN получены")
-            VkAuthWebViewManager.notifyTurnResult(Result.success(VkTurnCreds(user, pass, urls)))
-            finish()
-        } catch (e: Exception) {
-            Log.e("VkAuthWV", "parse error: ${e.message}")
-        }
-    }
-
     override fun onDestroy() {
         autoJoinJob?.cancel()
+        webViewRef?.let(VkAuthBridge::detach)
         super.onDestroy()
         if (VkAuthWebViewManager.activeActivity === this) {
             VkAuthWebViewManager.activeActivity = null

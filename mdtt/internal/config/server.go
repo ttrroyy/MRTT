@@ -123,6 +123,7 @@ func defaultServerConfig() ServerConfig {
 		ProtocolType:                      "SOCKS5",
 		UDPHost:                           "",
 		UDPPort:                           53,
+		DNSTCP:                            true,
 		FallbackAddress:                   "",
 		UDPReaders:                        4,
 		SocketBufferSize:                  8 * 1024 * 1024,

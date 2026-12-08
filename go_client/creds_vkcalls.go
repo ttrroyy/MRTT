@@ -45,19 +45,36 @@ const (
 )
 
 type vkCallsFailure struct {
-	Step string
-	Kind vkCallsFailureKind
-	Err  error
+	Step       string
+	Kind       vkCallsFailureKind
+	Err        error
+	HTTPStatus int
 }
 
 func (e *vkCallsFailure) Error() string {
 	if e == nil {
 		return "vkcalls failure"
 	}
-	if e.Err == nil {
-		return fmt.Sprintf("step=%s kind=%s", e.Step, e.Kind)
+	description := fmt.Sprintf("step=%s kind=%s", e.Step, e.Kind)
+	if e.HTTPStatus != 0 {
+		description += fmt.Sprintf(" status=%d", e.HTTPStatus)
 	}
-	return fmt.Sprintf("step=%s kind=%s: %v", e.Step, e.Kind, e.Err)
+	var vk *vkCallsVKAPIError
+	var ok *vkCallsOKAPIError
+	var call *CallUnavailableError
+	var captcha *VkCaptchaError
+	switch {
+	case errors.As(e.Err, &vk):
+		return description + fmt.Sprintf(" error_code=%d", vk.Code)
+	case errors.As(e.Err, &ok):
+		return description + fmt.Sprintf(" error_code=%d", ok.Code)
+	case errors.As(e.Err, &call):
+		return description + fmt.Sprintf(" error_code=%d", call.Code)
+	case errors.As(e.Err, &captcha):
+		return description + fmt.Sprintf(" error_code=%d", captcha.ErrorCode)
+	default:
+		return description
+	}
 }
 
 func (e *vkCallsFailure) Unwrap() error {
@@ -82,7 +99,7 @@ func describeVKCallsFailure(err error) string {
 	if errors.As(err, &failure) {
 		return failure.Error()
 	}
-	return err.Error()
+	return "vkcalls failure"
 }
 
 func vkCallsAPIErrorKind(err error) vkCallsFailureKind {
@@ -162,20 +179,16 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		if err != nil {
 			return nil, newVKCallsFailure(step, vkCallsFailureNetwork, fmt.Errorf("request failed: %w", err))
 		}
-		defer func() {
-			if closeErr := httpResp.Body.Close(); closeErr != nil {
-				log.Printf("close response body: %s", closeErr)
-			}
-		}()
+		defer httpResp.Body.Close()
 
 		body, err := io.ReadAll(httpResp.Body)
 		if err != nil {
-			return nil, newVKCallsFailure(step, vkCallsFailureNetwork, fmt.Errorf("read response: %w", err))
+			return nil, &vkCallsFailure{Step: step, Kind: vkCallsFailureNetwork, Err: err, HTTPStatus: httpResp.StatusCode}
 		}
 
 		var resp map[string]interface{}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return nil, newVKCallsFailure(step, vkCallsFailureDecode, fmt.Errorf("unmarshal JSON: %w, body: %s", err, truncateVKCallsLog(string(body), 200)))
+			return nil, &vkCallsFailure{Step: step, Kind: vkCallsFailureDecode, HTTPStatus: httpResp.StatusCode}
 		}
 		return resp, nil
 	}
@@ -192,15 +205,15 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	if apiErr := vkCallsAPIError(resp1); apiErr != nil {
 		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
-			log.Printf("[STREAM %d] [VKCalls] step1 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+			log.Printf("[STREAM %d] [VKCalls] step1 captcha gate appeared (redirect_uri=%t)", streamID, captchaErr.RedirectURI != "")
 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
-			log.Printf("[STREAM %d] [VKCalls] step1 non-retryable call error: %v", streamID, callErr)
+			log.Printf("[STREAM %d] [VKCalls] step1 non-retryable call error: %d", streamID, callErr.Code)
 		}
 		return "", "", nil, newVKCallsFailure(step1, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
 	anonymToken, err := extractVKCallsStr(resp1, "response", "token")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp1)))
+		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, err)
 	}
 	anonymTokenEnc := neturl.QueryEscape(anonymToken)
 	log.Printf("[STREAM %d] [VKCalls] step1 OK, anonymous_token (%d chars)", streamID, len(anonymToken))
@@ -216,15 +229,15 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	if apiErr := vkCallsAPIError(resp2); apiErr != nil {
 		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
-			log.Printf("[STREAM %d] [VKCalls] step2 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+			log.Printf("[STREAM %d] [VKCalls] step2 captcha gate appeared (redirect_uri=%t)", streamID, captchaErr.RedirectURI != "")
 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
-			log.Printf("[STREAM %d] [VKCalls] step2 non-retryable call error: %v", streamID, callErr)
+			log.Printf("[STREAM %d] [VKCalls] step2 non-retryable call error: %d", streamID, callErr.Code)
 		}
 		return "", "", nil, newVKCallsFailure(step2, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
 	userIDFloat, err := extractVKCallsFloat(resp2, "response", "user_id")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, fmt.Errorf("parse user_id: %w (resp: %s)", err, truncateVKCallsResp(resp2)))
+		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, err)
 	}
 	userIDStr := fmt.Sprintf("%.0f", userIDFloat)
 	secret, err := extractVKCallsStr(resp2, "response", "secret")
@@ -245,15 +258,15 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	}
 	if apiErr := vkCallsAPIError(resp3); apiErr != nil {
 		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
-			log.Printf("[STREAM %d] [VKCalls] step3 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
+			log.Printf("[STREAM %d] [VKCalls] step3 captcha gate appeared (redirect_uri=%t)", streamID, captchaErr.RedirectURI != "")
 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
-			log.Printf("[STREAM %d] [VKCalls] step3 non-retryable call error: %v", streamID, callErr)
+			log.Printf("[STREAM %d] [VKCalls] step3 non-retryable call error: %d", streamID, callErr.Code)
 		}
 		return "", "", nil, newVKCallsFailure(step3, vkCallsAPIErrorKind(apiErr), apiErr)
 	}
 	okAnonymToken, err := extractVKCallsStr(resp3, "response", "token")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step3, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp3)))
+		return "", "", nil, newVKCallsFailure(step3, vkCallsFailureParse, err)
 	}
 	log.Printf("[STREAM %d] [VKCalls] step3 OK, OK anonymToken (%d chars)", streamID, len(okAnonymToken))
 
@@ -269,11 +282,11 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		return "", "", nil, err
 	}
 	if okErr := vkCallsOKError(resp4); okErr != nil {
-		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureOKCDN, fmt.Errorf("%w (resp: %s)", okErr, truncateVKCallsResp(resp4)))
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureOKCDN, okErr)
 	}
 	sessionKey, err := extractVKCallsStr(resp4, "session_key")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
+		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, err)
 	}
 	log.Printf("[STREAM %d] [VKCalls] step4 OK, OK session_key (%d chars)", streamID, len(sessionKey))
 
@@ -287,12 +300,12 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		return "", "", nil, err
 	}
 	if okErr := vkCallsOKError(resp5); okErr != nil {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureOKCDN, fmt.Errorf("%w (resp: %s)", okErr, truncateVKCallsResp(resp5)))
+		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureOKCDN, okErr)
 	}
 
 	user, err := extractVKCallsStr(resp5, "turn_server", "username")
 	if err != nil {
-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("parse username: %w (resp: %s)", err, truncateVKCallsResp(resp5)))
+		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, err)
 	}
 	pass, err := extractVKCallsStr(resp5, "turn_server", "credential")
 	if err != nil {
@@ -355,7 +368,6 @@ func parseVKCallsTURNAddresses(resp map[string]interface{}) []string {
 			log.Printf("[VKCalls] turn_server.urls[%d]=<non-string %T>, skipping", i, u)
 			continue
 		}
-		log.Printf("[VKCalls] turn_server.urls[%d]=%s", i, s)
 		addrs = append(addrs, normalizeTurnURLs([]string{s})...)
 	}
 	return addrs
@@ -372,12 +384,9 @@ func vkCallsAPIError(resp map[string]interface{}) error {
 		return nil
 	}
 	if callErr := fatalCallError(resp); callErr != nil {
-		return callErr
+		return &CallUnavailableError{Code: callErr.Code}
 	}
 	if int(code) == 14 {
-		if errJSON, err := json.Marshal(errObj); err == nil {
-			log.Printf("[VKCalls] captcha error response: %s", truncateVKCallsLog(string(errJSON), 300))
-		}
 		return parseVkCaptchaError(errObj)
 	}
 	return &vkCallsVKAPIError{Code: int(code), Message: msg}
@@ -397,12 +406,4 @@ func truncateVKCallsLog(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
-}
-
-func truncateVKCallsResp(resp map[string]interface{}) string {
-	b, err := json.Marshal(resp)
-	if err != nil {
-		return fmt.Sprintf("(unmarshallable: %v)", err)
-	}
-	return truncateVKCallsLog(string(b), 300)
 }

@@ -304,11 +304,6 @@ class TunnelService : Service() {
      * адреса профиля, если он там есть (ссылки бота кладут реальный порт),
      * иначе из настроек.
      */
-    private fun diagPortsArg(basePeer: String, dtlsPort: Int, directPort: Int, rawPort: Int): String {
-        val dtls = PeerAddress.port(basePeer) ?: dtlsPort
-        return "dtls=$dtls,direct=$directPort,raw=$rawPort"
-    }
-
     private fun setupNetworkCallback() {
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         activeNetworks.clear()

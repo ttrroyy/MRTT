@@ -1,14 +1,27 @@
 package com.mrtt.client.ui
 
+import com.mrtt.client.DeployHostKeys
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class SshKeyTextTest {
+    @Test
+    fun replacementHostKeyRequiresMatchingFingerprint() {
+        val rejected = DeployHostKeys.Confirmation("example.test", "SHA256:new", "SHA256:old")
+        rejected.answer(true, "SHA256:other")
+        rejected.answer(true, "SHA256:new")
+        assertFalse(rejected.await())
+        val accepted = DeployHostKeys.Confirmation("example.test", "SHA256:new", "SHA256:old")
+        accepted.answer(true, " SHA256:new ")
+        assertTrue(accepted.await())
+    }
+
     private fun sshKeygen(dir: File, type: String, format: String?, passphrase: String): String? {
         val file = File(dir, "k-$type-${format ?: "openssh"}-${passphrase.length}")
         val cmd = mutableListOf("ssh-keygen", "-q", "-t", type, "-N", passphrase, "-f", file.path)

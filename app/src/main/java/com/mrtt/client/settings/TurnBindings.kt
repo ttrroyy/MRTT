@@ -86,17 +86,42 @@ internal data class ProfileTurnBindings(
     val grants: List<TurnBindingConfig>,
     val defaultTunnel: Boolean = false,
     val serverSelected: Boolean = true,
+    /** Null identifies a pre-existing record that didn't store the source of each grant. */
+    val derivedProviders: Set<String>? = emptySet(),
 ) {
     init {
         require(grants.size in 1..2 && grants.map { it.provider }.distinct().size == grants.size)
         require(grants.any { it.provider == selected } && grants.map { it.peer }.distinct().size == 1)
+        require(derivedProviders.orEmpty().all { provider -> grants.any { it.provider == provider } })
     }
 
     val active: TurnBindingConfig get() = grants.first { it.provider == selected }
 
     fun encode(): String = JSONObject().put("selected", selected)
         .put("bindings", JSONArray(grants.map { JSONObject(it.encode()) })).put("default_tunnel", defaultTunnel)
-        .put("server_selected", serverSelected).toString()
+        .put("server_selected", serverSelected).apply {
+            derivedProviders?.let { put("derived_providers", JSONArray(it.sorted())) }
+        }.toString()
+
+    fun managedProviders(profile: ConnectionProfile): Set<String> {
+        derivedProviders?.let { return it }
+        val expected = runCatching { deriveProfileBindings(profile, active.peer, selected) }.getOrNull()
+            ?: return emptySet()
+        return grants.filter { saved -> expected.grants.any { candidate ->
+            saved.provider == candidate.provider && saved.grant == candidate.grant &&
+                saved.endpoint == candidate.endpoint && saved.pin == candidate.pin &&
+                saved.dnsDomain == candidate.dnsDomain && saved.dnsKey == candidate.dnsKey
+        } }.mapTo(mutableSetOf()) { it.provider }
+    }
+
+    fun withUpdatedServerAccess(previous: ConnectionProfile, updated: ConnectionProfile): ProfileTurnBindings {
+        val managed = managedProviders(previous)
+        if (managed.isEmpty()) return this
+        val fresh = checkNotNull(deriveProfileBindings(updated, active.peer, selected))
+        return copy(derivedProviders = managed, grants = grants.map { saved ->
+            if (saved.provider in managed) fresh.grants.first { it.provider == saved.provider } else saved
+        })
+    }
 
     companion object {
         fun parse(text: String): ProfileTurnBindings {
@@ -108,11 +133,33 @@ internal data class ProfileTurnBindings(
                 return ProfileTurnBindings(single.provider, listOf(single))
             }
             require(entries.length() in 1..2)
+            val derived = json.optJSONArray("derived_providers")?.let { items ->
+                (0 until items.length()).mapTo(mutableSetOf()) { items.getString(it) }
+            }
             return ProfileTurnBindings(json.getString("selected"), List(entries.length()) {
                 TurnBindingConfig.parse(entries.getJSONObject(it).toString())
-            }, json.optBoolean("default_tunnel"), json.optBoolean("server_selected", true))
+            }, json.optBoolean("default_tunnel"), json.optBoolean("server_selected", true), derived)
         }
     }
+}
+
+private fun deriveProfileBindings(profile: ConnectionProfile, peer: String, provider: String): ProfileTurnBindings? {
+    val password = profile.password.takeIf(String::isNotBlank) ?: return null
+    val host = PeerAddress.host(peer).removeSurrounding("[", "]")
+    val address = if (':' in host) "[$host]" else host
+    val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull()
+    val apiPort = access?.optInt("bp", BINDING_PORT)?.takeIf { it in 1..65535 } ?: BINDING_PORT
+    val pin = access?.optString("pin")?.takeIf { it.startsWith("sha256/") }
+        ?: error("Обновите ссылку профиля: для серверной привязки нужен отпечаток сертификата.")
+    val dnsDomain = access.optString("dns")
+    val dnsKey = access.optString("dk")
+    val grants = listOf("vk", "max").map { id ->
+        TurnBindingConfig.parse(JSONObject().put("provider", id).put("peer", peer)
+            .put("url", "https://$address:$apiPort/api/turn-binding").put("grant", bindingKey(id, password))
+            .put("workers", if (id == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+            .put("pin", pin).put("dns", dnsDomain).put("dk", dnsKey).toString())
+    }
+    return ProfileTurnBindings(provider, grants, serverSelected = false, derivedProviders = setOf("vk", "max"))
 }
 
 internal class TurnBindings(context: Context) {
@@ -166,7 +213,9 @@ internal class TurnBindings(context: Context) {
         require(profileId.isNotBlank() && config.provider == expectedProvider && config.peer == peer)
         val previous = runCatching { options(profileId, peer) }.getOrNull()
         val grants = previous?.grants.orEmpty().filterNot { it.provider == config.provider } + config
-        profiles.updateBinding(profileId, secrets.encrypt(ProfileTurnBindings(config.provider, grants, previous?.defaultTunnel == true).encode()))
+        val derived = profiles.getProfileOnce(profileId)?.let { previous?.managedProviders(it) }.orEmpty()
+        profiles.updateBinding(profileId, secrets.encrypt(ProfileTurnBindings(config.provider, grants,
+            previous?.defaultTunnel == true, derivedProviders = derived - config.provider).encode()))
         values.edit().remove("profile:$profileId").remove(peer).apply()
         return config
     }
@@ -197,7 +246,7 @@ internal class TurnBindings(context: Context) {
         access.optString("prov").takeIf { it == "vk" || it == "max" }?.let { settings.adoptServerProvider(profileId, it) }
         if (access.optString("dk").isBlank() || profiles.encryptedBinding(profileId) != null) return
         val options = derivedOptions(profileId, profile.peer) ?: return
-        profiles.updateBinding(profileId, secrets.encrypt(options.copy(serverSelected = true).encode()))
+        profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(serverSelected = true).encode()))
     }
 
     /** Новый домен MDTT от сервера: в данных доступа конфига и в сохранённой привязке. */
@@ -216,23 +265,8 @@ internal class TurnBindings(context: Context) {
     /** Серверная привязка из обычной ссылки конфига: ключ выводится из пароля, сервер решает, какой аккаунт выдать. */
     private suspend fun derivedOptions(profileId: String, peer: String): ProfileTurnBindings? {
         val profile = profiles.getProfileOnce(profileId) ?: return null
-        val password = profile.password.takeIf(String::isNotBlank) ?: return null
-        val host = PeerAddress.host(peer).removeSurrounding("[", "]")
-        val address = if (':' in host) "[$host]" else host
-        // Ссылка несёт отпечаток сертификата и DNS-туннель: в белых списках VPS напрямую недоступен.
-        val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull()
-        val apiPort = access?.optInt("bp", BINDING_PORT)?.takeIf { it in 1..65535 } ?: BINDING_PORT
-        val pin = access?.optString("pin")?.takeIf { it.startsWith("sha256/") } ?: error("Обновите ссылку профиля: для серверной привязки нужен отпечаток сертификата.")
-        val dnsDomain = access?.optString("dns").orEmpty()
-        val dnsKey = access?.optString("dk").orEmpty()
-        val grants = listOf("vk", "max").map { provider ->
-            TurnBindingConfig.parse(JSONObject().put("provider", provider).put("peer", peer)
-                .put("url", "https://$address:$apiPort/api/turn-binding").put("grant", bindingKey(provider, password))
-                .put("workers", if (provider == "max") PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS).put("pin", pin)
-                .put("dns", dnsDomain).put("dk", dnsKey).toString())
-        }
         val provider = settings.transportProvider(profileId).first() ?: "vk"
-        return ProfileTurnBindings(provider, grants, serverSelected = false)
+        return deriveProfileBindings(profile, peer, provider)
     }
 
     suspend fun remove(profileId: String, peer: String) {

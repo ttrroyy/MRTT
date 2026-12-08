@@ -113,13 +113,30 @@ internal fun DeploymentStatusButton() {
 internal fun SshHostConfirmation() {
     val request by DeployHostKeys.confirmation.collectAsStateWithLifecycle()
     request?.let { prompt ->
-        MrttDialog(onDismissRequest = { prompt.answer(false) }, title = { Text("Проверить ключ SSH") }, text = {
+        val previous = prompt.previousFingerprint
+        var verified by remember(prompt) { mutableStateOf("") }
+        MrttDialog(onDismissRequest = { prompt.answer(false) }, title = {
+            Text(if (previous == null) "Проверить ключ SSH" else "Ключ SSH изменился")
+        }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(prompt.host)
-                Text(prompt.fingerprint, style = MaterialTheme.typography.bodySmall)
-                Text("Сверьте отпечаток с сервером перед подключением.", style = MaterialTheme.typography.bodySmall)
+                if (previous != null) {
+                    Text("Сохранённый ключ\n$previous", style = MaterialTheme.typography.bodySmall)
+                }
+                Text(if (previous == null) prompt.fingerprint else "Полученный ключ\n${prompt.fingerprint}",
+                    style = MaterialTheme.typography.bodySmall)
+                Text("Сверьте отпечаток в консоли хостинга перед подключением.", style = MaterialTheme.typography.bodySmall)
+                if (previous != null) {
+                    OutlinedTextField(verified, { verified = it }, singleLine = true,
+                        label = { Text("Отпечаток из консоли хостинга") })
+                }
             }
-        }, confirmButton = { Button(onClick = { prompt.answer(true) }) { Text("Доверять") } },
+        }, confirmButton = {
+            Button(enabled = previous == null || verified.trim() == prompt.fingerprint,
+                onClick = { prompt.answer(true, verified) }) {
+                Text(if (previous == null) "Доверять" else "Заменить ключ")
+            }
+        },
             dismissButton = { OutlinedButton(onClick = { prompt.answer(false) }) { Text("Отмена") } })
     }
 }

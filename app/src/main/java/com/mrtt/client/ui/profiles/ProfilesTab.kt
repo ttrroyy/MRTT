@@ -186,10 +186,9 @@ fun ProfilesTab(
     fun checkProfile(profile: ConnectionProfile) {
         diagProfileId = profile.id
         if (com.mrtt.client.ProfileDiagnostics.isRunning(profile.id)) return
-        val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
         // Не rememberCoroutineScope: уход с вкладки не должен обрывать проверку.
         com.mrtt.client.TunnelManager.scope.launch {
-            val rtt = com.mrtt.client.ProfileDiagnostics.run(context, profile, effectiveHashes)
+            val rtt = com.mrtt.client.ProfileDiagnostics.run(context, profile)
             withContext(Dispatchers.Main) { pingResults[profile.id] = rtt }
         }
     }

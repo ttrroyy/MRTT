@@ -198,6 +198,11 @@ check_install_ports() {
     if command -v docker >/dev/null 2>&1 && timeout 5 docker inspect "$DOCKER_NAME" >/dev/null 2>&1; then
         old_pid=$(timeout 5 docker inspect -f '{{.State.Pid}}' "$DOCKER_NAME" 2>/dev/null || true)
     fi
+    if is_mrtt10_installed && command -v docker >/dev/null 2>&1; then
+        local legacy_pid
+        legacy_pid=$(timeout 5 docker inspect -f '{{.State.Pid}}' mrtt 2>/dev/null || true)
+        if [[ "$legacy_pid" =~ ^[1-9][0-9]*$ ]]; then old_pid=$legacy_pid; fi
+    fi
     if is_old_mrtt_build; then
         old_pid=$(systemctl show --property=MainPID --value wdtt.service 2>/dev/null || true)
     fi
@@ -394,9 +399,9 @@ cleanup_config_dir_keep_access_db() {
 # Сервер MRTT 1.0: своя служба mrtt (бинарник /usr/local/bin/mrtt) или
 # Docker-контейнер, база /etc/mrtt/mrtt.db.
 is_mrtt10_installed() {
-    [ -e /etc/mrtt/mrtt.db ] && return 0
     # Служба текущей сборки (обычная или в Docker) запускает mrtt-server.
     systemctl cat mrtt.service 2>/dev/null | grep -q 'mrtt-server' && return 1
+    [ -e /etc/mrtt/mrtt.db ] && return 0
     systemctl cat mrtt.service 2>/dev/null | grep -Eq '^ExecStart=.*(/usr/local/bin/mrtt([[:space:]]|$)|/usr/local/lib/mrtt/|docker)' && return 0
     command -v docker >/dev/null 2>&1 && timeout 5 docker inspect mrtt >/dev/null 2>&1
 }
@@ -407,38 +412,48 @@ is_old_mrtt_build() {
     systemctl cat wdtt.service 2>/dev/null | grep -Eq '^ExecStart=/usr/local/bin/wdtt-server .*-native-only'
 }
 
-backup_dir() {
-    local from="$1" to="$2"
-    [ -d "$from" ] || return 0
-    [ -e "$to" ] && to="${to}-$(date +%Y%m%d%H%M%S)"
-    mv -T -- "$from" "$to" && chmod 0700 "$to" && echo "✓ Данные $from сохранены в $to"
+replace_mrtt10() {
+    [ "$legacy10" = 1 ] || return 0
+    echo "♻️  Найден сервер MRTT 1.0, сохраняю его данные для отката"
+    local unit path
+    for unit in "${legacy_units[@]}"; do
+        if [ "${upgrade_active[$unit]:-0}" = 1 ]; then
+            systemctl stop "$unit" || return 1
+        fi
+        if [ "${upgrade_enabled[$unit]:-0}" != 0 ]; then
+            systemctl disable "$unit" || return 1
+        fi
+    done
+    # Keep a standalone container (and its image) available until the upgrade commits.
+    if [ "$legacy_container_running" = 1 ] &&
+        [ "$(timeout 10 docker inspect -f '{{.State.Running}}' mrtt 2>/dev/null)" = true ]; then
+        timeout 20 docker stop mrtt >/dev/null || return 1
+    fi
+    for path in /etc/mrtt /etc/mrtt-cascade; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            mv -T -- "$path" "$legacy_backup/${path##*/}" || return 1
+        fi
+    done
+    for path in "${legacy_unit_paths[@]}"; do
+        rm -rf -- "$path" || return 1
+    done
+    systemctl daemon-reload || return 1
+    ip link del mrtt1 2>/dev/null || true
+    delete_marked_rules_everywhere "${legacy_firewall_markers[@]}" || return 1
 }
 
-# Заменяет сервер MRTT 1.0: его службы останавливаются, данные переносятся в
-# резервную копию (не удаляются), имена освобождаются для 1.1.
-replace_mrtt10() {
-    is_mrtt10_installed || return 0
-    echo "♻️  Найден сервер MRTT 1.0: заменяю его на 1.1 (данные сохраняются в резервной копии)"
-    local unit
-    if command -v docker >/dev/null 2>&1; then
-        timeout 20 docker rm -f mrtt >/dev/null 2>&1 || true
+# Conflicting configuration was moved before startup. Remove remaining 1.0
+# artifacts only after MRTT and MDTT have both started successfully.
+finish_legacy_migration() {
+    [ "$legacy10" = 1 ] || return 0
+    if command -v docker >/dev/null 2>&1 &&
+        timeout 10 docker inspect mrtt >/dev/null 2>&1; then
+        timeout 20 docker rm mrtt >/dev/null || log_warn "Не удалось удалить остановленный контейнер MRTT 1.0"
     fi
-    for unit in mrtt.service mrtt-cascade.service mrtt-letsencrypt.timer mrtt-letsencrypt.service mrtt-docker-prereq.service; do
-        systemctl disable --now "$unit" >/dev/null 2>&1 || true
-        rm -f "/etc/systemd/system/$unit"
-    done
-    rm -rf /etc/systemd/system/mrtt.service.d
-    rm -f /etc/systemd/system/docker.service.requires/mrtt-docker-prereq.service \
-        /etc/systemd/system/docker.service.wants/mrtt-docker-prereq.service /etc/cron.d/mrtt-letsencrypt
-    systemctl daemon-reload
-    ip link del mrtt1 2>/dev/null || true
-    delete_marked_rules_everywhere MRTT_MANAGED MRTT_MIRRORED MRTT_TPROXY MRTT_LOCAL_SOCKS \
-        MRTT_LOCAL_SOCKS_MARK MRTT_SOCKS MRTT_CASCADE_NO_QUIC
     rm -f /usr/local/bin/mrtt /usr/local/bin/mrtt-cascade /usr/local/lib/mrtt-letsencrypt-renew.sh \
         /usr/local/bin/hev-socks5-tunnel /usr/local/bin/hev-socks5-server /etc/sysctl.d/99-mrtt-udp-buffers.conf
     rm -rf /run/mrtt /usr/local/lib/mrtt /var/lib/mrtt /opt/mrtt-certbot
-    backup_dir /etc/mrtt /etc/mrtt-1.0-backup
-    backup_dir /etc/mrtt-cascade /etc/mrtt-cascade-1.0-backup
+    echo "✓ Данные MRTT 1.0 сохранены в $legacy_backup"
 }
 
 # Переносит установку прежней сборки (служба wdtt, /etc/wdtt) на имена MRTT.
@@ -516,21 +531,36 @@ upgrade_paths=(
     /etc/systemd/system/mdtt.service /etc/mdtt /etc/sysctl.d/99-mrtt.conf
 )
 upgrade_started=0
-mrtt_was_active=0
-mrtt_was_enabled=0
-mdtt_was_active=0
-mdtt_was_enabled=0
+legacy10=0
+legacy_backup=""
+legacy_container_running=0
+upgrade_units=(mrtt.service mdtt.service)
+legacy_units=(mrtt.service mrtt-cascade.service mrtt-letsencrypt.service mrtt-letsencrypt.timer mrtt-docker-prereq.service)
+legacy_unit_paths=(
+    /etc/systemd/system/mrtt.service /etc/systemd/system/mrtt.service.d
+    /etc/systemd/system/mrtt-cascade.service /etc/systemd/system/mrtt-letsencrypt.service
+    /etc/systemd/system/mrtt-letsencrypt.timer /etc/systemd/system/mrtt-docker-prereq.service
+    /etc/systemd/system/docker.service.requires/mrtt-docker-prereq.service
+    /etc/systemd/system/docker.service.wants/mrtt-docker-prereq.service
+    /etc/cron.d/mrtt-letsencrypt /etc/sysctl.d/99-mrtt-udp-buffers.conf
+)
+legacy_firewall_markers=(MRTT_MANAGED MRTT_MIRRORED MRTT_TPROXY MRTT_LOCAL_SOCKS
+    MRTT_LOCAL_SOCKS_MARK MRTT_SOCKS MRTT_CASCADE_NO_QUIC)
+declare -A upgrade_active=() upgrade_enabled=()
 old_ip_forward=""
 
 save_upgrade_firewall() {
-    local table rules family name
+    local table rules family name marker markers="MRTT_MANAGED|MRTT_RAW_MANAGED|MRTT_MIRRORED"
+    if [ "$legacy10" = 1 ]; then
+        for marker in "${legacy_firewall_markers[@]}"; do markers+="|$marker"; done
+    fi
     if command -v iptables >/dev/null 2>&1; then
         for table in filter nat mangle; do
             rules=$(iptables -w -t "$table" -S) || return 1
             printf '*%s\n' "$table"
-            awk '$1 == "-A" {
+            awk -v tags="$markers" '$1 == "-A" {
                 chain=$2; index_in_chain[chain]++
-                if ($0 ~ /--comment "?(MRTT_MANAGED|MRTT_RAW_MANAGED|MRTT_MIRRORED)"?( |$)/)
+                if ($0 ~ ("--comment \"?(" tags ")\"?( |$)"))
                     print "-I " chain " " index_in_chain[chain] substr($0, length(chain)+4)
             }' <<<"$rules"
             printf 'COMMIT\n'
@@ -553,11 +583,17 @@ TABLES
 }
 
 stage_current_upgrade() {
-    [ -f /usr/local/bin/mrtt-server ] || [ -e /etc/systemd/system/mrtt.service ] ||
-        [ -L /etc/systemd/system/mrtt.service ] || return 0
-    is_mrtt10_installed && return 0
-    upgrade_backup=$(mktemp -d "$UPLOAD_DIR/rollback.XXXXXXXX") || die "Не удалось создать резервную копию"
-    local path
+    if is_mrtt10_installed; then
+        legacy10=1
+        upgrade_units+=( "${legacy_units[@]:1}" )
+        upgrade_paths+=( "${legacy_unit_paths[@]:1}" )
+        legacy_backup=$(mktemp -d /etc/mrtt-1.0-backup.XXXXXXXX) || die "Не удалось создать резервную копию MRTT 1.0"
+    elif ! [ -f /usr/local/bin/mrtt-server ] && ! [ -e /etc/systemd/system/mrtt.service ] &&
+        ! [ -L /etc/systemd/system/mrtt.service ]; then
+        return 0
+    fi
+    upgrade_backup=$(mktemp -d "${legacy_backup:-$UPLOAD_DIR}/rollback.XXXXXXXX") || die "Не удалось создать резервную копию"
+    local path unit enabled docker_state
     for path in "${upgrade_paths[@]}"; do
         if [ -e "$path" ] || [ -L "$path" ]; then
             cp -a --parents -- "$path" "$upgrade_backup" || die "Резервная копия: $path"
@@ -565,23 +601,36 @@ stage_current_upgrade() {
     done
     if command -v docker >/dev/null 2>&1; then
         upgrade_docker_image=$(timeout 10 docker image inspect -f '{{.Id}}' "$DOCKER_IMAGE" 2>/dev/null || true)
+        if [ "$legacy10" = 1 ]; then
+            docker_state=$(timeout 10 docker inspect -f '{{.State.Running}} {{.HostConfig.AutoRemove}}' mrtt 2>/dev/null || true)
+            if [[ "$docker_state" == true\ * ]]; then
+                legacy_container_running=1
+                if [ "$docker_state" = "true true" ] && ! systemctl is-active --quiet mrtt.service; then
+                    die "Автоудаляемый контейнер MRTT 1.0 запущен без службы. Сохраните способ его запуска перед миграцией."
+                fi
+            fi
+        fi
     fi
-    if systemctl is-active --quiet mrtt; then mrtt_was_active=1; fi
-    if systemctl is-enabled --quiet mrtt; then mrtt_was_enabled=1; fi
-    if systemctl is-active --quiet mdtt; then mdtt_was_active=1; fi
-    if systemctl is-enabled --quiet mdtt; then mdtt_was_enabled=1; fi
+    for unit in "${upgrade_units[@]}"; do
+        if systemctl is-active --quiet "$unit"; then upgrade_active[$unit]=1; fi
+        enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        case "$enabled" in enabled|enabled-runtime) upgrade_enabled[$unit]="$enabled" ;; esac
+    done
     old_ip_forward=$(sysctl -n net.ipv4.ip_forward) || die "Не удалось сохранить IPv4 forwarding"
     save_upgrade_firewall || die "Не удалось сохранить правила MRTT"
 }
 
 finish_install() {
-    local status=$? path restore_failed=0
+    local status=$? path unit restore_failed=0
     trap - EXIT
     if [ "$status" -ne 0 ] && [ "$upgrade_started" = 1 ]; then
         log_warn "Восстанавливаю предыдущую установку MRTT"
         systemctl stop mrtt mdtt 2>/dev/null || true
         systemctl disable mrtt mdtt 2>/dev/null || true
         fw_cleanup_mrtt_rules || restore_failed=1
+        if [ "$legacy10" = 1 ]; then
+            delete_marked_rules_everywhere "${legacy_firewall_markers[@]}" || restore_failed=1
+        fi
         if [ -s "$upgrade_backup/iptables.restore" ]; then
             iptables-restore -w --noflush <"$upgrade_backup/iptables.restore" || restore_failed=1
         fi
@@ -589,8 +638,8 @@ finish_install() {
             nft -f "$upgrade_backup/nft.restore" || restore_failed=1
         fi
         for path in "${upgrade_paths[@]}"; do
-            if [ "$path" = /etc/mdtt ]; then
-                rm -rf -- /etc/mdtt || restore_failed=1
+            if [ "$path" = /etc/mdtt ] || [ "$path" = /etc/systemd/system/mrtt.service.d ]; then
+                rm -rf -- "$path" || restore_failed=1
             fi
             if [ -e "$upgrade_backup$path" ] || [ -L "$upgrade_backup$path" ]; then
                 mkdir -p -- "$(dirname "$path")" || restore_failed=1
@@ -599,25 +648,41 @@ finish_install() {
                 rm -f -- "$path" || restore_failed=1
             fi
         done
+        if [ -n "$legacy_backup" ]; then
+            for path in /etc/mrtt /etc/mrtt-cascade; do
+                if [ -e "$legacy_backup/${path##*/}" ] || [ -L "$legacy_backup/${path##*/}" ]; then
+                    rm -rf -- "$path" && mv -T -- "$legacy_backup/${path##*/}" "$path" || restore_failed=1
+                fi
+            done
+        fi
         if [ -n "$upgrade_docker_image" ]; then
             docker tag "$upgrade_docker_image" "$DOCKER_IMAGE" || restore_failed=1
         fi
         systemctl daemon-reload || restore_failed=1
-        if [ "$mrtt_was_enabled" = 1 ]; then systemctl enable mrtt || restore_failed=1; fi
-        if [ "$mrtt_was_active" = 1 ]; then systemctl start mrtt || restore_failed=1; fi
-        if [ "$mdtt_was_enabled" = 1 ]; then systemctl enable mdtt || restore_failed=1; fi
-        if [ "$mdtt_was_active" = 1 ]; then systemctl start mdtt || restore_failed=1; fi
+        for unit in "${upgrade_units[@]}"; do
+            case "${upgrade_enabled[$unit]:-}" in
+                enabled) systemctl enable "$unit" || restore_failed=1 ;;
+                enabled-runtime) systemctl enable --runtime "$unit" || restore_failed=1 ;;
+            esac
+            if [ "${upgrade_active[$unit]:-0}" = 1 ]; then systemctl start "$unit" || restore_failed=1; fi
+        done
+        if [ "$legacy_container_running" = 1 ] && [ "${upgrade_active[mrtt.service]:-0}" = 0 ]; then
+            timeout 20 docker start mrtt >/dev/null || restore_failed=1
+        fi
         if [ "$(sysctl -n net.ipv4.ip_forward)" != "$old_ip_forward" ]; then
             sysctl -qw "net.ipv4.ip_forward=$old_ip_forward" || restore_failed=1
         fi
         if [ "$restore_failed" = 0 ]; then
             log_info "Предыдущая установка MRTT восстановлена"
         else
-            log_error "Автоматический откат неполный. Резервная копия: $upgrade_backup"
+            log_error "Автоматический откат неполный. Резервная копия: ${legacy_backup:-$upgrade_backup}"
         fi
     fi
     if [ "$restore_failed" = 0 ] && [ -n "$upgrade_backup" ]; then
         rm -rf -- "$upgrade_backup"
+    fi
+    if [ "$restore_failed" = 0 ] && [ "$status" -ne 0 ] && [ -n "$legacy_backup" ]; then
+        rmdir -- "$legacy_backup" 2>/dev/null || true
     fi
     rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"
     exit "$status"
@@ -627,7 +692,7 @@ finish_install() {
 mrtt_cleanup() {
     prog 0.05 "Очистка..."
     echo "🧹 Очистка прежней установки MRTT..."
-    replace_mrtt10
+    replace_mrtt10 || return 1
     migrate_old_build
 
     systemctl stop mrtt 2>/dev/null || true
@@ -635,7 +700,7 @@ mrtt_cleanup() {
     rm -f /etc/systemd/system/mrtt.service 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     ip link show "$MRTT_IFACE" >/dev/null 2>&1 && ip link del "$MRTT_IFACE" 2>/dev/null || true
-    fw_cleanup_mrtt_rules
+    fw_cleanup_mrtt_rules || return 1
     rm -f /usr/local/bin/mrtt-server 2>/dev/null || true
     echo "✓ Очистка завершена (конфигурация и база доступа сохранены)"
 }
@@ -1105,7 +1170,7 @@ main() {
     if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
 
     if [ -n "$upgrade_backup" ]; then upgrade_started=1; fi
-    mrtt_cleanup
+    mrtt_cleanup || die "Не удалось подготовить прежнюю установку к обновлению"
     setup_sysctl
     setup_nat_and_firewall
     setup_mrtt_binary
@@ -1117,6 +1182,7 @@ main() {
     setup_mrtt_service
     start_mrtt || return 1
     setup_dns_tunnel || return 1
+    finish_legacy_migration
     echo "MRTT_DEPLOY_OK"
 }
 

@@ -4,13 +4,43 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pion/transport/v4/stdnet"
 	"github.com/pion/turn/v5"
 )
+
+func TestUDPRelayDialHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, closer, err := dialTURNConn(ctx, turnTarget{Addr: "127.0.0.1:3478", Transport: "udp"})
+	if closer != nil {
+		defer closer.Close()
+	}
+	if conn != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled UDP dial returned conn=%v error=%v", conn, err)
+	}
+}
+
+func TestVKCallsFailureKeepsContextWithoutCredentials(t *testing.T) {
+	const secret = "private-test-marker"
+	addr := &url.Error{Op: "Post", URL: "https://example.test/?token=" + secret, Err: context.Canceled}
+	failure := &vkCallsFailure{Step: "anonymous", Kind: vkCallsFailureNetwork, HTTPStatus: 429, Err: addr}
+	if text := failure.Error(); strings.Contains(text, secret) || !strings.Contains(text, "status=429") {
+		t.Fatalf("unexpected error description: %q", text)
+	}
+	if !errors.Is(failure, context.Canceled) {
+		t.Fatal("cancellation lost when wrapping the error")
+	}
+	failure.Err = &vkCallsVKAPIError{Code: 5, Message: secret}
+	if text := failure.Error(); strings.Contains(text, secret) || !strings.Contains(text, "error_code=5") {
+		t.Fatalf("unexpected provider error description: %q", text)
+	}
+}
 
 func TestRunSessionCancelsAnInFlightAllocation(t *testing.T) {
 	server, err := net.ListenPacket("udp4", "127.0.0.1:0")

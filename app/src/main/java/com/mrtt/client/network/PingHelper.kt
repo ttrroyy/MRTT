@@ -57,11 +57,15 @@ object PingHelper {
                 "-ping-only",
                 "-mode", "rawtun",
                 "-native-srtp", store.nativeSrtpMode.first(),
-                "-turn-transport", store.turnTransport.first(),
+                "-obfs", SettingsStore.normalizeObfsMode(store.obfsMode.first()),
+                "-turn-transport", SettingsStore.normalizeTurnTransport(store.turnTransport.first()),
                 "-peer", peerWithPort,
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            if (binding == null) {
+                store.turnHosts.first().trim().takeIf(String::isNotEmpty)?.let { cmd += listOf("-turn", it) }
+            }
             if (binding == null && bindings.providerForProfile(profile.id, peerWithPort) == "max") {
                 val creds = PersonalMax(context).credentials()
                 val file = VkAuthWebViewManager.writeCredsFile(context, mapOf(PersonalMax.TURN_KEY to creds), temporary = true)

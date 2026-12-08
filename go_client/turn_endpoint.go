@@ -113,7 +113,7 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 		return turnTarget{}, fmt.Errorf("неподдерживаемый транспорт TURN %q", requested)
 	}
 	if secure && transport != turnTransportTCP {
-		return turnTarget{}, fmt.Errorf("TURN с TLS требует TCP")
+		return turnTarget{}, fmt.Errorf("эта сборка не поддерживает DTLS до TURN-сервера (turns: с transport=udp)")
 	}
 	host, port, err := splitHostPortDefault(address, defaultPort)
 	if err != nil {
@@ -163,8 +163,8 @@ func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c
 // душится, а TCP проходит — сравни github.com/anton48/vk-turn-proxy-ios,
 // который к той же VK/OK TURN-инфре по умолчанию ходит через TCP.
 func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer, error) {
+	d := net.Dialer{Timeout: turnDialTimeout}
 	if t.Transport == turnTransportTCP {
-		d := net.Dialer{Timeout: turnDialTimeout}
 		var c net.Conn
 		var err error
 		if t.TLS {
@@ -178,14 +178,11 @@ func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer,
 		}
 		return turn.NewSTUNConn(c), c, nil
 	}
-	resolved, err := net.ResolveUDPAddr("udp", t.Addr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("резолв TURN: %w", err)
-	}
-	c, err := net.DialUDP("udp", nil, resolved)
+	socket, err := d.DialContext(ctx, "udp", t.Addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
 	}
+	c := socket.(*net.UDPConn)
 	_ = c.SetReadBuffer(socketBufSize)
 	_ = c.SetWriteBuffer(socketBufSize)
 	return &connectedUDPConn{c}, c, nil

@@ -13,6 +13,7 @@ id=${2:-}
 dir=/etc/mrtt-exit/$id
 iface=mrtx$id
 unit=mrtt-exit-$id.service
+unit_path=/etc/systemd/system/$unit
 exec 9>/run/lock/mrtt-exit-deploy
 flock -x 9
 
@@ -32,16 +33,10 @@ state() {
     fi
 }
 
-case "$action" in
-status)
-    state
-    exit
-    ;;
-remove)
-    table=$(table_of)
+remove_exit() {
+    local table="$1"
     systemctl disable --now "$unit" 2>/dev/null || true
-    rm -f "/etc/systemd/system/$unit"
-    systemctl daemon-reload
+    rm -f -- "$unit_path"
     if [[ $table =~ ^2[0-9]{3}$ ]]; then
         ip -4 route del default dev "$iface" metric 10 table "$table" 2>/dev/null || true
         ip -4 route del blackhole default metric 32767 table "$table" 2>/dev/null || true
@@ -53,6 +48,16 @@ remove)
     iptables -D FORWARD -i "$iface" -m comment --comment "MRTT_EXIT_$id" -j ACCEPT 2>/dev/null || true
     iptables -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "MRTT_EXIT_$id" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
     rm -rf -- "$dir"
+    systemctl daemon-reload
+}
+
+case "$action" in
+status)
+    state
+    exit
+    ;;
+remove)
+    remove_exit "$(table_of)"
     echo disabled
     exit
     ;;
@@ -69,7 +74,6 @@ device=${5:-}
 systemctl is-active --quiet mrtt || { echo "error: MRTT на этом сервере не запущен" >&2; exit 3; }
 test -c /dev/net/tun
 test -x "$staging/client" && test -s "$staging/password"
-unit_path=/etc/systemd/system/$unit
 backup=""
 previous_active=0
 previous_enabled=0
@@ -109,6 +113,13 @@ if [[ -z $table ]]; then
         table=$((table + 1))
         if (( table > 2999 )); then echo "error: no free cascade routing table" >&2; exit 1; fi
     done
+fi
+if [[ -z $backup ]]; then
+    trap '
+        status=$?
+        if (( !committed )); then remove_exit "$table"; fi
+        exit "$status"
+    ' EXIT
 fi
 if (( previous_active )); then systemctl stop "$unit"; fi
 install -d -m 0700 "$dir"
@@ -170,9 +181,13 @@ UNIT
 systemctl daemon-reload
 systemctl enable "$unit" >/dev/null 2>&1
 systemctl restart "$unit"
-echo "EXIT_TABLE $table"
 for _ in $(seq 1 25); do
-    if [[ $(state) == active ]]; then committed=1; echo active; exit; fi
+    if [[ $(state) == active ]]; then
+        committed=1
+        printf 'EXIT_TABLE %s\nactive\n' "$table"
+        exit 0
+    fi
     sleep 1
 done
 echo blocked
+exit 1

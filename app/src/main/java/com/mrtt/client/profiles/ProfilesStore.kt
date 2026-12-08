@@ -415,6 +415,16 @@ class ProfilesStore(context: Context) {
         }
     }
 
+    internal suspend fun initDerivedBinding(profile: ConnectionProfile, encrypted: String) {
+        dataStore.edit { prefs ->
+            val current = readProfile(prefs, profile.id) ?: return@edit
+            if (prefs[bindingKey(profile.id)] == null && current.peer == profile.peer &&
+                current.password == profile.password && current.serverAccess == profile.serverAccess) {
+                prefs[bindingKey(profile.id)] = encrypted
+            }
+        }
+    }
+
     suspend fun saveProfile(profile: ConnectionProfile, fromSubscriptionSync: Boolean = false) = withContext(Dispatchers.IO) {
         if (!fromSubscriptionSync && profile.groupId.isNotBlank() && isSubscriptionGroup(profile.groupId)) {
             val existing = getProfileOnce(profile.id)
@@ -428,15 +438,20 @@ class ProfilesStore(context: Context) {
     }
 
     private fun writeProfile(prefs: MutablePreferences, profile: ConnectionProfile) {
-        val binding = profile.importedBinding?.let {
-            require(ProfileTurnBindings.parse(it).active.peer == profile.peer)
-            secureStore.encrypt(it)
+        var binding = profile.importedBinding?.let {
+            val options = ProfileTurnBindings.parse(it)
+            require(options.active.peer == profile.peer)
+            secureStore.encrypt(options.copy(derivedProviders = emptySet()).encode())
         }
-        val previousPeer = prefs[peerKey(profile.id)]
-        if (previousPeer != null && (previousPeer != profile.peer ||
-                secureStore.decrypt(prefs[passKey(profile.id)].orEmpty()).orEmpty() != profile.password)) {
+        val previous = readProfile(prefs, profile.id)
+        if (previous != null && (previous.peer != profile.peer || previous.password != profile.password)) {
             prefs.remove(bindingKey(profile.id))
             prefs.remove(serverAccessKey(profile.id))
+        } else if (binding == null && previous != null && profile.serverAccess.isNotBlank() &&
+            previous.serverAccess != profile.serverAccess) {
+            val stored = secureStore.decrypt(prefs[bindingKey(profile.id)])?.let(ProfileTurnBindings::parse)
+            val updated = stored?.withUpdatedServerAccess(previous, profile)
+            if (updated != null && updated !== stored) binding = secureStore.encrypt(updated.encode())
         }
         val idsRaw = prefs[idsKey()] ?: ""
         val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
