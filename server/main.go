@@ -111,6 +111,15 @@ func main() {
 		}
 		return
 	}
+	var addr *net.UDPAddr
+	if !*providerList && *providerRemove == "" && !*issueBinding && *maxImport == "" {
+		// Validate the serving address before touching runtime files or networking.
+		var err error
+		addr, err = net.ResolveUDPAddr("udp", *listen)
+		if err != nil {
+			log.Fatalf("[MRTT] -listen: %v", err)
+		}
+	}
 	var accountProvider *accountBindingProvider
 	if *maxAccounts != "" || *maxKeyFile != "" || *maxImport != "" || *providerList || *providerRemove != "" || *issueBinding {
 		store, err := openMAXAccountStore(*maxAccounts, *maxKeyFile)
@@ -396,7 +405,6 @@ func main() {
 		}
 	}
 
-	addr, _ := net.ResolveUDPAddr("udp", *listen)
 	cert, certErr := selfsign.GenerateSelfSigned()
 	if certErr != nil {
 		log.Fatalf("[DTLS] Не удалось создать сертификат: %v", certErr)
@@ -412,7 +420,7 @@ func main() {
 
 	context.AfterFunc(ctx, func() { wrapListener.Close() })
 
-	log.Printf("   MRTT UDP: %s (DTLS-SRTP / WRAP-SRTP)", *listen)
+	log.Printf("   MRTT UDP: %s (DTLS-SRTP / WRAP-SRTP)", wrapListener.Addr())
 	log.Printf("   WRAP: password HKDF + RTP AEAD | keys: %d", serverWrapKeys.Count())
 
 	var wg sync.WaitGroup
@@ -449,7 +457,7 @@ func main() {
 			log.Fatalf("[RAW] %v", err)
 		}
 		context.AfterFunc(ctx, func() { rawWrapListener.Close() })
-		log.Printf("   RAW (без DTLS): %s", *listenRaw)
+		log.Printf("   RAW (без DTLS): %s", rawWrapListener.Addr())
 
 		go func() {
 			for {

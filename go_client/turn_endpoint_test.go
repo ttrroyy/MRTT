@@ -87,6 +87,20 @@ func TestNormalizeTurnURLs(t *testing.T) {
 	}
 }
 
+func TestTurnURISchemeIgnoresCase(t *testing.T) {
+	for _, uri := range []string{"turn:relay.example:3478?transport=udp", "turns:relay.example?transport=tcp"} {
+		scheme, endpoint, _ := strings.Cut(uri, ":")
+		lower, err := selectTurnTarget(&TurnParams{}, []string{uri}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		upper, err := selectTurnTarget(&TurnParams{}, []string{strings.ToUpper(scheme) + ":" + endpoint}, 0)
+		if err != nil || upper != lower {
+			t.Fatalf("uppercase scheme: %v, %v; want %v", upper, err, lower)
+		}
+	}
+}
+
 func TestParseTurnHosts(t *testing.T) {
 	got := parseTurnHosts(" 1.2.3.4, 5.6.7.8:3478;[2001:db8::1]:443\n9.9.9.9 ")
 	want := []string{"1.2.3.4", "5.6.7.8:3478", "[2001:db8::1]:443", "9.9.9.9"}

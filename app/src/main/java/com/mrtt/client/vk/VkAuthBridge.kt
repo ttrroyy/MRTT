@@ -60,7 +60,7 @@ internal object VkAuthBridge {
     }
 
     private fun isTurnAddress(value: String): Boolean {
-        val scheme = value.substringBefore(':')
+        val scheme = value.substringBefore(':').lowercase()
         val endpoint = if (scheme == "turn" || scheme == "turns") value.substringAfter(':') else value
         val address = runCatching { URI("turn://$endpoint") }.getOrNull() ?: return false
         return address.host != null && (address.port == -1 || address.port in 1..65535) &&

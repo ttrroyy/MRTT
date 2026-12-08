@@ -91,8 +91,12 @@ func (t *dnsTunnel) follow(domain string) {
 	if domain == "" || domain == t.domain || domain == t.announced || !dnsDomainPattern.MatchString(domain) || len(domain) > 120 {
 		return
 	}
+	previous := t.announced
+	if previous == "" {
+		previous = t.domain
+	}
 	t.announced = domain
-	fmt.Printf("MRTT_DNS_DOMAIN|%s\n", domain)
+	fmt.Printf("MRTT_DNS_DOMAIN|%s|%s\n", previous, domain)
 	log.Printf("[MDTT] Сервер сменил домен MDTT на %s: конфиг обновится", domain)
 }
 

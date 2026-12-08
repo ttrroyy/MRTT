@@ -36,6 +36,10 @@ state() {
 remove_exit() {
     local table="$1"
     systemctl disable --now "$unit" 2>/dev/null || true
+    if systemctl is-active --quiet "$unit"; then
+        echo "error: не удалось остановить выход" >&2
+        return 1
+    fi
     rm -f -- "$unit_path"
     if [[ $table =~ ^2[0-9]{3}$ ]]; then
         ip -4 route del default dev "$iface" metric 10 table "$table" 2>/dev/null || true
@@ -55,6 +59,13 @@ case "$action" in
 status)
     state
     exit
+    ;;
+credential)
+    if [[ -s "$dir/password" ]]; then sha256sum -- "$dir/password" | cut -d ' ' -f1; fi
+    ;;
+quiesce)
+    if [[ -f "$unit_path" ]]; then systemctl disable --now "$unit"; fi
+    if systemctl is-active --quiet "$unit"; then exit 1; fi
     ;;
 remove)
     remove_exit "$(table_of)"

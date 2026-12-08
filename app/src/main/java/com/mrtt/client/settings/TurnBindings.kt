@@ -250,16 +250,9 @@ internal class TurnBindings(context: Context) {
     }
 
     /** Новый домен MDTT от сервера: в данных доступа конфига и в сохранённой привязке. */
-    suspend fun followDnsDomain(profileId: String, domain: String) {
+    suspend fun followDnsDomain(profileId: String, source: TurnBindingConfig, domain: String) {
         require(domain.length <= 120 && domain.matches(TurnBindingConfig.DNS_DOMAIN))
-        val profile = profiles.getProfileOnce(profileId) ?: return
-        val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull() ?: return
-        if (access.optString("dns") == domain || access.optString("dk").isBlank()) return
-        profiles.saveProfile(profile.copy(serverAccess = access.put("dns", domain).toString()))
-        val encrypted = profiles.encryptedBinding(profileId) ?: return
-        val options = ProfileTurnBindings.parse(checkNotNull(secrets.decrypt(encrypted)))
-        val moved = options.copy(grants = options.grants.map { if (it.hasDnsTunnel) it.withDnsDomain(domain) else it })
-        profiles.updateBinding(profileId, secrets.encrypt(moved.encode()))
+        profiles.followBindingDomain(profileId, source, domain)
     }
 
     /** Серверная привязка из обычной ссылки конфига: ключ выводится из пароля, сервер решает, какой аккаунт выдать. */

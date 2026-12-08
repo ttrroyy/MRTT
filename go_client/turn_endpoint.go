@@ -33,7 +33,8 @@ func normalizeTurnURLs(urls []string) []string {
 	var addresses []string
 	for _, entry := range urls {
 		entry = strings.TrimSpace(entry)
-		if entry != "" && !strings.HasPrefix(entry, "stun:") && !strings.HasPrefix(entry, "stuns:") {
+		scheme, _, _ := strings.Cut(entry, ":")
+		if entry != "" && !strings.EqualFold(scheme, "stun") && !strings.EqualFold(scheme, "stuns") {
 			addresses = append(addresses, entry)
 		}
 	}
@@ -93,8 +94,11 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 	}
 	entry := entries[idx%len(entries)]
 	address, query, _ := strings.Cut(entry, "?")
-	address, secure := strings.CutPrefix(address, "turns:")
-	address, _ = strings.CutPrefix(address, "turn:")
+	scheme, endpoint, _ := strings.Cut(address, ":")
+	secure := strings.EqualFold(scheme, "turns")
+	if secure || strings.EqualFold(scheme, "turn") {
+		address = endpoint
+	}
 	transport := normalizeTurnTransport(tp.Transport)
 	defaultPort := defaultTURNPort
 	if secure {

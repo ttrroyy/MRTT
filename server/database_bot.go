@@ -275,6 +275,7 @@ var (
 )
 
 type Database struct {
+	profileKeys     map[string]string         // derived index protected by dbMutex
 	OwnerAppRouting *appRouting               `json:"-"`
 	MainPassword    string                    `json:"-"`
 	Passwords       map[string]*PasswordEntry `json:"passwords"`
@@ -580,6 +581,13 @@ func persistPasswordChangeLocked(password string, entry *PasswordEntry, removedD
 	if err := saveDatabase(&next); err != nil {
 		return err
 	}
+	if _, existed := db.Passwords[password]; next.profileKeys != nil && existed != (entry != nil) {
+		if entry == nil {
+			delete(next.profileKeys, profileKeyID(password))
+		} else {
+			next.profileKeys[profileKeyID(password)] = password
+		}
+	}
 	db = &next
 	return nil
 }
@@ -688,6 +696,7 @@ func cleanupExpiredPasswordsLocked() int {
 				}
 			}
 			delete(db.Passwords, p)
+			delete(db.profileKeys, profileKeyID(p))
 			serverWrapKeys.RemovePassword(p)
 			removed++
 		}

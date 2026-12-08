@@ -22,6 +22,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import org.json.JSONArray
+import org.json.JSONObject
 
 data class ConnectionProfile(
     val id: String,
@@ -432,7 +433,16 @@ class ProfilesStore(context: Context) {
                 throw IllegalArgumentException("В папку подписки нельзя добавлять профили вручную")
             }
         }
-        dataStore.edit { prefs -> writeProfile(prefs, profile) }
+        dataStore.edit { prefs ->
+            val previous = readProfile(prefs, profile.id)
+            val updated = if (previous != null && previous.peer != profile.peer && profile.importedBinding == null) {
+                profile.copy(
+                    serverAccess = profile.serverAccess.takeUnless { it == previous.serverAccess }.orEmpty(),
+                    diagKey = profile.diagKey.takeUnless { it == previous.diagKey }.orEmpty(),
+                )
+            } else profile
+            writeProfile(prefs, updated)
+        }
         // Ссылка с MDTT: сразу сервис по умолчанию и серверная привязка, без ручной настройки.
         if (profile.serverAccess.isNotBlank()) runCatching { TurnBindings(appContext).adoptServerAccess(profile.id) }
     }
@@ -478,6 +488,23 @@ class ProfilesStore(context: Context) {
         // null — форма не знает DNS профиля (импорт, подписка): сохранённый выбор остаётся.
         profile.goDns?.let { if (it.isBlank()) prefs.remove(goDnsKey(profile.id)) else prefs[goDnsKey(profile.id)] = it }
         profile.mdttDns?.let { if (it.isBlank()) prefs.remove(mdttDnsKey(profile.id)) else prefs[mdttDnsKey(profile.id)] = it }
+    }
+
+    internal suspend fun followBindingDomain(profileId: String, source: TurnBindingConfig, domain: String) {
+        dataStore.edit { prefs ->
+            val profile = readProfile(prefs, profileId) ?: return@edit
+            val encrypted = prefs[bindingKey(profileId)] ?: return@edit
+            val options = secureStore.decrypt(encrypted)?.let(ProfileTurnBindings::parse) ?: return@edit
+            val current = options.grants.firstOrNull { it.provider == source.provider } ?: return@edit
+            if (current.encode() != source.encode() || !current.hasDnsTunnel || current.dnsDomain == domain) return@edit
+            if (source.provider in options.managedProviders(profile)) {
+                val access = JSONObject(profile.serverAccess).put("dns", domain).toString()
+                writeProfile(prefs, profile.copy(serverAccess = access))
+            } else {
+                val moved = options.copy(grants = options.grants.map { if (it === current) it.withDnsDomain(domain) else it })
+                prefs[bindingKey(profileId)] = secureStore.encrypt(moved.encode())
+            }
+        }
     }
 
     suspend fun saveGroup(group: ProfileGroup) = withContext(Dispatchers.IO) {

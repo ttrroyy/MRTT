@@ -30,12 +30,14 @@ const (
 )
 
 var exitIDPattern = regexp.MustCompile(`^[a-f0-9]{8}$`)
+var exitAccessIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type serverExit struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Host  string `json:"host"`
-	Table int    `json:"table"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Host     string `json:"host"`
+	Table    int    `json:"table"`
+	AccessID string `json:"access_id,omitempty"`
 }
 
 type exitSettings struct {
@@ -77,7 +79,8 @@ func (s exitSettings) validate() error {
 	tables := map[int]bool{}
 	for _, exit := range s.Exits {
 		if !exitIDPattern.MatchString(exit.ID) || seen[exit.ID] || exit.Table < 2000 || exit.Table > 2999 ||
-			tables[exit.Table] || len(exit.Name) > 128 || len(exit.Host) > 253 {
+			tables[exit.Table] || len(exit.Name) > 128 || len(exit.Host) > 253 ||
+			(exit.AccessID != "" && !exitAccessIDPattern.MatchString(exit.AccessID)) {
 			return errors.New("invalid exit")
 		}
 		seen[exit.ID], tables[exit.Table] = true, true
@@ -137,6 +140,8 @@ func writeExitSettings(path string, settings exitSettings) error {
 //	{"op":"get","passwords":[...]}                      settings and each config's exit
 //	{"op":"set","exits":[...],"default_exit":"","exit_priority":""}
 //	{"op":"config","password":"...","exit":""}          one config's exit ("" follows the server)
+//	{"op":"upsert","record":{...}}                      insert or retry one exit
+//	{"op":"remove","exit":"..."}                        remove one exit and its assignments
 func manageExits(path string, input io.Reader) (any, error) {
 	var request struct {
 		Op        string       `json:"op"`
@@ -146,6 +151,7 @@ func manageExits(path string, input io.Reader) (any, error) {
 		Exits     []serverExit `json:"exits"`
 		Default   string       `json:"default_exit"`
 		Priority  string       `json:"exit_priority"`
+		Record    serverExit   `json:"record"`
 	}
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid exits request")
@@ -175,6 +181,41 @@ func manageExits(path string, input io.Reader) (any, error) {
 		for id, exit := range settings.Configs {
 			if exit != exitDirect && settings.table(exit) == 0 {
 				delete(settings.Configs, id) // the exit was removed: the config follows the server again
+			}
+		}
+	case "upsert":
+		replaced := false
+		for i, entry := range settings.Exits {
+			if entry.ID == request.Record.ID {
+				if entry.Host != request.Record.Host || entry.Table != request.Record.Table {
+					return nil, errors.New("exit ID already belongs to another route")
+				}
+				if entry.AccessID != "" && entry.AccessID != request.Record.AccessID {
+					return nil, errors.New("exit already has a different access record")
+				}
+				settings.Exits[i] = request.Record
+				replaced = true
+			}
+		}
+		if !replaced {
+			settings.Exits = append(settings.Exits, request.Record)
+		}
+	case "remove":
+		if !exitIDPattern.MatchString(request.Exit) {
+			return nil, errors.New("invalid exit ID")
+		}
+		for i, entry := range settings.Exits {
+			if entry.ID == request.Exit {
+				settings.Exits = append(settings.Exits[:i], settings.Exits[i+1:]...)
+				break
+			}
+		}
+		if settings.Default == request.Exit {
+			settings.Default = ""
+		}
+		for id, exit := range settings.Configs {
+			if exit == request.Exit {
+				delete(settings.Configs, id)
 			}
 		}
 	case "config":

@@ -96,6 +96,13 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		select {
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		registry, err := readBindingRegistry(path)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -137,13 +144,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			}
 			accountMu.Unlock()
 		}()
-		select {
-		case requestSlots <- struct{}{}:
-			defer func() { <-requestSlots }()
-		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
+
 		socket := registry.Sockets[grant.Provider]
 		var lease bindingLease
 		switch {
@@ -268,7 +269,8 @@ func validBindingLease(lease bindingLease, grant bindingGrant) bool {
 		return false
 	}
 	for _, address := range lease.URLs {
-		if (!strings.HasPrefix(address, "turn:") && !strings.HasPrefix(address, "turns:")) || len(address) > 512 {
+		scheme, _, hasScheme := strings.Cut(address, ":")
+		if !hasScheme || (!strings.EqualFold(scheme, "turn") && !strings.EqualFold(scheme, "turns")) || len(address) > 512 {
 			return false
 		}
 	}

@@ -201,6 +201,7 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                revision++
                 e.message?.takeIf { it.isNotBlank() && it.length < 160 } ?: "Не удалось применить. Проверьте SSH на обоих VPS."
             } finally { busy = false }
         }
@@ -287,9 +288,8 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                 Button(enabled = chosen != null, onClick = {
                     val target = chosen ?: return@Button
                     adding = false
-                    act("Выход через ${target.name.ifBlank { target.ip }} добавлен") { current ->
-                        val exit = addExit(context, entry, target)
-                        saveExitSettings(context, entry, current.exits + exit, defaultExit, priority)
+                    act("Выход через ${target.name.ifBlank { target.ip }} добавлен") {
+                        addExit(context, entry, target)
                     }
                 }) { Text("Добавить") }
             },
@@ -304,10 +304,10 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             confirmButton = {
                 Button(onClick = {
                     removing = null
-                    act("Выход ${exit.name} убран") { current ->
-                        val rest = current.exits - exit
-                        saveExitSettings(context, entry, rest, defaultExit.takeIf { it != exit.id }.orEmpty(), priority)
-                        removeExit(context, entry, exit)
+                    act("Выход ${exit.name} убран") {
+                        val target = servers.firstOrNull { PeerAddress.host(it.ip).equals(exit.host, ignoreCase = true) }
+                            ?: error("Добавьте выходной VPS в список серверов для отзыва доступа.")
+                        removeExit(context, entry, target, exit)
                     }
                 }) { Text("Убрать") }
             },

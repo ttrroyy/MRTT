@@ -39,6 +39,21 @@ class SubscriptionLinksTest {
     }
 
     @Test
+    fun damagedMrttEntriesRejectRefreshButForeignEntriesDoNot() = runBlocking {
+        val valid = link("connect?v=2&host=vpn.example&peer=56000&password=example")
+        val mixed = "vless://skip\n$valid"
+        val broken = listOf("$mixed\nmrtt://!", """["$valid",{"protocol":"mrtt","password":"missing-server"}]""")
+        for (body in broken) {
+            assertTrue(SubscriptionImport.fetch("https://example.com/subscription") { url ->
+                response(url, 200, body = body.toByteArray())
+            }.isFailure)
+        }
+        assertEquals(1, SubscriptionImport.fetch("https://example.com/subscription") { url ->
+            response(url, 200, body = mixed.toByteArray())
+        }.getOrThrow().profiles.size)
+    }
+
+    @Test
     fun profileVariantsHaveStableSeparateIdentities() {
         val first = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"yandex"}"""
         val second = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"google"}"""

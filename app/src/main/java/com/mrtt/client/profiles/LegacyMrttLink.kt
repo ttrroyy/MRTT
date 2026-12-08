@@ -95,9 +95,9 @@ internal object LegacyMrttLink {
             require(document.getInt("v") == 1)
             val entries = document.getJSONArray("links")
             require(entries.length() in 1..1000)
-            val profiles = (0 until entries.length()).mapNotNull { index ->
-                val item = entries.optJSONObject(index) ?: return@mapNotNull null
-                val profile = importProfile(item.optString("link")) ?: return@mapNotNull null
+            val profiles = (0 until entries.length()).map { index ->
+                val item = entries.getJSONObject(index)
+                val profile = requireNotNull(importProfile(item.optString("link")))
                 profile.copy(name = item.optString("name").take(100).ifBlank { profile.name })
             }
             require(profiles.isNotEmpty())

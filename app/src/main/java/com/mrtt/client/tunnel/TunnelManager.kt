@@ -705,7 +705,7 @@ object TunnelManager {
                 isConnecting.value = false
                 markRunning(true)
                 stats.value = "Ожидание данных..."
-                startLogReader()
+                startLogReader(params.profileId, binding)
                 startWatchdog(appContext, params)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -790,11 +790,12 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader() {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
             var rawSetupJob: Job? = null
+            var bindingUpdateJob: Job? = null
             val reader = observedProcess.inputStream.bufferedReader()
             var collectingRawConfig = false
             val rawConfigBuilder = StringBuilder()
@@ -911,11 +912,21 @@ object TunnelManager {
 
                     // Сервер сменил домен MDTT: запоминаем его в конфиге, ссылки раздавать заново не нужно.
                     if (lineTrim.startsWith("MRTT_DNS_DOMAIN|")) {
-                        val domain = lineTrim.substringAfter("MRTT_DNS_DOMAIN|").trim()
-                        val profileId = activeProfileId
+                        val transition = lineTrim.substringAfter("MRTT_DNS_DOMAIN|").split('|', limit = 2)
                         val ctx = lastContext?.get()
-                        if (ctx != null && profileId.isNotBlank()) scope.launch(Dispatchers.IO) {
-                            runCatching { TurnBindings(ctx).followDnsDomain(profileId, domain) }
+                        if (ctx != null && binding != null && profileId.isNotBlank() && transition.size == 2) {
+                            val (previous, domain) = transition
+                            val prior = bindingUpdateJob
+                            bindingUpdateJob = launch(Dispatchers.IO) {
+                                prior?.join()
+                                try {
+                                    TurnBindings(ctx).followDnsDomain(profileId, binding.withDnsDomain(previous), domain)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    updateLog("binding_domain_save", "Не удалось сохранить новый домен MDTT", 50, true)
+                                }
+                            }
                         }
                         return@forEachLine
                     }

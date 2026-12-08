@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -99,35 +98,31 @@ func authenticateProfileRequest(r *http.Request, action string) (string, string,
 	}
 	now := time.Now()
 	profileChallenges.Lock()
-	expires, exists := profileChallenges.items[nonce]
+	expires := profileChallenges.items[nonce]
+	delete(profileChallenges.items, nonce)
 	profileChallenges.Unlock()
-	if !exists || !expires.After(now) {
+	if !expires.After(now) {
 		return "", "", false
 	}
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
-	for password, entry := range db.Passwords {
-		candidateKeyID := profileKeyID(password)
-		if subtle.ConstantTimeCompare([]byte(candidateKeyID), []byte(keyID)) != 1 || isPasswordExpired(entry) || entry.IsDeactivated {
-			continue
+	if db.profileKeys == nil {
+		db.profileKeys = make(map[string]string, len(db.Passwords))
+		for password := range db.Passwords {
+			db.profileKeys[profileKeyID(password)] = password
 		}
-		mac := hmac.New(sha256.New, []byte(password))
-		mac.Write([]byte(action + "\n" + deviceID + "\n" + nonce))
-		if hmac.Equal(proof, mac.Sum(nil)) {
-			profileChallenges.Lock()
-			currentExpiry, stillExists := profileChallenges.items[nonce]
-			if stillExists && currentExpiry.After(time.Now()) {
-				delete(profileChallenges.items, nonce)
-			}
-			profileChallenges.Unlock()
-			if !stillExists || !currentExpiry.After(time.Now()) {
-				return "", "", false
-			}
-			return password, deviceID, true
-		}
+	}
+	password, found := db.profileKeys[keyID]
+	entry := db.Passwords[password]
+	if !found || isPasswordExpired(entry) || entry.IsDeactivated {
 		return "", "", false
 	}
-	return "", "", false
+	mac := hmac.New(sha256.New, []byte(password))
+	mac.Write([]byte(action + "\n" + deviceID + "\n" + nonce))
+	if !hmac.Equal(proof, mac.Sum(nil)) || !expires.After(time.Now()) {
+		return "", "", false
+	}
+	return password, deviceID, true
 }
 
 func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
