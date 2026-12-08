@@ -440,9 +440,7 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := localProxyRuntime.apply(db.LocalProxy.active()); err != nil {
-		db.LocalProxy.ActiveProfileID = ""
-		localProxyRuntime.apply(nil)
-		saveDB()
+		db.LocalProxy.ActiveProfileID = previous
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -92,7 +92,8 @@ func setupRawMSSClamping() {
 
 func blockRawHostInput(iface string) error {
 	if commandExists("iptables") {
-		rule := []string{"INPUT", "-i", iface, "-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "DROP"}
+		rule := []string{"INPUT", "-i", iface, "-m", "mark", "!", "--mark", localProxyMark + "/" + localProxyMark,
+			"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "DROP"}
 		if _, err := runCmd("iptables", append([]string{"-w", "-C"}, rule...)...); err == nil {
 			return nil
 		}
