@@ -345,7 +345,7 @@ func parseVKCallsTURNAddresses(resp map[string]interface{}) []string {
 			continue
 		}
 		log.Printf("[VKCalls] turn_server.urls[%d]=%s", i, s)
-		addrs = append(addrs, turnURLsToAddresses([]string{s})...)
+		addrs = append(addrs, normalizeTurnURLs([]string{s})...)
 	}
 	return addrs
 }

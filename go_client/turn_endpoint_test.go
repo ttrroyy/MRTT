@@ -11,14 +11,14 @@ import (
 	"github.com/pion/turn/v5"
 )
 
-func TestTurnURLsToAddresses(t *testing.T) {
-	got := turnURLsToAddresses([]string{
+func TestNormalizeTurnURLs(t *testing.T) {
+	got := normalizeTurnURLs([]string{
 		"turn:1.2.3.4:3478?transport=udp",
 		"turns:turn.example.com:443?transport=tcp",
 		"  ",
 		"5.6.7.8:3478",
 	})
-	want := []string{"1.2.3.4:3478", "turn.example.com:443", "5.6.7.8:3478"}
+	want := []string{"turn:1.2.3.4:3478?transport=udp", "turns:turn.example.com:443?transport=tcp", "5.6.7.8:3478"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -78,6 +78,16 @@ func TestSelectTurnTarget(t *testing.T) {
 			name: "-port overrides VK port",
 			tp:   TurnParams{Port: "1000"}, entries: vk, idx: 0,
 			want: turnTarget{Addr: "1.1.1.1:1000", Transport: "udp"},
+		},
+		{
+			name: "provider TCP and TLS",
+			tp:   TurnParams{Transport: "udp"}, entries: []string{"turns:turn.example.com?transport=tcp"},
+			want: turnTarget{Addr: "turn.example.com:5349", Transport: "tcp", TLS: true},
+		},
+		{
+			name: "provider explicit UDP",
+			tp:   TurnParams{Transport: "tcp"}, entries: []string{"turn:turn.example.com?transport=udp"},
+			want: turnTarget{Addr: "turn.example.com:3478", Transport: "udp"},
 		},
 		{
 			name: "own IPv6 host",

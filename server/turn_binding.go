@@ -260,7 +260,7 @@ func validBindingLease(lease bindingLease, grant bindingGrant) bool {
 		return false
 	}
 	for _, address := range lease.URLs {
-		if !strings.HasPrefix(address, "turn:") || len(address) > 512 {
+		if (!strings.HasPrefix(address, "turn:") && !strings.HasPrefix(address, "turns:")) || len(address) > 512 {
 			return false
 		}
 	}
