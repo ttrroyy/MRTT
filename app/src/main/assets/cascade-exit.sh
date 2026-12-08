@@ -69,6 +69,36 @@ device=${5:-}
 systemctl is-active --quiet mrtt || { echo "error: MRTT на этом сервере не запущен" >&2; exit 3; }
 test -c /dev/net/tun
 test -x "$staging/client" && test -s "$staging/password"
+unit_path=/etc/systemd/system/$unit
+backup=""
+previous_active=0
+previous_enabled=0
+committed=0
+if [[ -f $unit_path ]]; then
+    backup=$(mktemp -d /etc/.mrtt-exit-rollback.XXXXXXXX)
+    if systemctl is-active --quiet "$unit"; then previous_active=1; fi
+    if systemctl is-enabled --quiet "$unit"; then previous_enabled=1; fi
+    cp -a -- "$dir" "$backup/state"
+    cp -a -- "$unit_path" "$backup/unit"
+    trap '
+        status=$?
+        if (( !committed )); then
+            systemctl stop "$unit" || true
+            if cp -a --remove-destination -- "$backup/state/." "$dir/" &&
+               cp -a --remove-destination -- "$backup/unit" "$unit_path" &&
+               systemctl daemon-reload &&
+               { (( previous_enabled )) || systemctl disable "$unit"; } &&
+               { (( !previous_active )) || systemctl start "$unit"; }; then
+                echo "Предыдущая конфигурация выхода восстановлена" >&2
+            else
+                echo "Не удалось восстановить выход. Резервная копия: $backup" >&2
+                exit 1
+            fi
+        fi
+        rm -rf -- "$backup"
+        exit "$status"
+    ' EXIT
+fi
 
 # A free table per exit, kept across reinstalls of the same exit.
 table=$(table_of)
@@ -80,6 +110,7 @@ if [[ -z $table ]]; then
         if (( table > 2999 )); then echo "error: no free cascade routing table" >&2; exit 1; fi
     done
 fi
+if (( previous_active )); then systemctl stop "$unit"; fi
 install -d -m 0700 "$dir"
 mv -fT -- "$staging/client" "$dir/client"
 mv -fT -- "$staging/password" "$dir/password"
@@ -119,7 +150,7 @@ ip -4 route del default dev $iface metric 10 table $table 2>/dev/null || true
 DOWN
 chmod 0700 "$dir/pre" "$dir/up" "$dir/down"
 
-cat > "/etc/systemd/system/$unit" <<UNIT
+cat > "$unit_path" <<UNIT
 [Unit]
 Description=MRTT cascade exit $id ($peer)
 Wants=network-online.target
@@ -141,7 +172,7 @@ systemctl enable "$unit" >/dev/null 2>&1
 systemctl restart "$unit"
 echo "EXIT_TABLE $table"
 for _ in $(seq 1 25); do
-    if [[ $(state) == active ]]; then echo active; exit; fi
+    if [[ $(state) == active ]]; then committed=1; echo active; exit; fi
     sleep 1
 done
 echo blocked

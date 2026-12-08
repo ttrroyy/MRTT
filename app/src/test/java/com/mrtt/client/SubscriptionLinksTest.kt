@@ -39,6 +39,20 @@ class SubscriptionLinksTest {
     }
 
     @Test
+    fun profileVariantsHaveStableSeparateIdentities() {
+        val first = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"yandex"}"""
+        val second = """{"protocol":"mrtt","peer":"vpn.example:56000","password":"one","goDns":"google"}"""
+        fun ids(body: String) = SubscriptionImport.parsePayload(body)!!.profiles.map { it.subscriptionIdentity() }
+        val variants = ids("[$first,$second,$first]")
+        assertNotEquals(variants[0], variants[1])
+        assertEquals(variants[0], variants[2])
+        assertEquals(variants.take(2).reversed(), ids("[$second,$first]"))
+        val withId = first.replace("{", """{"id":"stable",""")
+        val updated = withId.replace("yandex", "google").replace("56000", "56003")
+        assertEquals(ids("[$withId]"), ids("[$updated]"))
+    }
+
+    @Test
     fun remoteSubscriptionIsFetchedAndUsesHeaderTitle() = runBlocking {
         val mrtt = link("connect?v=2&host=vpn.example&peer=56800&password=example")
         val body = Base64.getEncoder().encode("vless://skip\n$mrtt".toByteArray())

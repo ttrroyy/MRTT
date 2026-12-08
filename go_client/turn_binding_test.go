@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+func TestMDTTProfileRequiresTunnelBinary(t *testing.T) {
+	t.Setenv("MRTT_BINDING_DNS_DOMAIN", "mdtt.example.com")
+	t.Setenv("MRTT_BINDING_DNS_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("MRTT_DNS_TUNNEL_BIN", "")
+	if cfg, err := loadDNSTunnel(nil); cfg != nil || err == nil {
+		t.Fatalf("loadDNSTunnel = %v, %v; want a configuration error", cfg, err)
+	}
+}
+
 func TestBindingUsesPinnedCertificate(t *testing.T) {
 	grant := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

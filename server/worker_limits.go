@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
 
-// Worker limits for server bindings: each VK/MAX account has a ceiling, and
-// each config may have a lower one per provider. A config gets the smaller of
-// the two, both in the lease it receives and in the raw sessions it may open.
+// The RAW wire format identifies a profile by password. The lease advertises
+// the same ceiling as RAW admission, and every profile has its own counter.
 
 const maxBindingWorkers = 100
 
@@ -23,7 +24,10 @@ type workerLimits struct {
 	Defaults map[string]string         `json:"defaults"` // password ID -> service the config link selects
 }
 
-var workerLimitsFile string
+var (
+	workerLimitsFile   string
+	workerBindingsFile string
+)
 
 func (l workerLimits) limitFor(passwordID, provider, account string) int {
 	limit := maxBindingWorkers
@@ -32,6 +36,19 @@ func (l workerLimits) limitFor(passwordID, provider, account string) int {
 	}
 	if v := l.Configs[passwordID][provider]; v > 0 && v < limit {
 		limit = v
+	}
+	return limit
+}
+
+func (l workerLimits) profileLimit(passwordID string, grants iter.Seq[bindingGrant], now int64) int {
+	limit := maxBindingWorkers
+	for provider := range l.Configs[passwordID] {
+		limit = min(limit, l.limitFor(passwordID, provider, ""))
+	}
+	for grant := range grants {
+		if grant.PasswordID == passwordID && grant.ExpiresAt > now {
+			limit = min(limit, l.limitFor(passwordID, grant.Provider, grant.Account))
+		}
 	}
 	return limit
 }
@@ -157,27 +174,43 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 	return map[string]string{"status": "ok"}, nil
 }
 
-// The raw path does not see which provider carried a session, so it applies
-// the limit the config last received with a binding lease.
-type sessionLimit struct {
-	limit   int
-	expires time.Time
+var rawSessionLimits = struct {
+	sync.Mutex
+	path   string
+	info   os.FileInfo
+	grants map[string][]bindingGrant
+}{}
+
+func configuredWorkerGrants(path, passwordID string) ([]bindingGrant, error) {
+	if path == "" {
+		return nil, nil
+	}
+	rawSessionLimits.Lock()
+	defer rawSessionLimits.Unlock()
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if path != rawSessionLimits.path || rawSessionLimits.info == nil ||
+		!os.SameFile(info, rawSessionLimits.info) || info.Size() != rawSessionLimits.info.Size() ||
+		!info.ModTime().Equal(rawSessionLimits.info.ModTime()) {
+		registry, err := readBindingRegistry(path)
+		if err != nil {
+			return nil, err
+		}
+		grants := make(map[string][]bindingGrant)
+		for _, grant := range registry.Grants {
+			grants[grant.PasswordID] = append(grants[grant.PasswordID], grant)
+		}
+		rawSessionLimits.path, rawSessionLimits.info, rawSessionLimits.grants = path, info, grants
+	}
+	return rawSessionLimits.grants[passwordID], nil
 }
 
 var (
 	sessionLimitsMu sync.Mutex
-	sessionLimits   = map[string]sessionLimit{} // password ID -> limit from the last lease
-	rawSessionCount = map[string]int{}          // password ID -> open raw sessions
+	rawSessionCount = map[string]int{} // password ID -> open raw sessions
 )
-
-func rememberLeaseLimit(passwordID string, limit int) {
-	if passwordID == "" {
-		return
-	}
-	sessionLimitsMu.Lock()
-	sessionLimits[passwordID] = sessionLimit{limit, time.Now().Add(30 * time.Minute)}
-	sessionLimitsMu.Unlock()
-}
 
 // acquireRawSession counts a raw session for the config; false means the
 // config already has as many sessions as its server binding allows.
@@ -186,22 +219,16 @@ func acquireRawSession(passwordID string) (func(), bool) {
 	if err != nil {
 		return nil, false
 	}
-	configLimit := maxBindingWorkers
-	for _, limit := range limits.Configs[passwordID] {
-		if limit > 0 && limit < configLimit {
-			configLimit = limit
+	var grants []bindingGrant
+	if len(limits.Accounts) != 0 {
+		grants, err = configuredWorkerGrants(workerBindingsFile, passwordID)
+		if err != nil {
+			return nil, false
 		}
 	}
+	configLimit := limits.profileLimit(passwordID, slices.Values(grants), time.Now().Unix())
 	sessionLimitsMu.Lock()
 	defer sessionLimitsMu.Unlock()
-	entry, limited := sessionLimits[passwordID]
-	if limited && time.Now().After(entry.expires) {
-		delete(sessionLimits, passwordID)
-		limited = false
-	}
-	if limited && entry.limit > 0 {
-		configLimit = min(configLimit, entry.limit)
-	}
 	if rawSessionCount[passwordID] >= configLimit {
 		return nil, false
 	}

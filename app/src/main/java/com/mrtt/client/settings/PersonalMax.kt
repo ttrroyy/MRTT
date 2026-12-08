@@ -76,7 +76,7 @@ internal class PersonalMax(context: Context) {
                     is JSONArray -> (0 until value.length()).map { value.optString(it) }
                     is String -> listOf(value)
                     else -> listOf(turn.optString("url"))
-                }.filter { it.startsWith("turn:") }.take(8)
+                }.map(String::trim).filter { it.startsWith("turn:") || it.startsWith("turns:") }.take(8)
                 VkTurnCreds(user, password, urls).takeIf { user.isNotBlank() && password.isNotBlank() && urls.isNotEmpty() }
             }) { "MAX не выдал TURN" }
             if (account.optString("conversation_id") != conversation) save(account.put("conversation_id", conversation))

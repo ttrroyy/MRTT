@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +18,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
+import org.json.JSONArray
 
 data class ConnectionProfile(
     val id: String,
@@ -42,7 +46,19 @@ data class ConnectionProfile(
     val goDns: String? = null,
     /** DNS-серверы MDTT в этом профиле (operator, yandex, google, cloudflare, custom:IP,…); пусто — как в настройках. */
     val mdttDns: String? = null,
+    @Transient internal val subscriptionItemId: String? = null,
 )
+
+internal fun ConnectionProfile.subscriptionIdentity(): String {
+    val parts = if (subscriptionItemId != null) {
+        listOf("id", subscriptionItemId)
+    } else {
+        listOf("connection", peer, password, vkHashes, workersPerHash, listenPort, useGlobalHashes,
+            serverAccess, importedBinding.orEmpty(), goDns.orEmpty(), mdttDns.orEmpty())
+    }
+    val digest = MessageDigest.getInstance("SHA-256").digest(JSONArray(parts).toString().toByteArray(Charsets.UTF_8))
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+}
 
 data class ProfileGroup(
     val id: String,
@@ -85,6 +101,7 @@ class ProfilesStore(context: Context) {
         private fun goDnsKey(id: String) = stringPreferencesKey("profile_go_dns_$id")
         private fun mdttDnsKey(id: String) = stringPreferencesKey("profile_mdtt_dns_$id")
         private fun bindingKey(id: String) = stringPreferencesKey("profile_turn_binding_enc_$id")
+        private fun subItemIdentityKey(id: String) = stringPreferencesKey("profile_subscription_identity_$id")
 
         private const val GROUPS_IDS_KEY = "groups_ids"
         private fun groupsIdsKey() = stringPreferencesKey(GROUPS_IDS_KEY)
@@ -112,24 +129,7 @@ class ProfilesStore(context: Context) {
             val idsRaw = prefs[idsKey()] ?: ""
             if (idsRaw.isBlank()) return@map emptyList()
             val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            val list = mutableListOf<ConnectionProfile>()
-            for (id in ids) {
-                val name = prefs[nameKey(id)] ?: ""
-                val peer = prefs[peerKey(id)] ?: ""
-                val hashes = prefs[hashesKey(id)] ?: ""
-                val workers = prefs[workersKey(id)] ?: 9
-                val port = prefs[portKey(id)] ?: 9000
-                val enc = prefs[passKey(id)] ?: ""
-                val pass = secureStore.decrypt(enc) ?: ""
-                val traffic = prefs[trafficKey(id)] ?: 0.0
-                val groupId = prefs[groupIdKey(id)] ?: ""
-                val useGlobal = prefs[useGlobalHashesKey(id)] ?: true
-                val diagKey = secureStore.decrypt(prefs[diagKeyKey(id)] ?: "") ?: ""
-                val access = secureStore.decrypt(prefs[serverAccessKey(id)] ?: "") ?: ""
-                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey, access,
-                    goDns = prefs[goDnsKey(id)] ?: "", mdttDns = prefs[mdttDnsKey(id)] ?: ""))
-            }
-            list
+            ids.mapNotNull { readProfile(prefs, it) }
         }
         .distinctUntilChanged()
         .flowOn(Dispatchers.IO)
@@ -304,20 +304,31 @@ class ProfilesStore(context: Context) {
                     prefs[subGroupIdKey(sub.id)].orEmpty() == expected.groupId &&
                     (prefs[subLastSyncKey(sub.id)] ?: 0L) == expected.lastSyncAt) { "Подписка изменилась во время обновления" }
             }
-            val remaining = (prefs[idsKey()] ?: "").split(',')
-                .filter { prefs[groupIdKey(it)] == sub.groupId }.toMutableList()
-            val previousByIdentity = remaining.associateBy {
-                prefs[peerKey(it)] to secureStore.decrypt(prefs[passKey(it)].orEmpty()).orEmpty()
+            val stored = (prefs[idsKey()] ?: "").split(',')
+                .filter { prefs[groupIdKey(it)] == sub.groupId }.mapNotNull { readProfile(prefs, it) }
+            val remaining = stored.mapTo(mutableSetOf()) { it.id }
+            val savedIdentities = stored.associate { it.id to secureStore.decrypt(prefs[subItemIdentityKey(it.id)].orEmpty()) }
+            val previousByIdentity = stored.associateBy {
+                savedIdentities[it.id] ?: it.copy(
+                    importedBinding = secureStore.decrypt(prefs[bindingKey(it.id)].orEmpty())
+                ).subscriptionIdentity()
             }
-            for (profile in incoming.distinctBy { it.peer to it.password }) {
-                val previous = previousByIdentity[profile.peer to profile.password]
-                remaining.remove(previous)
+            val variants = incoming.map { it.subscriptionIdentity() to it }.distinctBy { it.first }
+            val matched = variants.mapNotNullTo(mutableSetOf()) { previousByIdentity[it.first]?.id }
+            // Migrate old subscriptions after reserving exact matches, regardless of feed order.
+            val legacyByEndpoint = stored.filter { it.id !in matched && savedIdentities[it.id] == null }
+                .groupBy { it.peer to it.password }.mapValues { ArrayDeque(it.value) }
+            for ((identity, profile) in variants) {
+                val previous = previousByIdentity[identity]?.id
+                    ?: legacyByEndpoint[profile.peer to profile.password]?.removeFirstOrNull()?.id
+                if (previous != null) remaining.remove(previous)
                 val updated = profile.copy(
                     id = previous ?: UUID.randomUUID().toString(),
                     groupId = sub.groupId,
                     trafficMb = previous?.let { prefs[trafficKey(it)] } ?: profile.trafficMb
                 )
                 writeProfile(prefs, updated)
+                prefs[subItemIdentityKey(updated.id)] = secureStore.encrypt(identity)
                 synced += updated
             }
             remaining.forEach { removeProfile(prefs, it) }
@@ -490,6 +501,7 @@ class ProfilesStore(context: Context) {
         prefs.remove(goDnsKey(id))
         prefs.remove(mdttDnsKey(id))
         prefs.remove(bindingKey(id))
+        prefs.remove(subItemIdentityKey(id))
     }
 
     suspend fun findGroupByName(name: String): ProfileGroup? {
@@ -547,8 +559,9 @@ class ProfilesStore(context: Context) {
         return p
     }
 
-    suspend fun getProfileOnce(id: String): ConnectionProfile? {
-        val prefs = dataStore.data.first()
+    suspend fun getProfileOnce(id: String): ConnectionProfile? = readProfile(dataStore.data.first(), id)
+
+    private fun readProfile(prefs: Preferences, id: String): ConnectionProfile? {
         val name = prefs[nameKey(id)] ?: return null
         val peer = prefs[peerKey(id)] ?: ""
         val hashes = prefs[hashesKey(id)] ?: ""

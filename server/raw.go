@@ -537,7 +537,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	defer untrackCredential()
 
 	address, _ := netip.ParseAddr(assignedIP)
-	isolate := !noNAT && !allowPrivateRaw && password != ownerPassword
+	isolate := !allowPrivateRaw && password != ownerPassword
 	owner := wrapKeyID(password)
 	if exitsFile != "" {
 		exitSyncMu.RLock()

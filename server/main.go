@@ -164,6 +164,7 @@ func main() {
 		if _, err := readBindingRegistry(*bindings); err != nil {
 			log.Fatalf("[TURN] %v", err)
 		}
+		workerBindingsFile = *bindings
 	}
 	explicitConfigDir := false
 	flag.Visit(func(f *flag.Flag) {
@@ -322,11 +323,7 @@ func main() {
 	}()
 
 	go statsLoop(ctx, *configDir)
-	expiryInterval := time.Hour
-	if *desired != "" {
-		expiryInterval = time.Minute
-	}
-	go expiredPasswordJanitor(ctx, expiryInterval)
+	go expiredPasswordJanitor(ctx, time.Minute)
 
 	if !*noWeb {
 		if *legacyProfileHTTP {
@@ -468,9 +465,7 @@ func main() {
 				wg.Add(1)
 				go func(pc net.PacketConn, addr net.Addr) {
 					defer wg.Done()
-					c := &directConn{pc: pc, addr: addr}
-					defer c.Close()
-					handleConnRaw(ctx, c, router)
+					nativeConnection(ctx, pc, addr, tls.Certificate{}, router)
 				}(pc, remoteAddr)
 			}
 		}()

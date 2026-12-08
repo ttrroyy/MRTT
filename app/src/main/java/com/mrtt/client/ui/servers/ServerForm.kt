@@ -67,7 +67,6 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
         }
     }
     val ports = listOf(form.sshPort, udp, tcp, raw).map { it.toIntOrNull() ?: 0 }
-    // Сервер слушает порт MRTT и по UDP, и по TCP, поэтому TCP-порт API должен отличаться от обоих.
     val portsClash = serverPortsClash(ports)
     val valid = form.ip.isNotBlank() && form.sshLogin.isNotBlank() &&
         ports.all { it in 1..65535 } && !portsClash &&
@@ -104,7 +103,7 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                 }
                 ServerField(raw, { raw = it.filter(Char::isDigit).take(5) }, "UDP-порт raw-режима")
                 if (portsClash && ports.all { it in 1..65535 }) {
-                    Text("Порты SSH, MRTT, API и raw-режима должны быть разными.", style = MaterialTheme.typography.bodySmall,
+                    Text("Порты SSH и API должны различаться, как и UDP-порты MRTT и raw-режима.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error)
                 }
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -235,8 +234,7 @@ internal fun dnsTunnelHint(domain: String, ip: String): String {
     return "У регистратора добавьте две записи:\nA  $nsHost → $address\nNS $domain → $nsHost\nMDTT поставится при установке MRTT."
 }
 
-/** SSH, MRTT, API and raw ports: MRTT listens on UDP and TCP, so only the raw UDP port may equal SSH or API. */
 internal fun serverPortsClash(ports: List<Int>): Boolean {
     val (ssh, mrtt, api, raw) = ports
-    return api == mrtt || api == ssh || mrtt == ssh || raw == mrtt
+    return api == ssh || raw == mrtt
 }

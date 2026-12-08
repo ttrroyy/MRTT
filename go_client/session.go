@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -52,6 +53,8 @@ type obfsDirectConn struct {
 	cfg        *ObfsConfig
 	writeState *ObfsState
 	replay     replayWindow
+	sessionIn  cipher.AEAD
+	sessionOut cipher.AEAD
 }
 
 var errDTLSHandshake = errors.New("DTLS handshake failed")
@@ -66,7 +69,13 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if !obfsIsRTPPacket(wire[:n]) {
 			continue
 		}
-		m, unwrapErr := obfsUnwrapPacket(c.wrapKey, wire[:n], b)
+		var m int
+		var unwrapErr error
+		if c.sessionIn == nil {
+			m, unwrapErr = obfsUnwrapPacket(c.wrapKey, wire[:n], b)
+		} else {
+			m, unwrapErr = openObfsPacket(c.sessionIn, wire[:n], b)
+		}
 		if unwrapErr != nil {
 			continue
 		}
@@ -78,7 +87,13 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 }
 
 func (c *obfsDirectConn) Write(b []byte) (int, error) {
-	wrapped, err := obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
+	var wrapped []byte
+	var err error
+	if c.sessionOut == nil {
+		wrapped, err = obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
+	} else {
+		wrapped, err = sealObfsPacket(c.sessionOut, b, c.cfg, c.writeState)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -188,6 +203,11 @@ func RunSession(
 		return false, fmt.Errorf("TURN клиент: %w", err)
 	}
 	defer tc.Close()
+	stopAllocation := context.AfterFunc(ctx, func() {
+		turnConnCloser.Close()
+		tc.Close()
+	})
+	defer stopAllocation()
 
 	if err = tc.Listen(); err != nil {
 		return false, fmt.Errorf("TURN Listen: %w", err)
@@ -210,6 +230,13 @@ func RunSession(
 	}
 
 	relay, err := tc.Allocate()
+	stopAllocation()
+	if ctx.Err() != nil {
+		if relay != nil {
+			relay.Close()
+		}
+		return false, ctx.Err()
+	}
 	if err != nil {
 		if isAuthError(err) {
 			handleAuthError(creds.CacheStreamID)
@@ -262,13 +289,17 @@ func RunSession(
 		if obfsErr != nil {
 			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
-		activeConn = &obfsDirectConn{
+		wrapped := &obfsDirectConn{
 			relay:      relay,
 			peer:       peer,
 			wrapKey:    tp.WrapKey,
 			cfg:        obfsCfg,
 			writeState: obfsWriteState,
 		}
+		if err := wrapped.handshakeFreshWrap(sessCtx); err != nil {
+			return false, fmt.Errorf("WRAP: %w", err)
+		}
+		activeConn = wrapped
 		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
 	} else {
 		// ─── Классический режим: DTLS поверх RTP-obfs (обратная совместимость) ───
@@ -794,6 +825,9 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 			return 0, err
 		}
 		conn := &obfsDirectConn{relay: relay, peer: peer, wrapKey: tp.WrapKey, cfg: cfg, writeState: state}
+		if err := conn.handshakeFreshWrap(ctx); err != nil {
+			return 0, err
+		}
 		if err := pingNative(conn); err != nil {
 			return 0, err
 		}

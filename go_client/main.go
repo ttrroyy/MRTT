@@ -165,7 +165,7 @@ func main() {
 		}
 	}()
 
-	host := flag.String("turn", "", "свои TURN-адреса вместо адресов VK: IP или IP:порт через запятую")
+	host := flag.String("turn", "", "свои TURN-адреса через запятую: IP, IP:порт или TLS-имя@IP:порт")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
 	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")

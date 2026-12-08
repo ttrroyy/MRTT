@@ -9,9 +9,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.io.File
 import java.io.FileOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import android.content.Context
 import android.content.Intent
@@ -29,6 +30,7 @@ private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/rep
 private const val GITHUB_TAGS_URL = "https://api.github.com/repos/ttrroyy/MRTT/tags?per_page=100"
 private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/ttrroyy/MRTT/tree/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
+private const val MAX_UPDATE_BYTES = 128L * 1024L * 1024L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 
 @Volatile
@@ -384,20 +386,19 @@ sealed class DownloadState {
 fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): Flow<DownloadState> = flow {
     emit(DownloadState.Downloading(0f))
     var conn: HttpURLConnection? = null
+    var partial: File? = null
     try {
         val updatesDir = File(context.cacheDir, "updates")
-        if (!updatesDir.exists()) updatesDir.mkdirs()
-        
-        // Clean up old updates
-        updatesDir.listFiles()?.forEach { it.delete() }
-        
-        val apkFile = File(updatesDir, "MRTT_$versionTag.apk")
+        check(updatesDir.isDirectory || updatesDir.mkdirs()) { "Не удалось создать каталог обновлений" }
+        val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
+        val apkFile = File(updatesDir, "MRTT_$safeTag.apk")
         
         conn = URL(downloadUrl).openConnection() as HttpURLConnection
         conn.requestMethod = "GET"
         conn.connectTimeout = 15_000
         conn.readTimeout = 15_000
         conn.setRequestProperty("User-Agent", "MRTTAndroid/${BuildConfig.VERSION_NAME}")
+        conn.setRequestProperty("Accept-Encoding", "identity")
         conn.instanceFollowRedirects = true
         
         val responseCode = conn.responseCode
@@ -406,26 +407,23 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
             return@flow
         }
         
-        val totalBytes = conn.contentLength.toLong()
-        val inputStream = conn.inputStream
-        val outputStream = FileOutputStream(apkFile)
-        
+        val totalBytes = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+        check(totalBytes <= MAX_UPDATE_BYTES) { "Файл обновления слишком большой" }
+        val temporary = File.createTempFile("MRTT_", ".apk.part", updatesDir)
+        partial = temporary
         val buffer = ByteArray(8192)
-        var bytesRead: Int
         var downloadedBytes = 0L
         var lastEmitTime = 0L
-        
-        inputStream.use { input ->
-            outputStream.use { output ->
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    if (!currentCoroutineContext().isActive) {
-                        apkFile.delete()
-                        emit(DownloadState.Error("Cancelled"))
-                        return@flow
-                    }
-                    output.write(buffer, 0, bytesRead)
+        conn.inputStream.use { input ->
+            FileOutputStream(temporary).use { output ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val bytesRead = input.read(buffer)
+                    if (bytesRead < 0) break
                     downloadedBytes += bytesRead
-                    
+                    check(downloadedBytes <= MAX_UPDATE_BYTES) { "Файл обновления слишком большой" }
+                    check(totalBytes < 0 || downloadedBytes <= totalBytes) { "Размер файла обновления не совпадает с заявленным" }
+                    output.write(buffer, 0, bytesRead)
                     val now = System.currentTimeMillis()
                     if (totalBytes > 0 && now - lastEmitTime > 100) {
                         lastEmitTime = now
@@ -434,12 +432,18 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
                 }
             }
         }
-        
+        currentCoroutineContext().ensureActive()
+        check(downloadedBytes > 0 && (totalBytes < 0 || totalBytes == downloadedBytes)) { "Файл обновления скачан не полностью" }
+        check(temporary.renameTo(apkFile)) { "Не удалось сохранить файл обновления" }
+        updatesDir.listFiles()?.filter { it != apkFile && it.extension == "apk" }?.forEach { it.delete() }
         emit(DownloadState.Finished(apkFile))
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         emit(DownloadState.Error(e.message ?: "Unknown error"))
     } finally {
         conn?.disconnect()
+        partial?.delete()
     }
 }
 

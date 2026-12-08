@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
 	"testing"
@@ -10,6 +11,38 @@ import (
 	"github.com/pion/transport/v4/stdnet"
 	"github.com/pion/turn/v5"
 )
+
+func TestRunSessionCancelsAnInFlightAllocation(t *testing.T) {
+	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunSession(ctx, &TurnParams{}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000},
+			nil, "", false, nil, 1, 0, &Credentials{User: "test", Pass: "test", TurnURLs: []string{server.LocalAddr().String()}},
+			"test-device", "test-password", NewStats(), nil)
+		done <- err
+	}()
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.ReadFrom(make([]byte, 1500)); err != nil {
+		t.Fatalf("no allocation request: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("allocation returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled allocation did not release the session")
+	}
+}
 
 func TestNormalizeTurnURLs(t *testing.T) {
 	got := normalizeTurnURLs([]string{
@@ -83,6 +116,12 @@ func TestSelectTurnTarget(t *testing.T) {
 			name: "provider TCP and TLS",
 			tp:   TurnParams{Transport: "udp"}, entries: []string{"turns:turn.example.com?transport=tcp"},
 			want: turnTarget{Addr: "turn.example.com:5349", Transport: "tcp", TLS: true},
+		},
+		{
+			name:    "provider TLS with a pinned address",
+			tp:      TurnParams{Hosts: []string{"turn.example.com@192.0.2.1:443"}},
+			entries: []string{"turns:turn.example.com"},
+			want:    turnTarget{Addr: "192.0.2.1:443", Transport: "tcp", TLS: true, TLSName: "turn.example.com"},
 		},
 		{
 			name: "provider explicit UDP",

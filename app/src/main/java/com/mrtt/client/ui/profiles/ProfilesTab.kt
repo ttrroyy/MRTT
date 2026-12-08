@@ -62,6 +62,7 @@ import javax.crypto.spec.SecretKeySpec
 import com.mrtt.client.SettingsStore
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import java.util.zip.ZipInputStream
@@ -164,7 +165,7 @@ fun ProfilesTab(
     fun pingProfile(profile: ConnectionProfile) {
         if (pingingState[profile.id] == true) return
         pingingState[profile.id] = true
-        pingJobs[profile.id] = scope.launch {
+        pingJobs[profile.id] = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 // Resolve effective hashes: use global if profile says so
                 val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
@@ -199,8 +200,6 @@ fun ProfilesTab(
 
     fun cancelPings() {
         pingJobs.values.toList().forEach { it.cancel() }
-        pingJobs.clear()
-        profiles.forEach { pingingState[it.id] = false }
     }
 
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->

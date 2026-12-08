@@ -265,6 +265,7 @@ func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan 
 				response = s.safeHandlePacket(packet)
 			}
 			if len(response) != 0 {
+				response = DnsParser.LimitUDPResponse(packet, response)
 				writeConn := conn
 				if req.conn != nil {
 					writeConn = req.conn

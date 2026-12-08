@@ -41,7 +41,7 @@ type dnsTunnel struct {
 }
 
 // loadDNSTunnel reads the tunnel from the binding environment; nil when the
-// config has none or the app did not ship the client.
+// config has none.
 func loadDNSTunnel(resolvers []string) (*dnsTunnel, error) {
 	domain := strings.ToLower(strings.TrimSpace(os.Getenv("MRTT_BINDING_DNS_DOMAIN")))
 	key := os.Getenv("MRTT_BINDING_DNS_KEY")
@@ -54,7 +54,7 @@ func loadDNSTunnel(resolvers []string) (*dnsTunnel, error) {
 		return nil, errors.New("неверные параметры MDTT в профиле")
 	}
 	if binary == "" {
-		return nil, nil
+		return nil, errors.New("профиль требует MDTT, но не указан путь к клиенту MRTT_DNS_TUNNEL_BIN")
 	}
 	// The app passes the resolvers chosen in Transport; otherwise the network's own.
 	if chosen := os.Getenv("MRTT_DNS_TUNNEL_RESOLVERS"); chosen != "" {

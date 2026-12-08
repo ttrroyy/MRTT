@@ -67,6 +67,41 @@ test -c /dev/net/tun
 test -s "$staging/password"
 test -x "$staging/client"
 test -x "$staging/route"
+backup=""
+previous_active=0
+previous_enabled=0
+committed=0
+if [[ -f $unit ]]; then
+    backup=$(mktemp -d /etc/.mrtt-cascade-rollback.XXXXXXXX)
+    if systemctl is-active --quiet "$service"; then previous_active=1; fi
+    if systemctl is-enabled --quiet "$service"; then previous_enabled=1; fi
+    cp -a -- "$dir" "$backup/state"
+    cp -a -- "$unit" "$backup/unit"
+    if [[ -f $dropin ]]; then cp -a -- "$dropin" "$backup/dropin"; fi
+    trap '
+        status=$?
+        if (( !committed )); then
+            systemctl stop "$service" || true
+            if cp -a --remove-destination -- "$backup/state/." "$dir/" &&
+               cp -a --remove-destination -- "$backup/unit" "$unit" &&
+               { if [[ -f $backup/dropin ]]; then
+                     cp -a --remove-destination -- "$backup/dropin" "$dropin"
+                 else
+                     rm -f -- "$dropin"
+                 fi; } &&
+               systemctl daemon-reload &&
+               { (( previous_enabled )) || systemctl disable "$service"; } &&
+               { (( !previous_active )) || systemctl start "$service"; }; then
+                echo "Предыдущая конфигурация каскада восстановлена" >&2
+            else
+                echo "Не удалось восстановить каскад. Резервная копия: $backup" >&2
+                exit 1
+            fi
+        fi
+        rm -rf -- "$backup"
+        exit "$status"
+    ' EXIT
+fi
 if [[ ! -f $unit ]]; then
     test -z "$(ip -4 rule show pref 10560)"
     test -z "$(ip -4 route show table 56010 2>/dev/null || true)"
@@ -80,6 +115,7 @@ if [[ -f $dropin && -x $dir/route ]]; then
     fi
 fi
 
+if (( previous_active )); then systemctl stop "$service"; fi
 install -d -m 0700 "$dir"
 for file in client route password; do
     mv -T -- "$staging/$file" "$dir/$file"
@@ -119,6 +155,7 @@ systemctl restart "$service"
 for _ in {1..25}; do
     if systemctl is-active --quiet "$service" &&
        ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
+        committed=1
         echo active
         exit
     fi

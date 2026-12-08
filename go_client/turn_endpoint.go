@@ -78,6 +78,7 @@ type turnTarget struct {
 	Addr      string // host:port для dial и для turn.ClientConfig
 	Transport string
 	TLS       bool
+	TLSName   string // optional override of the name checked against the certificate
 }
 
 // selectTurnTarget выбирает TURN-адрес для сессии idx: адреса VK по кругу.
@@ -121,8 +122,17 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 	if tp.Port != "" {
 		port = tp.Port
 	}
+	var tlsName string
 	if len(tp.Hosts) > 0 {
-		h, p, err := splitHostPortDefault(tp.Hosts[idx%len(tp.Hosts)], "")
+		override := tp.Hosts[idx%len(tp.Hosts)]
+		if name, address, ok := strings.Cut(override, "@"); ok {
+			// A numeric dial address can still use the provider's DNS identity.
+			if !secure || name == "" || strings.ContainsAny(name, ":/\\@[]") || strings.Contains(address, "@") {
+				return turnTarget{}, fmt.Errorf("ожидается TLS-имя@адрес для TURN через TLS")
+			}
+			tlsName, override = name, address
+		}
+		h, p, err := splitHostPortDefault(override, "")
 		if err != nil {
 			return turnTarget{}, fmt.Errorf("свой TURN-адрес: %w", err)
 		}
@@ -135,6 +145,7 @@ func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, er
 		Addr:      net.JoinHostPort(host, port),
 		Transport: transport,
 		TLS:       secure,
+		TLSName:   tlsName,
 	}, nil
 }
 
@@ -157,7 +168,7 @@ func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer,
 		var c net.Conn
 		var err error
 		if t.TLS {
-			tlsDialer := tls.Dialer{NetDialer: &d, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
+			tlsDialer := tls.Dialer{NetDialer: &d, Config: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.TLSName}}
 			c, err = tlsDialer.DialContext(ctx, "tcp", t.Addr)
 		} else {
 			c, err = d.DialContext(ctx, "tcp", t.Addr)

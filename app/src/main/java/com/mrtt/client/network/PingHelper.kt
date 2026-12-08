@@ -5,6 +5,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -18,12 +20,16 @@ object PingHelper {
     val pingResults = androidx.compose.runtime.mutableStateMapOf<String, Long>()
     val pingingState = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
     private val vkPingMutex = kotlinx.coroutines.sync.Mutex()
+    private val pingSlots = Semaphore(3)
 
     /**
      * Executes a ping command via the proxy-turn-vk Go binary in -ping-only mode.
      * Returns the latency in milliseconds, or -1 if it fails or times out.
      */
-    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile, provider: String? = null): Long = withContext(Dispatchers.IO) {
+    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile, provider: String? = null): Long =
+        pingSlots.withPermit { runPing(context, profile, provider) }
+
+    private suspend fun runPing(context: android.content.Context, profile: ConnectionProfile, provider: String?): Long = withContext(Dispatchers.IO) {
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         var process: Process? = null
         var credsFile: java.io.File? = null

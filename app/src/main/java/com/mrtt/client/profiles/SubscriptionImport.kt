@@ -157,7 +157,12 @@ object SubscriptionImport {
                         mrttLinks(item.optString(key))
                     }
                     if (link != null) {
-                        list.addAll(link.profiles)
+                        val id = item.subscriptionItemId()
+                        if (id != null && link.profiles.size == 1) {
+                            list.add(link.profiles.single().copy(subscriptionItemId = id))
+                        } else {
+                            list.addAll(link.profiles)
+                        }
                     } else {
                         val protocol = item.optString("protocol").ifBlank { item.optString("type") }
                         if (protocol.equals("mrtt", ignoreCase = true) ||
@@ -191,7 +196,16 @@ object SubscriptionImport {
             trafficMb = traffic.coerceAtLeast(0.0),
             groupId = "",
             useGlobalHashes = hashes.isBlank(),
-            diagKey = jsonObj.optString("diagKey", jsonObj.optString("dk", "")).trim()
+            diagKey = jsonObj.optString("diagKey", jsonObj.optString("dk", "")).trim(),
+            goDns = jsonObj.opt("goDns") as? String,
+            mdttDns = jsonObj.opt("mdttDns") as? String,
+            subscriptionItemId = jsonObj.subscriptionItemId()
         )
+    }
+
+    private fun JSONObject.subscriptionItemId(): String? = when (val id = opt("id")) {
+        is String -> id.takeIf(String::isNotBlank)
+        is Number -> id.toString()
+        else -> null
     }
 }

@@ -589,6 +589,10 @@ func saveDB() error {
 }
 
 func saveDatabase(database *Database) error {
+	return saveDatabaseWithDirSync(database, (*os.File).Sync)
+}
+
+func saveDatabaseWithDirSync(database *Database, syncDir func(*os.File) error) error {
 	data, err := json.MarshalIndent(database, "", "  ")
 	if err != nil {
 		log.Printf("[DB] Ошибка сериализации: %v", err)
@@ -611,21 +615,25 @@ func saveDatabase(database *Database) error {
 	if err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		err = os.Rename(tmpName, dbFile)
-	}
-	if err == nil {
-		if dir, openErr := os.Open(filepath.Dir(dbFile)); openErr == nil {
-			err = dir.Sync()
-			dir.Close()
-		} else {
-			err = openErr
-		}
-	}
 	if err != nil {
 		log.Printf("[DB] Ошибка атомарного сохранения: %v", err)
+		return err
 	}
-	return err
+	dir, err := os.Open(filepath.Dir(dbFile))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := os.Rename(tmpName, dbFile); err != nil {
+		log.Printf("[DB] Ошибка атомарного сохранения: %v", err)
+		return err
+	}
+	// The new file is already visible. A sync failure affects crash durability;
+	// rolling back only the caller's in-memory state would undo the commit there.
+	if err := syncDir(dir); err != nil {
+		log.Printf("[DB] База обновлена, но синхронизация каталога не удалась: %v", err)
+	}
+	return nil
 }
 
 func isPasswordExpired(entry *PasswordEntry) bool {
@@ -635,7 +643,7 @@ func isPasswordExpired(entry *PasswordEntry) bool {
 	if entry.ExpiresAt == 0 {
 		return false // бессрочный
 	}
-	return time.Now().Unix() > entry.ExpiresAt
+	return time.Now().Unix() >= entry.ExpiresAt
 }
 
 var rawSubnet = netip.MustParsePrefix(rawServerCIDR).Masked()

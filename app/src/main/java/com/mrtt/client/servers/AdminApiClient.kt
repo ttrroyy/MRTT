@@ -70,6 +70,7 @@ object AdminApiClient {
 
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                     val certificate = chain?.firstOrNull() ?: throw CertificateException("Server certificate is missing")
+                    certificate.checkValidity()
                     val actual = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
                     if (!MessageDigest.isEqual(expected, actual)) {
                         throw CertificateException("Server certificate does not match saved fingerprint")

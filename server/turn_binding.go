@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -190,9 +191,16 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		limits, _ := readWorkerLimits(workerLimitsFile)
-		lease.Workers = limits.limitFor(grant.PasswordID, grant.Provider, grant.Account)
-		rememberLeaseLimit(grant.PasswordID, lease.Workers)
+		limits, err := readWorkerLimits(workerLimitsFile)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if grant.PasswordID == "" {
+			lease.Workers = limits.limitFor("", grant.Provider, grant.Account)
+		} else {
+			lease.Workers = limits.profileLimit(grant.PasswordID, maps.Values(current.Grants), time.Now().Unix())
+		}
 		lease.DNSDomain = currentMDTTDomain()
 		writeAdminJSON(w, http.StatusOK, lease)
 	}

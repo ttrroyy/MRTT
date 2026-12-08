@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkerLimitTakesTheSmallerOfAccountAndConfig(t *testing.T) {
@@ -39,24 +40,55 @@ func TestWorkerLimitTakesTheSmallerOfAccountAndConfig(t *testing.T) {
 	}
 }
 
-func TestRawSessionsStopAtTheLeaseLimit(t *testing.T) {
+func TestRawSessionsUseThePersistedProfileLimit(t *testing.T) {
+	oldLimits, oldBindings := workerLimitsFile, workerBindingsFile
+	t.Cleanup(func() { workerLimitsFile, workerBindingsFile = oldLimits, oldBindings })
+	dir := t.TempDir()
+	workerLimitsFile = filepath.Join(dir, "worker-limits.json")
+	workerBindingsFile = filepath.Join(dir, "turn-bindings.json")
 	id := wrapKeyID("limited-config")
-	rememberLeaseLimit(id, 2)
+	parallelID := wrapKeyID("second-config-same-account")
+	expires := time.Now().Add(time.Hour).Unix()
+	registry := bindingRegistry{Grants: map[string]bindingGrant{
+		"vk":        {PasswordID: id, Provider: "vk", Account: "vk-owner", ExpiresAt: expires},
+		"max":       {PasswordID: id, Provider: "max", Account: "max-owner", ExpiresAt: expires},
+		"other-max": {PasswordID: parallelID, Provider: "max", Account: "max-owner", ExpiresAt: expires},
+	}}
+	if err := writeBindingRegistry(workerBindingsFile, registry); err != nil {
+		t.Fatal(err)
+	}
+	limits := workerLimits{
+		Accounts: map[string]int{"max-owner": 2},
+		Configs:  map[string]map[string]int{id: {"vk": 5}},
+	}
+	if err := writeWorkerLimits(workerLimitsFile, limits); err != nil {
+		t.Fatal(err)
+	}
 	first, ok1 := acquireRawSession(id)
+	if !ok1 {
+		t.Fatal("first session refused")
+	}
+	t.Cleanup(first)
 	second, ok2 := acquireRawSession(id)
+	if !ok2 {
+		t.Fatal("second session refused")
+	}
+	defer second()
 	_, ok3 := acquireRawSession(id)
-	if !ok1 || !ok2 || ok3 {
+	if ok3 {
 		t.Fatal("the third session must be refused")
 	}
-	first()
-	if release, ok := acquireRawSession(id); !ok {
-		t.Fatal("a freed slot must be reusable")
+	if release, ok := acquireRawSession(parallelID); !ok {
+		t.Fatal("another profile sharing the account must have its own slots")
 	} else {
 		release()
 	}
-	second()
-	if release, ok := acquireRawSession(wrapKeyID("own-account")); !ok {
-		t.Fatal("configs without a server lease are not limited")
+	delete(registry.Grants, "max")
+	if err := writeBindingRegistry(workerBindingsFile, registry); err != nil {
+		t.Fatal(err)
+	}
+	if release, ok := acquireRawSession(id); !ok {
+		t.Fatal("account cap did not refresh after the binding changed")
 	} else {
 		release()
 	}
