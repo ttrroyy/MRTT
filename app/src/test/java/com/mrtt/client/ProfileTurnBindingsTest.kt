@@ -61,7 +61,7 @@ class ProfileTurnBindingsTest {
         )
         val result = ProfileTurnBindings.parse(legacy.encode()).withUpdatedServerAccess(before, updated)
         assertEquals(setOf("max"), result.derivedProviders)
-        assertEquals(legacy.active, result.active)
+        assertEquals(legacy.active.encode(), result.active.encode())
         assertFalse(result.serverSelected)
         val refreshed = result.grants.last()
         assertEquals(newPin, refreshed.pin)
@@ -70,7 +70,7 @@ class ProfileTurnBindingsTest {
         assertEquals("https://vpn.example:9443/api/turn-binding", refreshed.endpoint)
         assertEquals(derived.grant, refreshed.grant)
         val explicit = legacy.copy(derivedProviders = emptySet())
-        assertEquals(explicit, explicit.withUpdatedServerAccess(before, updated))
+        assertSame(explicit, explicit.withUpdatedServerAccess(before, updated))
     }
 
     @Test
