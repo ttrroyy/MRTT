@@ -57,7 +57,7 @@ func (b *bindingWorkerBudgets) update(account, profile string, report bindingWor
 	}
 	entry := b.accounts[account]
 	if entry == nil {
-		entry = &bindingWorkerAccount{capacity: maxBindingWorkers, clients: make(map[string]bindingWorkerClient)}
+		entry = &bindingWorkerAccount{capacity: maxBindingWorkers, adjusted: now, clients: make(map[string]bindingWorkerClient)}
 		b.accounts[account] = entry
 	}
 	key := profile + "\x00" + report.Device
