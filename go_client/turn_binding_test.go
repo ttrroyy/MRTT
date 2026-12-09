@@ -37,9 +37,14 @@ func TestBindingSharesStartupLeaseButFreshRequestReportsVKStage(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("startup groups made duplicate binding requests")
 	}
-	_, _, _, err := binding.requestCredentials(context.Background(), true)
-	if err == nil || !strings.Contains(err.Error(), "другому IP") {
-		t.Fatalf("expected the VK failure stage from a fresh request, got %v", err)
+	for range 2 {
+		_, _, _, err := binding.requestCredentials(context.Background(), true)
+		if err == nil || !strings.Contains(err.Error(), "другому IP") {
+			t.Fatalf("expected the VK failure stage from a fresh request, got %v", err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("groups repeated a recently failed binding refresh")
 	}
 }
 

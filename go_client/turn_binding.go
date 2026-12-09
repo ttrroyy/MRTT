@@ -30,13 +30,16 @@ type turnBinding struct {
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
 
-	requestSlot chan struct{}
-	cacheMu     sync.Mutex
-	recent      Credentials
-	reuseUntil  time.Time
+	requestSlot  chan struct{}
+	cacheMu      sync.Mutex
+	recent       Credentials
+	reuseUntil   time.Time
+	refreshUntil time.Time
+	refreshErr   error
 }
 
 var activeTurnBinding *turnBinding
+var errBindingBusy = errors.New("сервер привязки TURN временно занят")
 
 func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	provider := os.Getenv("MRTT_BINDING_PROVIDER")
@@ -113,7 +116,7 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 	return b.requestCredentials(ctx, false)
 }
 
-func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (string, string, []string, error) {
+func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ string, _ string, _ []string, requestErr error) {
 	if b.requestSlot != nil {
 		select {
 		case b.requestSlot <- struct{}{}:
@@ -123,13 +126,27 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (strin
 		}
 	}
 	b.cacheMu.Lock()
-	if !fresh && time.Now().Before(b.reuseUntil) {
-		cached := b.recent
+	cacheNow := time.Now()
+	if (!fresh && cacheNow.Before(b.reuseUntil)) || (fresh && cacheNow.Before(b.refreshUntil)) {
+		cached, err := b.recent, b.refreshErr
 		b.cacheMu.Unlock()
+		if fresh && err != nil {
+			return "", "", nil, err
+		}
 		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
 	}
 	b.reuseUntil = time.Time{}
 	b.cacheMu.Unlock()
+	if fresh {
+		defer func() {
+			if requestErr != nil && ctx.Err() == nil {
+				b.cacheMu.Lock()
+				b.refreshUntil = time.Now().Add(15 * time.Second)
+				b.refreshErr = requestErr
+				b.cacheMu.Unlock()
+			}
+		}()
+	}
 	endpoint := b.endpoint
 	if b.dns != nil {
 		viaDNS, err := b.dns.start(ctx)
@@ -191,9 +208,9 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (strin
 		}
 		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
 	case http.StatusTooManyRequests:
-		return "", "", nil, errors.New("сервер привязки занят выдачей TURN для аккаунта (HTTP 429)")
+		return "", "", nil, fmt.Errorf("%w (HTTP 429)", errBindingBusy)
 	case http.StatusServiceUnavailable:
-		return "", "", nil, errors.New("служба выдачи TURN временно недоступна на VPS (HTTP 503)")
+		return "", "", nil, fmt.Errorf("%w (HTTP 503)", errBindingBusy)
 	default:
 		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
@@ -225,9 +242,18 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (strin
 	// Coalesce startup groups without retaining a lease across reconnects or refreshes.
 	b.cacheMu.Lock()
 	b.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
-	b.reuseUntil = time.Now().Add(3 * time.Second)
-	if expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second); expires.Before(b.reuseUntil) {
+	cacheNow = time.Now()
+	b.reuseUntil = cacheNow.Add(3 * time.Second)
+	if fresh {
+		b.refreshUntil = cacheNow.Add(15 * time.Second)
+		b.refreshErr = nil
+	}
+	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
+	if expires.Before(b.reuseUntil) {
 		b.reuseUntil = expires
+	}
+	if b.refreshErr == nil && expires.Before(b.refreshUntil) {
+		b.refreshUntil = expires
 	}
 	b.cacheMu.Unlock()
 	return result.Username, result.Password, urls, nil

@@ -131,6 +131,14 @@ func WorkerGroup(
 
 	credStreamID := groupID * 100
 	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	for attempt := 1; attempt <= 4 && errors.Is(err, errBindingBusy); attempt++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(workerRetryDelay(attempt)):
+			user, pass, turnURLs, err = GetCreds(ctx, hash, credStreamID)
+		}
+	}
 	var creds *Credentials
 	if err == nil {
 		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}

@@ -172,6 +172,9 @@ func RunSession(
 	allocateGate <-chan time.Time,
 	onConfigDone func(bool),
 ) (bool, error) {
+	var sessionWg, relayWg sync.WaitGroup
+	defer sessionWg.Wait()
+	defer relayWg.Wait()
 	configDelivered := false
 	var firstWrapUp uint32
 	var firstWrapDown uint32
@@ -273,7 +276,6 @@ func RunSession(
 	defer sessCancel()
 
 	// Keepalive goroutine (TURN binding request)
-	var sessionWg sync.WaitGroup
 	sessionWg.Add(1)
 	go func() {
 		defer sessionWg.Done()
@@ -292,7 +294,6 @@ func RunSession(
 	useWrap := len(tp.WrapKey) == wrapKeyLen
 
 	var activeConn net.Conn
-	var relayWg sync.WaitGroup
 
 	if useWrap && (tp.NoDTLS || tp.NativeSRTP == "wrap" || tp.RawMode && tp.NativeSRTP == "") {
 		// ─── Прямой режим: RTP-obfs AEAD прямо поверх TURN relay, без DTLS ───
@@ -336,11 +337,11 @@ func RunSession(
 		}
 
 		relayWg.Add(2)
-		stopRelay := context.AfterFunc(sessCtx, func() {
-			_ = relay.SetDeadline(time.Now())
-			_ = pipeA.SetDeadline(time.Now())
-		})
-		defer stopRelay()
+		// Keep the DTLS bridge alive through the RAW disconnect handshake.
+		defer func() {
+			_ = pipeA.Close()
+			_ = relay.SetReadDeadline(time.Now())
+		}()
 
 		// relay → pipeA (UNWRAP: strip RTP header + decrypt)
 		go func() {
@@ -463,8 +464,10 @@ func RunSession(
 	}
 	defer activeConn.Close()
 
+	deadlineApplied := make(chan struct{})
 	stopConn := context.AfterFunc(sessCtx, func() {
 		_ = activeConn.SetDeadline(time.Now())
+		close(deadlineApplied)
 	})
 	defer stopConn()
 
@@ -721,28 +724,19 @@ func RunSession(
 	}()
 
 	proxyWg.Wait()
-	stopConn()
-	if tp.RawMode && ctx.Err() != nil {
-		// The packet writer has stopped, so this cannot race with a data write.
-		_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-		}()
-		select {
-		case <-done:
-		case <-time.After(500 * time.Millisecond):
-			turnConnCloser.Close()
-			tc.Close()
-			<-done
-		}
+	if !stopConn() {
+		<-deadlineApplied
+	}
+	if tp.RawMode {
+		closeRawWorker(activeConn, deviceID)
 	}
 	sessCancel()
+	// Pion releases the allocation by sending a zero-lifetime TURN Refresh.
+	// It must run before closing the socket used to send that request.
+	_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = relay.Close()
 	turnConnCloser.Close()
 	tc.Close()
-	relayWg.Wait()
-	sessionWg.Wait()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
 	select {
 	case sessionErr := <-sessionErrCh:
@@ -750,6 +744,22 @@ func RunSession(
 	default:
 	}
 	return configDelivered, nil
+}
+
+func closeRawWorker(conn net.Conn, deviceID string) {
+	_ = conn.SetDeadline(time.Now().Add(350 * time.Millisecond))
+	if _, err := conn.Write([]byte("DISCONNECT_RAW:" + deviceID)); err != nil {
+		return
+	}
+	// A new server acknowledges the request; an old DTLS server closes the
+	// connection. Wait briefly so the bridge can send the queued packet.
+	var reply [1600]byte
+	for {
+		n, err := conn.Read(reply[:])
+		if err != nil || string(reply[:n]) == "RAW_DISCONNECTED" {
+			return
+		}
+	}
 }
 
 func RunPing(

@@ -634,9 +634,9 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			_ = clientConn.SetWriteDeadline(time.Time{})
 			continue
 		}
-		if strings.HasPrefix(string((*b)[:nn]), "DISCONNECT_RAW:") {
-			// Клиент явно сообщил об отключении — сразу освобождаем слот,
-			// не дожидаясь idleTimeout (см. комментарий выше и session.go).
+		if string((*b)[:nn]) == "DISCONNECT_RAW:"+deviceID {
+			_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return
 		}
 		if nn < 20 || (*b)[0]>>4 != 4 || assignedAddr == nil || !bytes.Equal((*b)[12:16], assignedAddr) {

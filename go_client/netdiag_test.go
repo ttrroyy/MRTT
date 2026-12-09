@@ -194,6 +194,11 @@ func startTestTURN(t *testing.T, deny ...string) string {
 }
 
 func startTestTURNOn(t *testing.T, listenIP string, deny ...string) string {
+	address, _ := startCountedTestTURN(t, listenIP, deny...)
+	return address
+}
+
+func startCountedTestTURN(t *testing.T, listenIP string, deny ...string) (string, *turn.Server) {
 	t.Helper()
 	const user, pass, realm = "u", "p", "test"
 	pc, err := net.ListenPacket("udp4", listenIP+":0")
@@ -227,7 +232,7 @@ func startTestTURNOn(t *testing.T, listenIP string, deny ...string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { srv.Close() })
-	return pc.LocalAddr().String()
+	return pc.LocalAddr().String(), srv
 }
 
 type diagBench struct {
