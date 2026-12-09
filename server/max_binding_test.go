@@ -163,11 +163,13 @@ func TestMAXBindingUsesAssignedAccountAndRotatesEncryptedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/turn-binding",
-		strings.NewReader(`{"provider":"max","peer":"vpn.example.test:56000","account":"other"}`))
+		strings.NewReader(`{"provider":"max","peer":"vpn.example.test:56000","account":"other","call_slot":1}`))
 	req.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString(secret))
 	res := httptest.NewRecorder()
 	turnBindingHandler(registryPath, provider).ServeHTTP(res, req)
-	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "turn-secret") ||
+	var lease bindingLease
+	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &lease) != nil ||
+		lease.Password != "turn-secret" || lease.MAXLeaseSlots != vkCallSlots || lease.VKCallSlots != 0 ||
 		strings.Contains(res.Body.String(), "private-calls-session") || strings.Contains(res.Body.String(), "token-") {
 		t.Fatalf("unexpected binding response status %d", res.Code)
 	}

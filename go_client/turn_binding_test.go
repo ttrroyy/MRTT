@@ -50,6 +50,15 @@ func TestBindingSharesStartupLeaseButFreshRequestReportsVKStage(t *testing.T) {
 }
 
 func TestBindingKeepsVKCallLeasesApartAndReusesLegacyLease(t *testing.T) {
+	testBindingCallLeases(t, "vk", "vk_call_slots")
+}
+
+func TestBindingKeepsMAXGroupLeasesApartAndReusesLegacyLease(t *testing.T) {
+	testBindingCallLeases(t, "max", "max_lease_slots")
+}
+
+func testBindingCallLeases(t *testing.T, provider, capability string) {
+	t.Helper()
 	for _, supported := range []bool{false, true} {
 		var requests atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,14 +74,14 @@ func TestBindingKeepsVKCallLeasesApartAndReusesLegacyLease(t *testing.T) {
 				"expires_at": time.Now().Add(time.Minute).Unix(),
 			}
 			if supported {
-				reply["vk_call_slots"] = maxVKCallSlots
+				reply[capability] = maxVKCallSlots
 				if request.CallSlot == 1 {
 					reply["username"] = "second-call"
 				}
 			}
 			json.NewEncoder(w).Encode(reply)
 		}))
-		binding := &turnBinding{provider: "vk", endpoint: server.URL, client: server.Client()}
+		binding := &turnBinding{provider: provider, endpoint: server.URL, client: server.Client()}
 		wantUser, wantRequests := "first-call", int32(1)
 		if supported {
 			wantUser, wantRequests = "second-call", 2

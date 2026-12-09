@@ -35,14 +35,15 @@ type bindingRegistry struct {
 }
 
 type bindingLease struct {
-	Username    string   `json:"username"`
-	Password    string   `json:"password"`
-	URLs        []string `json:"urls"`
-	ExpiresAt   int64    `json:"expires_at"`
-	Workers     int      `json:"workers,omitempty"` // the most raw sessions the config may open
-	FairWorkers int      `json:"fair_workers,omitempty"`
-	VKCallSlots int      `json:"vk_call_slots,omitempty"`
-	DNSDomain   string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Username      string   `json:"username"`
+	Password      string   `json:"password"`
+	URLs          []string `json:"urls"`
+	ExpiresAt     int64    `json:"expires_at"`
+	Workers       int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	FairWorkers   int      `json:"fair_workers,omitempty"`
+	VKCallSlots   int      `json:"vk_call_slots,omitempty"`
+	MAXLeaseSlots int      `json:"max_lease_slots,omitempty"`
+	DNSDomain     string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -136,7 +137,9 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots || request.CallSlot > 0 && grant.Provider != "vk" {
+		socket := registry.Sockets[grant.Provider]
+		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots ||
+			request.CallSlot > 0 && grant.Provider == "max" && (socket != "" || accountProvider == nil) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -192,14 +195,16 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			accountMu.Unlock()
 		}()
 
-		socket := registry.Sockets[grant.Provider]
 		var lease bindingLease
 		switch {
 		case socket != "":
 			lease, err = requestBindingLease(r.Context(), socket, grant)
 		case (grant.Provider == "max" || grant.Provider == "vk") && accountProvider != nil:
 			providerGrant := grant
-			providerGrant.callSlot = request.CallSlot
+			// MAX fetches a fresh lease per group for the same conversation.
+			if grant.Provider == "vk" {
+				providerGrant.callSlot = request.CallSlot
+			}
 			if request.CallSession != "" {
 				providerGrant.callSession = grant.Account + ":" + profile + ":" + request.CallSession
 			}
@@ -265,8 +270,12 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			}
 		}
 		lease.DNSDomain = currentMDTTDomain()
-		if grant.Provider == "vk" && socket == "" {
-			lease.VKCallSlots = vkCallSlots
+		if socket == "" {
+			if grant.Provider == "max" {
+				lease.MAXLeaseSlots = vkCallSlots
+			} else {
+				lease.VKCallSlots = vkCallSlots
+			}
 		}
 		writeAdminJSON(w, http.StatusOK, lease)
 	}

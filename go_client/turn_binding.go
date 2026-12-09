@@ -155,11 +155,8 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (strin
 }
 
 func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, slot int) (_ string, _ string, _ []string, requestErr error) {
-	if b.provider != "vk" {
-		slot = 0
-	}
 	if slot < 0 || slot >= len(b.leases) {
-		return "", "", nil, errors.New("неверный номер звонка VK")
+		return "", "", nil, errors.New("неверный номер группы TURN")
 	}
 	if b.requestSlot != nil {
 		select {
@@ -169,7 +166,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 			return "", "", nil, ctx.Err()
 		}
 	}
-	if b.callSlots.Load() == 1 {
+	if slot >= int(b.callSlots.Load()) {
 		slot = 0
 	}
 	cache := &b.leases[slot]
@@ -260,13 +257,14 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
-		Username    string   `json:"username"`
-		Password    string   `json:"password"`
-		URLs        []string `json:"urls"`
-		ExpiresAt   int64    `json:"expires_at"`
-		FairWorkers int      `json:"fair_workers"`
-		VKCallSlots int32    `json:"vk_call_slots"`
-		DNSDomain   string   `json:"dns_domain"`
+		Username      string   `json:"username"`
+		Password      string   `json:"password"`
+		URLs          []string `json:"urls"`
+		ExpiresAt     int64    `json:"expires_at"`
+		FairWorkers   int      `json:"fair_workers"`
+		VKCallSlots   int32    `json:"vk_call_slots"`
+		MAXLeaseSlots int32    `json:"max_lease_slots"`
+		DNSDomain     string   `json:"dns_domain"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
@@ -283,12 +281,13 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 		b.callSlots.Store(max(1, result.VKCallSlots))
 	}
 	if b.provider == "max" {
+		b.callSlots.Store(max(1, result.MAXLeaseSlots))
 		b.workers.apply(result.FairWorkers)
 	}
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
-	// Each VK group reuses its own call lease. MAX keeps the shared slot.
+	// Each group reuses its own lease when supported by the server.
 	cache.mu.Lock()
 	cache.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
 	cacheNow = time.Now()
