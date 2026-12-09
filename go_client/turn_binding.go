@@ -39,6 +39,8 @@ type turnBinding struct {
 	busyUntil    time.Time
 	busyErr      error
 	workers      bindingClientBudget
+	allocateOnce sync.Once
+	allocateTick <-chan time.Time
 }
 
 var activeTurnBinding *turnBinding
@@ -117,6 +119,18 @@ func (b *turnBinding) warmUp(ctx context.Context) error {
 
 func (b *turnBinding) credentials(ctx context.Context) (string, string, []string, error) {
 	return b.requestCredentials(ctx, false)
+}
+
+func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
+	b.allocateOnce.Do(func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		b.allocateTick = ticker.C
+		go func() {
+			<-ctx.Done()
+			ticker.Stop()
+		}()
+	})
+	return b.allocateTick
 }
 
 func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ string, _ string, _ []string, requestErr error) {
@@ -238,18 +252,16 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
-	// Coalesce startup groups without retaining a lease across reconnects or refreshes.
+	// All groups of this connection reuse its lease. Failed refreshes leave
+	// existing allocations and any still-valid cached credentials usable.
 	b.cacheMu.Lock()
 	b.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
 	cacheNow = time.Now()
-	b.reuseUntil = cacheNow.Add(3 * time.Second)
+	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
+	b.reuseUntil = expires
 	if fresh {
 		b.refreshUntil = cacheNow.Add(15 * time.Second)
 		b.refreshErr = nil
-	}
-	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
-	if expires.Before(b.reuseUntil) {
-		b.reuseUntil = expires
 	}
 	if b.refreshErr == nil && expires.Before(b.refreshUntil) {
 		b.refreshUntil = expires

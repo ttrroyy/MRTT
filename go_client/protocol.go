@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"time"
 )
+
+var errRawWorkerLimit = errors.New("достигнут лимит потоков профиля")
 
 // RequestConfig запрашивает конфиг через DTLS-соединение.
 func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string, error) {
@@ -166,7 +169,7 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 		reason := strings.TrimPrefix(resp, "DENIED:")
 		switch reason {
 		case "worker_limit":
-			return "", "", 0, "", fmt.Errorf("сервер временно исчерпал лимит воркеров")
+			return "", "", 0, "", errRawWorkerLimit
 		case "wrong_password":
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: неверный пароль подключения")
 		case "expired":

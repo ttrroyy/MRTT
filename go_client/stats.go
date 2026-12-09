@@ -6,10 +6,26 @@ import (
 	"time"
 )
 
+const workerLimitLogInterval = 20 * time.Second
+
 type Stats struct {
 	TotalBytesUp      atomic.Int64
 	TotalBytesDown    atomic.Int64
 	ActiveConnections atomic.Int32
+	turnLimitLog      atomic.Int64
+	profileLimitLog   atomic.Int64
+}
+
+func (s *Stats) logWorkerLimit(turnQuota bool) {
+	lastLog, message := &s.profileLimitLog, "Достигнут лимит профиля."
+	if turnQuota {
+		lastLog, message = &s.turnLimitLog, "Лимит TURN."
+	}
+	now := time.Now().UnixNano()
+	last := lastLog.Load()
+	if time.Duration(now-last) >= workerLimitLogInterval && lastLog.CompareAndSwap(last, now) {
+		log.Printf("[ПОТОКИ] %s Сейчас активно %d. Повторяем автоматически.", message, s.ActiveConnections.Load())
+	}
 }
 
 func NewStats() *Stats {

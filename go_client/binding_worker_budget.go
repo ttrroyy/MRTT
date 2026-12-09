@@ -30,6 +30,7 @@ type bindingClientBudget struct {
 
 	mu      sync.Mutex
 	limit   int
+	logged  time.Time
 	changed chan struct{}
 	running map[int]context.CancelFunc
 }
@@ -70,7 +71,10 @@ func (b *bindingClientBudget) apply(limit int) {
 			cancel()
 		}
 	}
-	log.Printf("[TURN] Доступно потоков для этого устройства: %d", limit)
+	if now := time.Now(); now.Sub(b.logged) >= workerLimitLogInterval {
+		b.logged = now
+		log.Printf("[ПОТОКИ] Выделено для устройства %d.", limit)
+	}
 }
 
 func (b *bindingClientBudget) acquire(ctx context.Context, id int) (context.Context, func()) {

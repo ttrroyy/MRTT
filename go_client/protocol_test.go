@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -89,7 +90,7 @@ func TestRawWorkerLimitIsRetryable(t *testing.T) {
 		}
 	}()
 	_, _, _, err := RequestRawConfig(local, "device", "password")
-	if err == nil || strings.Contains(err.Error(), "FATAL_AUTH") {
+	if !errors.Is(err, errRawWorkerLimit) {
 		t.Fatalf("expected a retryable worker-limit error, got %v", err)
 	}
 }

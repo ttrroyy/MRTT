@@ -181,7 +181,6 @@ func WorkerGroup(
 		now := time.Now().Unix()
 		last := lastCredRefresh.Load()
 		if last > 0 && now-last < 15 {
-			log.Printf("[TURN] Креды уже обновлялись %d сек назад, ждём следующий retry (%s)", now-last, reason)
 			return true
 		}
 
@@ -198,7 +197,9 @@ func WorkerGroup(
 			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
 		}
 		if refreshErr != nil {
-			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			if reason != "TURN quota" {
+				log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			}
 			return false
 		}
 
@@ -206,7 +207,9 @@ func WorkerGroup(
 		creds = &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: credStreamID}
 		credsMu.Unlock()
 		lastCredRefresh.Store(time.Now().Unix())
-		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		if reason != "TURN quota" {
+			log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		}
 		return true
 	}
 	if activeTurnBinding != nil && groupID == 1 {
@@ -247,8 +250,14 @@ func WorkerGroup(
 	// равно накладываются друг на друга и вместе выжигают VK-квоту (error
 	// 486) быстрее, чем должны. См. RunSession(allocateGate) в session.go и
 	// комментарий там про free-turn-proxy — тот же приём.
-	allocateTicker := time.NewTicker(allocateGateInterval)
-	defer allocateTicker.Stop()
+	var allocateGate <-chan time.Time
+	if activeTurnBinding != nil {
+		allocateGate = activeTurnBinding.allocateGate(ctx)
+	} else {
+		ticker := time.NewTicker(allocateGateInterval)
+		defer ticker.Stop()
+		allocateGate = ticker.C
+	}
 
 	for i, wid := range workerIDs {
 		wg.Add(1)
@@ -308,10 +317,15 @@ func WorkerGroup(
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
+				if activeTurnBinding != nil {
+					if u, p, urls, leaseErr := activeTurnBinding.credentials(sessionCtx); leaseErr == nil {
+						credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
+					}
+				}
 
 				sessStarted := time.Now()
 				configDelivered, sessErr := RunSession(sessionCtx, &workerTransport, peer, d, localPort,
-					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C, onConfigDone)
+					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateGate, onConfigDone)
 				resized := sessionCtx.Err() != nil && ctx.Err() == nil
 				releaseWorker()
 
@@ -374,13 +388,14 @@ func WorkerGroup(
 							activeTurnBinding.workers.quota.Store(true)
 						}
 						quotaStreak++
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (%d-й раз подряд), повтор через %v: %s", wid, quotaStreak, quotaRetryDelay(quotaStreak).Truncate(time.Second), errStr)
-						// Повторный отказ: на этих кредах слотов нет — берём
-						// свежие (у них своя квота). В режиме аккаунта VK креды
-						// выдаёт приложение через авторизацию — его не дёргаем.
-						if quotaStreak >= 2 && (activeTurnBinding != nil || getVkAuthMode() != "account") {
+						stats.logWorkerLimit(true)
+						// A quota refusal alone doesn't invalidate a live binding.
+						if quotaStreak >= 2 && (activeTurnBinding == nil && getVkAuthMode() != "account" ||
+							activeTurnBinding != nil && stats.ActiveConnections.Load() == 0) {
 							refreshCreds("TURN quota")
 						}
+					} else if errors.Is(sessErr, errRawWorkerLimit) {
+						stats.logWorkerLimit(false)
 					} else if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN Allocate attribute-not-found")

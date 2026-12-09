@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const bindingWorkerTTL = 30 * time.Second
+const (
+	bindingWorkerTTL        = 30 * time.Second
+	bindingWorkerPeakWindow = 25 * time.Second
+)
 
 type bindingWorkerReport struct {
 	Device string `json:"worker_device,omitempty"`
@@ -18,15 +21,17 @@ type bindingWorkerReport struct {
 }
 
 type bindingWorkerClient struct {
-	key            string
-	demand, active int
-	lastSeen       time.Time
+	key          string
+	demand, peak int
+	lastSeen     time.Time
+	peakAt       time.Time
 }
 
 type bindingWorkerAccount struct {
-	capacity int
-	adjusted time.Time
-	clients  map[string]bindingWorkerClient
+	capacity  int
+	adjusted  time.Time
+	lastQuota time.Time
+	clients   map[string]bindingWorkerClient
 }
 
 type bindingWorkerBudgets struct {
@@ -60,24 +65,37 @@ func (b *bindingWorkerBudgets) update(account, profile string, report bindingWor
 	if _, exists := entry.clients[key]; !exists && len(entry.clients) >= 512 {
 		return 1
 	}
-	entry.clients[key] = bindingWorkerClient{key, demand, min(report.Active, demand), now}
+	client := entry.clients[key]
+	client.key, client.demand, client.lastSeen = key, demand, now
+	active := min(report.Active, demand)
+	if active >= client.peak || now.Sub(client.peakAt) >= bindingWorkerPeakWindow {
+		client.peak, client.peakAt = active, now
+	}
+	entry.clients[key] = client
 
-	totalActive, totalDemand := 0, 0
+	totalPeak, totalDemand := 0, 0
 	clients := make([]bindingWorkerClient, 0, len(entry.clients))
 	for _, client := range entry.clients {
-		totalActive += client.active
+		if now.Sub(client.peakAt) < bindingWorkerPeakWindow {
+			totalPeak += min(client.peak, client.demand)
+		}
 		totalDemand += client.demand
 		clients = append(clients, client)
 	}
-	if report.Quota && totalActive > 0 && now.Sub(entry.adjusted) >= 5*time.Second {
-		// Respect the capacity actually observed at the provider. Keep a
-		// one-worker target for each connected client that can get a slot.
-		entry.capacity = max(len(clients), min(entry.capacity, totalActive))
-		entry.adjusted = now
-	} else if !report.Quota && totalDemand > entry.capacity && totalActive >= entry.capacity-len(clients) &&
+	if report.Quota {
+		entry.lastQuota = now
+		if totalPeak > 0 && now.Sub(entry.adjusted) >= 5*time.Second {
+			// A loss or ramp-up in one report does not measure relay capacity.
+			entry.capacity = max(len(clients), min(entry.capacity, totalPeak))
+			entry.adjusted = now
+		}
+	} else if totalDemand > entry.capacity && now.Sub(entry.lastQuota) >= 15*time.Second &&
 		now.Sub(entry.adjusted) >= 15*time.Second {
 		entry.capacity = min(totalDemand, entry.capacity+max(1, min(8, entry.capacity/8)))
 		entry.adjusted = now
+	}
+	if len(clients) == 1 {
+		return demand
 	}
 	remaining := max(entry.capacity, len(clients))
 	slices.SortFunc(clients, func(a, b bindingWorkerClient) int {

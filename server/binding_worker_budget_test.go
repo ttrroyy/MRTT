@@ -14,8 +14,8 @@ func TestBindingWorkerBudgetsProtectNewProfilesWhenProviderIsFull(t *testing.T) 
 	}
 	report.Active, report.Quota = 18, true
 	now = now.Add(6 * time.Second)
-	if got := budgets.update("max:shared", "first", report, 100, now); got != 18 {
-		t.Fatalf("expected observed capacity of 18, got %d", got)
+	if got := budgets.update("max:shared", "first", report, 100, now); got != 100 {
+		t.Fatalf("one device must keep the requested ceiling during a quota event, got %d", got)
 	}
 	newcomer := bindingWorkerReport{Device: "b", Demand: 100}
 	if got := budgets.update("max:shared", "second", newcomer, 100, now); got != 9 {
@@ -30,5 +30,24 @@ func TestBindingWorkerBudgetsProtectNewProfilesWhenProviderIsFull(t *testing.T) 
 	now = now.Add(bindingWorkerTTL + time.Second)
 	if got := budgets.update("max:shared", "second", newcomer, 100, now); got != 100 {
 		t.Fatalf("expired profiles still count towards sharing, got %d", got)
+	}
+}
+
+func TestBindingBudgetKeepsRecentHealthyCapacityAcrossTransientDip(t *testing.T) {
+	var budgets bindingWorkerBudgets
+	now := time.Unix(1000, 0)
+	first := bindingWorkerReport{Device: "a", Demand: 100, Active: 80}
+	second := bindingWorkerReport{Device: "b", Demand: 100}
+	budgets.update("max:shared", "first", first, 100, now)
+	budgets.update("max:shared", "second", second, 100, now)
+	first.Active, first.Quota = 25, true
+	now = now.Add(5 * time.Second)
+	if got := budgets.update("max:shared", "first", first, 100, now); got != 40 {
+		t.Fatalf("temporary loss must not be used as the account capacity, got %d", got)
+	}
+	first.Quota = false
+	now = now.Add(16 * time.Second)
+	if got := budgets.update("max:shared", "first", first, 100, now); got <= 40 {
+		t.Fatalf("account must be able to probe above the last estimate, got %d", got)
 	}
 }
