@@ -423,7 +423,7 @@ object TunnelManager {
                 val totalWorkers = binding?.workerCount(requestedWorkers)
                     ?: if (teamsMode) SettingsStore.teamsWorkers(requestedWorkers)
                     else requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-                updateLog("config_info", binding?.let { "${it.label}, потоков=$totalWorkers" }
+                updateLog("config_info", binding?.let { "${it.label}. Запрошено потоков $totalWorkers." }
                     ?: if (teamsMode) "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
                     else "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
                 if (binding?.hasDnsTunnel == true) {
@@ -802,6 +802,8 @@ object TunnelManager {
 
             try {
                 var lastResetTime = System.currentTimeMillis()
+                var lastBindingAllocateLog = -20_000L
+                val turnStatusCode = Regex("""\berror\s+([345]\d{2})\b""", RegexOption.IGNORE_CASE)
 
                 reader.forEachLine { line ->
                     if (process !== observedProcess) return@forEachLine
@@ -836,6 +838,16 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    if (lineTrim.startsWith("[ПОТОКИ]")) {
+                        val key = when {
+                            lineTrim.startsWith("[ПОТОКИ] Лимит TURN.") -> "workers_turn_limit"
+                            lineTrim.startsWith("[ПОТОКИ] Достигнут лимит профиля.") -> "workers_profile_limit"
+                            else -> "workers_budget"
+                        }
+                        updateLog(key, lineTrim, 2)
+                        return@forEachLine
+                    }
+
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
 
                     // 0. FATAL AUTH — мгновенная остановка (пароль / срок / устройство)
@@ -847,6 +859,29 @@ object TunnelManager {
                             else -> "Ошибка авторизации"
                         }
                         handleCriticalError("\uD83D\uDD12 $reason. Воркеры остановлены.")
+                        return@forEachLine
+                    }
+
+                    if (binding != null && isError && lineTrim.startsWith("[ВОРКЕР") &&
+                        lineTrim.contains("TURN Allocate", ignoreCase = true)
+                    ) {
+                        val elapsed = android.os.SystemClock.elapsedRealtime()
+                        if (elapsed - lastBindingAllocateLog >= 20_000L) {
+                            lastBindingAllocateLog = elapsed
+                            val reason = turnStatusCode.find(lineTrim)?.groupValues?.get(1)?.let { "код $it" }
+                                ?: when {
+                                    lineTrim.contains("attribute not found", true) -> "неполный ответ"
+                                    lineTrim.contains("timeout", true) || lineTrim.contains("deadline", true) -> "нет ответа"
+                                    else -> "выделение потока не удалось"
+                                }
+                            val active = activeWorkers.value
+                            updateLog(
+                                "binding_turn_allocate",
+                                "[TURN] $reason. Активно $active. Повторяем.",
+                                2,
+                                isError = active == 0,
+                            )
+                        }
                         return@forEachLine
                     }
 

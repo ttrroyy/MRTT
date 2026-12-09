@@ -1,12 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestBindingBudgetKeepsFirstWorkerAndResumesExtraWorkers(t *testing.T) {
+	var updates bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&updates)
+	t.Cleanup(func() { log.SetOutput(writer) })
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	var budget bindingClientBudget
@@ -38,5 +46,9 @@ func TestBindingBudgetKeepsFirstWorkerAndResumesExtraWorkers(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("worker didn't resume")
+	}
+	if strings.Count(updates.String(), "Выделено для устройства 3.") != 2 ||
+		!strings.Contains(updates.String(), "Выделено для устройства 1.") {
+		t.Fatal("each changed budget must be visible immediately")
 	}
 }
