@@ -548,15 +548,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 	}
 
-	var fragmentedConfig string
+	var rawConfig string
 	if isGetConf {
 		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
 		if len(parts) == 3 && parts[2] == "app-routing2" {
 			if comment := routing.wireComment(); comment != "" {
 				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
-			}
-			if len(config) > 800 {
-				fragmentedConfig = config
 			}
 			if err := writeClientConfig(clientConn, config); err != nil {
 				return
@@ -564,6 +561,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		} else if _, err := clientConn.Write([]byte(config)); err != nil {
 			return
 		}
+		rawConfig = config
 	}
 
 	dlWorker := router.register(assignedIP, clientConn, deviceID)
@@ -626,10 +624,11 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			answerKeepalive(clientConn, nn) // keepalive
 			continue
 		}
-		if fragmentedConfig != "" && configRetries > 0 && string((*b)[:nn]) == "GETCONF_RAW_RETRY" {
+		if rawConfig != "" && configRetries > 0 &&
+			(string((*b)[:nn]) == first || len(rawConfig) > 800 && string((*b)[:nn]) == "GETCONF_RAW_RETRY") {
 			configRetries--
 			_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if err := writeClientConfig(clientConn, fragmentedConfig); err != nil {
+			if err := writeClientConfig(clientConn, rawConfig); err != nil {
 				return
 			}
 			_ = clientConn.SetWriteDeadline(time.Time{})

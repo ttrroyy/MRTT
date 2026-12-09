@@ -161,6 +161,19 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		if err != nil || !validBindingLease(lease, grant) {
+			if grant.Provider == "vk" {
+				stage := "turn"
+				var vkErr *vkBindingError
+				switch {
+				case errors.Is(err, errCallsGone):
+					stage = "call-missing"
+				case errors.As(err, &vkErr):
+					stage = vkErr.stage
+				case err != nil:
+					stage = "adapter"
+				}
+				w.Header().Set("MRTT-VK-Stage", stage)
+			}
 			if grant.Provider == "max" {
 				stage := "turn"
 				switch {

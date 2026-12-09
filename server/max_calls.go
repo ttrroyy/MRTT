@@ -194,7 +194,8 @@ func maxTURNLease(user, password, credential, address string, raw json.RawMessag
 	lease := bindingLease{Username: user, Password: password}
 	for _, address := range addresses {
 		address = strings.TrimSpace(address)
-		if (strings.HasPrefix(address, "turn:") || strings.HasPrefix(address, "turns:")) && len(lease.URLs) < 8 {
+		scheme, _, hasScheme := strings.Cut(address, ":")
+		if hasScheme && (strings.EqualFold(scheme, "turn") || strings.EqualFold(scheme, "turns")) && len(lease.URLs) < 8 {
 			lease.URLs = append(lease.URLs, address)
 		}
 	}

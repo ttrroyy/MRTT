@@ -9,8 +9,22 @@ import (
 	"time"
 )
 
-func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (bindingLease, error) {
+type vkBindingError struct {
+	stage string
+	err   error
+}
+
+func (e *vkBindingError) Error() string { return e.err.Error() }
+func (e *vkBindingError) Unwrap() error { return e.err }
+
+func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (_ bindingLease, err error) {
 	const origin = "https://vk.ru"
+	stage := "session"
+	defer func() {
+		if err != nil {
+			err = &vkBindingError{stage: stage, err: err}
+		}
+	}()
 	var lease bindingLease
 	token := account.Token
 	if account.Cookies != "" {
@@ -24,6 +38,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 			"env": {"production"}, "access_token": {token},
 		})
 	}
+	stage = "call-token"
 	reply, err := callToken()
 	if err != nil && account.Cookies != "" {
 		// The cached session token expired or was revoked: one fresh one from the session.
@@ -34,10 +49,12 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	}
 	if err != nil {
 		if account.Cookies == "" && strings.Contains(strings.ToLower(err.Error()), "another ip address") {
+			stage = "token-ip"
 			return lease, errors.New("VK: token belongs to another IP, sign in again and import the VK session")
 		}
 		return lease, err
 	}
+	stage = "calls-login"
 	var authorization struct {
 		Token string `json:"token"`
 		API   string `json:"api_base_url"`
@@ -70,6 +87,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	}
 	newConversation := account.ConversationID == ""
 	if newConversation {
+		stage = "start-call"
 		id := newCallID()
 		payload := `{"is_video":false,"with_join_link":false,"join_by_link":false,"community_user_id":0,"caller_app_id":6287487}`
 		call, err := post("vchat.startConversation", url.Values{
@@ -88,6 +106,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 		}
 		account.ConversationID = id
 	}
+	stage = "turn"
 	response, err := post("vchat.getConversationParams", url.Values{
 		"session_key": {sessionKey}, "conversationId": {account.ConversationID},
 	})
@@ -100,6 +119,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 		return bindingLease{}, errors.New("VK: unusable TURN parameters")
 	}
 	if newConversation {
+		stage = "save"
 		if err := p.store.save(grant.Account, account); err != nil {
 			return bindingLease{}, err
 		}

@@ -156,6 +156,7 @@ func RunSession(
 	deviceID, password string,
 	stats *Stats,
 	allocateGate <-chan time.Time,
+	onConfigDone func(bool),
 ) (bool, error) {
 	configDelivered := false
 	var firstWrapUp uint32
@@ -447,8 +448,10 @@ func RunSession(
 	}
 	defer activeConn.Close()
 
-	stats.ActiveConnections.Add(1)
-	defer stats.ActiveConnections.Add(-1)
+	stopConn := context.AfterFunc(sessCtx, func() {
+		_ = activeConn.SetDeadline(time.Now())
+	})
+	defer stopConn()
 
 	// Запрос конфига
 	if tp.RawMode {
@@ -501,6 +504,9 @@ func RunSession(
 		}
 	}
 
+	if onConfigDone != nil {
+		onConfigDone(configDelivered)
+	}
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
 
 	// Регистрация в диспетчере
@@ -511,16 +517,13 @@ func RunSession(
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
+	stats.ActiveConnections.Add(1)
+	defer stats.ActiveConnections.Add(-1)
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(3) // +1 for keepalive goroutine
 	sessionErrCh := make(chan error, 1)
-
-	stopConn := context.AfterFunc(sessCtx, func() {
-		_ = activeConn.SetDeadline(time.Now())
-	})
-	defer stopConn()
 
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,

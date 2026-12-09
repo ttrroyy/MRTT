@@ -7,9 +7,41 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestBindingSharesStartupLeaseButFreshRequestReportsVKStage(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) > 1 {
+			w.Header().Set("MRTT-VK-Stage", "token-ip")
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"username": "u", "password": "p", "urls": []string{"turn:relay.example:3478?transport=udp"},
+			"expires_at": time.Now().Add(time.Minute).Unix(),
+		})
+	}))
+	defer server.Close()
+	binding := &turnBinding{provider: "vk", endpoint: server.URL, client: server.Client(), requestSlot: make(chan struct{}, 1)}
+	for range 2 {
+		_, _, urls, err := binding.credentials(context.Background())
+		if err != nil || len(urls) != 1 || urls[0] != "turn:relay.example:3478?transport=udp" {
+			t.Fatalf("unexpected lease: %v, %v", urls, err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("startup groups made duplicate binding requests")
+	}
+	_, _, _, err := binding.requestCredentials(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "другому IP") {
+		t.Fatalf("expected the VK failure stage from a fresh request, got %v", err)
+	}
+}
 
 func TestMDTTProfileRequiresTunnelBinary(t *testing.T) {
 	t.Setenv("MRTT_BINDING_DNS_DOMAIN", "mdtt.example.com")

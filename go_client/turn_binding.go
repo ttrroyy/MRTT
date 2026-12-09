@@ -9,11 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -27,6 +29,11 @@ type turnBinding struct {
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
+
+	requestSlot chan struct{}
+	cacheMu     sync.Mutex
+	recent      Credentials
+	reuseUntil  time.Time
 }
 
 var activeTurnBinding *turnBinding
@@ -88,7 +95,8 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 		client.Timeout = 90 * time.Second // the first request also waits for the DNS session
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, client: client, dns: dns}, nil
+	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, client: client, dns: dns,
+		requestSlot: make(chan struct{}, 1)}, nil
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as
@@ -102,6 +110,26 @@ func (b *turnBinding) warmUp(ctx context.Context) error {
 }
 
 func (b *turnBinding) credentials(ctx context.Context) (string, string, []string, error) {
+	return b.requestCredentials(ctx, false)
+}
+
+func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (string, string, []string, error) {
+	if b.requestSlot != nil {
+		select {
+		case b.requestSlot <- struct{}{}:
+			defer func() { <-b.requestSlot }()
+		case <-ctx.Done():
+			return "", "", nil, ctx.Err()
+		}
+	}
+	b.cacheMu.Lock()
+	if !fresh && time.Now().Before(b.reuseUntil) {
+		cached := b.recent
+		b.cacheMu.Unlock()
+		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
+	}
+	b.reuseUntil = time.Time{}
+	b.cacheMu.Unlock()
 	endpoint := b.endpoint
 	if b.dns != nil {
 		viaDNS, err := b.dns.start(ctx)
@@ -136,6 +164,9 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 		}
 		return "", "", nil, errors.New("сессия серверной привязки недоступна")
 	case http.StatusBadGateway:
+		if b.provider == "vk" {
+			return "", "", nil, vkBindingRefusal(resp.Header.Get("MRTT-VK-Stage"))
+		}
 		if b.provider == "max" {
 			switch resp.Header.Get("MRTT-MAX-Stage") {
 			case "socket":
@@ -158,9 +189,13 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 				return "", "", nil, errors.New("MAX: сервер не получил пригодные параметры TURN")
 			}
 		}
-		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ")
+		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
+	case http.StatusTooManyRequests:
+		return "", "", nil, errors.New("сервер привязки занят выдачей TURN для аккаунта (HTTP 429)")
+	case http.StatusServiceUnavailable:
+		return "", "", nil, errors.New("служба выдачи TURN временно недоступна на VPS (HTTP 503)")
 	default:
-		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ")
+		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
 		Username  string   `json:"username"`
@@ -187,7 +222,38 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
+	// Coalesce startup groups without retaining a lease across reconnects or refreshes.
+	b.cacheMu.Lock()
+	b.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
+	b.reuseUntil = time.Now().Add(3 * time.Second)
+	if expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second); expires.Before(b.reuseUntil) {
+		b.reuseUntil = expires
+	}
+	b.cacheMu.Unlock()
 	return result.Username, result.Password, urls, nil
+}
+
+func vkBindingRefusal(stage string) error {
+	switch stage {
+	case "session":
+		return errors.New("VK: VPS не получил токен из сохранённой сессии VK")
+	case "token-ip":
+		return errors.New("VK: токен привязан к другому IP, требуется заново сохранить сессию VK на сервере")
+	case "call-token":
+		return errors.New("VK: VPS не получил токен звонка (messages.getCallToken)")
+	case "calls-login":
+		return errors.New("VK: VPS не смог войти в сервис звонков VK Calls")
+	case "start-call":
+		return errors.New("VK: VPS не смог создать звонок")
+	case "call-missing":
+		return errors.New("VK: звонок недоступен, сервер не смог его восстановить")
+	case "turn":
+		return errors.New("VK: сервер не получил пригодные параметры TURN звонка")
+	case "save":
+		return errors.New("VK: VPS не смог сохранить новый звонок")
+	default:
+		return errors.New("VK: серверная выдача TURN завершилась ошибкой (HTTP 502)")
+	}
 }
 
 // bindingWorkerLimit is the server's ceiling for this config's account; workers

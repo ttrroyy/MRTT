@@ -537,6 +537,7 @@ private suspend fun performDeploy(
             exit "${'$'}result"
         """.trimIndent()
         val output = runInterruptible { ssh.exec(rootCommand(watchedInstall), timeout = CMD_TIMEOUT, stoppable = true) }
+        val installError = Regex("""MRTT_DEPLOY_ERROR\|([^\r\n]{1,240})""").find(output)?.groupValues?.get(1)
         val certPin = Regex("MRTT_ADMIN_PIN\\|(sha256/[A-Za-z0-9+/=]+)")
             .find(output)
             ?.groupValues
@@ -550,6 +551,10 @@ private suspend fun performDeploy(
             val dnsError = Regex("""MRTT_DNS_ERROR\|(.{1,200})""").find(output)?.groupValues?.get(1).orEmpty()
             if (dnsError.isNotBlank()) TunnelManager.addDeployErrorLog("MDTT не установлен: $dnsError")
             return@withContext DeployResult(true, adminApiToken, certPin, dnsKey = dnsKey, dnsError = dnsError)
+        } else if (installError != null) {
+            DeployManager.writeError(installError)
+            status = installError
+            return@withContext DeployResult(false, message = status)
         } else if (output.contains("CreateTUN") && output.contains("operation not permitted")) {
             DeployManager.writeError("Server cannot create TUN: operation not permitted")
             status = "Сервер не смог создать TUN-интерфейс"

@@ -70,7 +70,7 @@ log_warn()  { echo -e "${C_YELLOW}[!]${C_NC} $*" | tee -a "$LOG_FILE"; }
 log_error() { echo -e "${C_RED}[✗]${C_NC} $*" | tee -a "$LOG_FILE"; }
 log_step()  { echo -e "${C_CYAN}[►]${C_NC} ${C_BOLD}$*${C_NC}" | tee -a "$LOG_FILE"; }
 
-die() { log_error "$*"; exit 1; }
+die() { log_error "$*"; printf 'MRTT_DEPLOY_ERROR|%s\n' "$*"; exit 1; }
 
 prog() { echo "MRTT_PROGRESS|$1|$2"; }
 
@@ -593,10 +593,11 @@ stage_current_upgrade() {
         return 0
     fi
     upgrade_backup=$(mktemp -d "${legacy_backup:-$UPLOAD_DIR}/rollback.XXXXXXXX") || die "Не удалось создать резервную копию"
-    local path unit enabled docker_state
+    local path saved unit enabled docker_state
     for path in "${upgrade_paths[@]}"; do
         if [ -e "$path" ] || [ -L "$path" ]; then
-            cp -a --parents -- "$path" "$upgrade_backup" || die "Резервная копия: $path"
+            saved="$upgrade_backup$path"
+            mkdir -p -- "${saved%/*}" && cp -a -- "$path" "$saved" || die "Резервная копия: $path"
         fi
     done
     if command -v docker >/dev/null 2>&1; then

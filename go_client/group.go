@@ -117,6 +117,12 @@ func WorkerGroup(
 		// MAX выдаёт TURN на сессию звонка: каждой группе свой набор, иначе упрёмся в квоту одного набора.
 		hash += "#" + strconv.Itoa(groupID)
 	}
+	if len(withinWorkerLimit(workerIDs)) == 0 {
+		if signalReady != nil {
+			close(signalReady)
+		}
+		return
+	}
 	shortHash := hash
 	if len(shortHash) > 8 {
 		shortHash = shortHash[:8]
@@ -168,7 +174,14 @@ func WorkerGroup(
 		if getVkAuthMode() == "account" {
 			invalidateInjectedTurnCreds(hash)
 		}
-		u, p, urls, refreshErr := GetCreds(ctx, hash, credStreamID)
+		var u, p string
+		var urls []string
+		var refreshErr error
+		if activeTurnBinding != nil {
+			u, p, urls, refreshErr = activeTurnBinding.requestCredentials(ctx, true)
+		} else {
+			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
+		}
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
@@ -254,8 +267,18 @@ func WorkerGroup(
 					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
 				}
 				var cc chan<- string
+				var onConfigDone func(bool)
 				if getConf {
 					cc = configCh
+					var done sync.Once
+					onConfigDone = func(delivered bool) {
+						done.Do(func() {
+							if delivered {
+								atomic.StoreInt32(&configSent, 1)
+							}
+							atomic.StoreInt32(&configRequestInFlight, 0)
+						})
+					}
 				}
 
 				credsMu.RLock()
@@ -265,16 +288,12 @@ func WorkerGroup(
 
 				sessStarted := time.Now()
 				configDelivered, sessErr := RunSession(ctx, &workerTransport, peer, d, localPort,
-					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C, onConfigDone)
 
 				quotaRetry := false
 				fastRetry := false
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
+				if onConfigDone != nil {
+					onConfigDone(configDelivered)
 				}
 
 				if sessErr != nil {
@@ -328,7 +347,7 @@ func WorkerGroup(
 						// Повторный отказ: на этих кредах слотов нет — берём
 						// свежие (у них своя квота). В режиме аккаунта VK креды
 						// выдаёт приложение через авторизацию — его не дёргаем.
-						if quotaStreak >= 2 && getVkAuthMode() != "account" {
+						if quotaStreak >= 2 && (activeTurnBinding != nil || getVkAuthMode() != "account") {
 							refreshCreds("TURN quota")
 						}
 					} else if turnAllocAttrMissing {
