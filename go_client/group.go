@@ -103,7 +103,7 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
-	if activeTurnBinding != nil && groupID == 1 && activeTurnBinding.workers.demand > 0 {
+	if activeTurnBinding != nil && activeTurnBinding.provider == "max" && groupID == 1 && activeTurnBinding.workers.demand > 0 {
 		go activeTurnBinding.watchWorkerBudget(ctx, stats)
 	}
 
@@ -120,12 +120,6 @@ func WorkerGroup(
 		// MAX выдаёт TURN на сессию звонка: каждой группе свой набор, иначе упрёмся в квоту одного набора.
 		hash += "#" + strconv.Itoa(groupID)
 	}
-	if (activeTurnBinding == nil || activeTurnBinding.workers.demand == 0) && len(withinWorkerLimit(workerIDs)) == 0 {
-		if signalReady != nil {
-			close(signalReady)
-		}
-		return
-	}
 	shortHash := hash
 	if len(shortHash) > 8 {
 		shortHash = shortHash[:8]
@@ -133,7 +127,13 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
 
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	getGroupCreds := func() (string, string, []string, error) {
+		if activeTurnBinding != nil {
+			return activeTurnBinding.requestCallCredentials(ctx, false, groupID-1)
+		}
+		return GetCreds(ctx, hash, credStreamID)
+	}
+	user, pass, turnURLs, err := getGroupCreds()
 	for attempt := 1; errors.Is(err, errBindingBusy); attempt++ {
 		if attempt == 1 {
 			log.Printf("[ГРУППА #%d] Выдача TURN временно занята, ждём свободного слота", groupID)
@@ -142,7 +142,7 @@ func WorkerGroup(
 		case <-ctx.Done():
 			return
 		case <-time.After(workerRetryDelay(attempt)):
-			user, pass, turnURLs, err = GetCreds(ctx, hash, credStreamID)
+			user, pass, turnURLs, err = getGroupCreds()
 		}
 	}
 	var creds *Credentials
@@ -154,17 +154,6 @@ func WorkerGroup(
 		return
 	}
 
-	if allowed := withinWorkerLimit(workerIDs); len(allowed) < len(workerIDs) &&
-		(activeTurnBinding == nil || !activeTurnBinding.workers.negotiated()) {
-		log.Printf("[ГРУППА #%d] Сервер разрешает этому конфигу %d потоков: лишние не запускаются", groupID, bindingWorkerLimit.Load())
-		workerIDs = allowed
-		if len(workerIDs) == 0 {
-			if signalReady != nil {
-				close(signalReady)
-			}
-			return
-		}
-	}
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 	markDiagCredsReady()
 
@@ -192,7 +181,7 @@ func WorkerGroup(
 		var urls []string
 		var refreshErr error
 		if activeTurnBinding != nil {
-			u, p, urls, refreshErr = activeTurnBinding.requestCredentials(ctx, true)
+			u, p, urls, refreshErr = activeTurnBinding.requestCallCredentials(ctx, true, groupID-1)
 		} else {
 			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
 		}
@@ -318,7 +307,7 @@ func WorkerGroup(
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
 				if activeTurnBinding != nil {
-					if u, p, urls, leaseErr := activeTurnBinding.credentials(sessionCtx); leaseErr == nil {
+					if u, p, urls, leaseErr := activeTurnBinding.requestCallCredentials(sessionCtx, false, groupID-1); leaseErr == nil {
 						credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
 					}
 				}

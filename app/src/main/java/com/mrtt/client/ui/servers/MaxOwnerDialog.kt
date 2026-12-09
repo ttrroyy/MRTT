@@ -155,13 +155,9 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                         Text("Привязка MAX", style = MaterialTheme.typography.titleMedium)
                         IconButton(onClick = onClose, enabled = !busy) { Icon(Icons.Filled.Close, "Закрыть") }
                     }
-                    Text(loadError ?: if (pageReady || saved) status else "Загружаем MAX…",
+                    Text(if (saved) status else loadError ?: if (pageReady) status else "Загружаем MAX…",
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
-                        color = if (failure || loadError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (saved) {
-                        Button(onClick = onClose, modifier = Modifier.fillMaxWidth().padding(16.dp)) { Text("Готово") }
-                        return@Column
-                    }
+                        color = if (!saved && (failure || loadError != null)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         AndroidView(factory = { ctx ->
                             val browser = createAuthWebView(ctx, pageScheme == "dark", background).apply {
@@ -225,9 +221,14 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                             container.removeView(browser)
                             browser.destroy()
                         })
-                        if ((!pageReady && loadError == null && !failure) || busy) CircularProgressIndicator()
+                        if (!saved && ((!pageReady && loadError == null && !failure) || busy)) CircularProgressIndicator()
                     }
-                    if (failure || loadError != null) TextButton(onClick = {
+                    if (saved) {
+                        Button(
+                            onClick = onClose,
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+                        ) { Text("Готово") }
+                    } else if (failure || loadError != null) TextButton(onClick = {
                         if (loadError != null) {
                             pageReady = false
                             loadError = null

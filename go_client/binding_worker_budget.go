@@ -12,13 +12,15 @@ import (
 )
 
 type bindingWorkerRequest struct {
-	Provider string `json:"provider"`
-	Peer     string `json:"peer"`
-	Device   string `json:"worker_device,omitempty"`
-	Demand   int    `json:"worker_demand,omitempty"`
-	Active   int    `json:"worker_active,omitempty"`
-	Quota    bool   `json:"worker_quota,omitempty"`
-	Only     bool   `json:"worker_budget_only,omitempty"`
+	Provider    string `json:"provider"`
+	Peer        string `json:"peer"`
+	Device      string `json:"worker_device,omitempty"`
+	Demand      int    `json:"worker_demand,omitempty"`
+	Active      int    `json:"worker_active,omitempty"`
+	Quota       bool   `json:"worker_quota,omitempty"`
+	Only        bool   `json:"worker_budget_only,omitempty"`
+	CallSlot    int    `json:"call_slot,omitempty"`
+	CallSession string `json:"call_session,omitempty"`
 }
 
 type bindingClientBudget struct {
@@ -117,16 +119,16 @@ func (b *turnBinding) watchWorkerBudget(ctx context.Context, stats *Stats) {
 			continue
 		}
 		request := b.workers.report(true)
+		request.CallSession = b.callSession
 		heartbeat, cancel := context.WithTimeout(ctx, 10*time.Second)
 		response, err := b.request(heartbeat, request)
 		if err == nil {
 			var result struct {
-				Workers     int `json:"workers"`
 				FairWorkers int `json:"fair_workers"`
 			}
 			if response.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(response.Body, 512)).Decode(&result) == nil &&
-				result.FairWorkers > 0 && result.Workers > 0 {
-				b.workers.apply(min(result.FairWorkers, result.Workers))
+				result.FairWorkers > 0 {
+				b.workers.apply(min(result.FairWorkers, b.workers.demand))
 				request.Quota = false
 			}
 			response.Body.Close()

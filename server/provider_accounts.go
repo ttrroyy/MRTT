@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,6 +22,13 @@ import (
 
 var maxAccountID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 var maxConversationID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+const vkCallSlots = maxBindingWorkers / 10
+
+type vkCallState struct {
+	ID         string `json:"id"`
+	LastRepair int64  `json:"last_repair,omitempty"`
+}
 
 type maxAccount struct {
 	Transport      string            `json:"transport"`
@@ -31,18 +39,27 @@ type maxAccount struct {
 	GroupID        string            `json:"group_id,omitempty"`
 	LastRepair     int64             `json:"last_repair,omitempty"`
 	// VK only: the session cookies this VPS takes its own token with (see vk_session.go).
-	Cookies string `json:"cookies,omitempty"`
+	Cookies string        `json:"cookies,omitempty"`
+	VKCalls []vkCallState `json:"vk_calls,omitempty"`
 }
 
 func (a maxAccount) valid() bool {
 	if a.Transport == "vk" {
+		if len(a.VKCalls) >= vkCallSlots {
+			return false
+		}
+		for _, call := range a.VKCalls {
+			if call.ID != "" && !maxConversationID.MatchString(call.ID) {
+				return false
+			}
+		}
 		return len(a.Token) > 0 && len(a.Token) <= 8192 &&
 			len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
 			(a.ConversationID == "" || maxConversationID.MatchString(a.ConversationID)) &&
 			a.GroupID == "" && len(a.UserAgent) == 0 &&
 			len(a.Cookies) <= 16384 && !strings.ContainsAny(a.Cookies, "\r\n")
 	}
-	return a.Cookies == "" && (a.Transport == "web" || a.Transport == "app") &&
+	return a.Cookies == "" && len(a.VKCalls) == 0 && (a.Transport == "web" || a.Transport == "app") &&
 		len(a.Token) > 0 && len(a.Token) <= 8192 &&
 		len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
 		len(a.UserAgent) > 0 && len(a.UserAgent) <= 32 &&
@@ -181,7 +198,14 @@ type accountBindingProvider struct {
 	http  *http.Client
 	vkAPI string
 	// Tokens taken here from VK sessions, per account.
-	vkTokens vkSessionTokens
+	vkTokens  vkSessionTokens
+	vkCallsMu sync.Mutex
+	vkCalls   map[string]*vkSessionCalls
+}
+
+type vkSessionCalls struct {
+	calls [vkCallSlots]vkCallState
+	used  time.Time
 }
 
 func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {
@@ -224,6 +248,19 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if (grant.Provider == "vk") != (account.Transport == "vk") {
 		return lease, errors.New("TURN binding: account belongs to another provider")
 	}
+	if grant.callSession != "" {
+		calls := p.sessionCalls(grant.callSession)
+		if calls == nil {
+			return lease, errors.New("VK: too many concurrent call sessions")
+		}
+		call := &calls.calls[grant.callSlot]
+		lease, err := p.vkLeaseForCall(ctx, grant, account, call)
+		if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
+			call.ID, call.LastRepair = "", time.Now().Unix()
+			return p.vkLeaseForCall(ctx, grant, account, call)
+		}
+		return lease, err
+	}
 	var fetch func(maxAccount) (bindingLease, error)
 	if grant.Provider == "vk" {
 		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
@@ -240,17 +277,64 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 			return p.callLease(ctx, grant, a, token)
 		}
 	}
+	call := account.callState(grant.callSlot)
 	lease, err = fetch(account)
-	if !errors.Is(err, errCallsGone) || account.ConversationID == "" ||
-		(account.Transport != "vk" && account.GroupID == "") || time.Now().Unix()-account.LastRepair < 300 {
+	if !errors.Is(err, errCallsGone) || call.ID == "" ||
+		(account.Transport != "vk" && account.GroupID == "") || time.Now().Unix()-call.LastRepair < 300 {
 		return lease, err
 	}
 	// Retain the old configuration until the provider confirms a new call.
-	account.LastRepair = time.Now().Unix()
+	call.LastRepair = time.Now().Unix()
+	account.setCallState(grant.callSlot, call)
 	if err := p.store.save(grant.Account, account); err != nil {
 		return lease, err
 	}
-	repair := account
-	repair.ConversationID = ""
-	return fetch(repair)
+	call.ID = ""
+	account.setCallState(grant.callSlot, call)
+	return fetch(account)
+}
+
+func (p *accountBindingProvider) sessionCalls(key string) *vkSessionCalls {
+	p.vkCallsMu.Lock()
+	defer p.vkCallsMu.Unlock()
+	now := time.Now()
+	for id, calls := range p.vkCalls {
+		if now.Sub(calls.used) > 15*time.Minute {
+			delete(p.vkCalls, id)
+		}
+	}
+	if p.vkCalls == nil {
+		p.vkCalls = make(map[string]*vkSessionCalls)
+	}
+	calls := p.vkCalls[key]
+	if calls == nil {
+		if len(p.vkCalls) >= 512 {
+			return nil
+		}
+		calls = &vkSessionCalls{}
+		p.vkCalls[key] = calls
+	}
+	calls.used = now
+	return calls
+}
+
+func (a maxAccount) callState(slot int) vkCallState {
+	if slot == 0 {
+		return vkCallState{ID: a.ConversationID, LastRepair: a.LastRepair}
+	}
+	if slot > len(a.VKCalls) {
+		return vkCallState{}
+	}
+	return a.VKCalls[slot-1]
+}
+
+func (a *maxAccount) setCallState(slot int, call vkCallState) {
+	if slot == 0 {
+		a.ConversationID, a.LastRepair = call.ID, call.LastRepair
+		return
+	}
+	for len(a.VKCalls) < slot {
+		a.VKCalls = append(a.VKCalls, vkCallState{})
+	}
+	a.VKCalls[slot-1] = call
 }

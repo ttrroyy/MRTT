@@ -113,10 +113,41 @@ func evictAEAD(key []byte) {
 }
 
 type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
+	mu         sync.Mutex
+	initSeq    uint16
+	initTs     uint32
+	count      uint64
+	videoCount uint64
+	dual       atomic.Bool
+}
+
+const (
+	obfsVideoSSRCMask  uint32 = 0x80000000
+	obfsVideoThreshold        = 320
+)
+
+type mediaReplay struct {
+	primary replayWindow
+	video   replayWindow
+}
+
+// Only inspect the capability bit after authenticating the RTP header.
+func (r *mediaReplay) accept(wire []byte, state *ObfsState, acceptsDual bool) bool {
+	if len(wire) < 12 {
+		return false
+	}
+	marked := acceptsDual && wire[1]&0x80 != 0
+	window := &r.primary
+	if (marked || state.dual.Load()) && wire[1]&0x7f == 96 {
+		window = &r.video
+	}
+	if !window.accept(wire) {
+		return false
+	}
+	if marked {
+		state.dual.Store(true)
+	}
+	return true
 }
 
 func NewObfsConfig(mode string) (*ObfsConfig, error) {
@@ -186,15 +217,25 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
+	ssrc, pt := cfg.SSRC, cfg.PayloadType
+	dual := state.dual.Load()
+	step := uint32(960)
 	state.mu.Lock()
 	c := state.count
-	state.count++
+	if dual && len(payload) >= obfsVideoThreshold {
+		ssrc ^= obfsVideoSSRCMask
+		pt, step = 96, 3000
+		c = state.videoCount
+		state.videoCount++
+	} else {
+		state.count++
+	}
 	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
+	ts := state.initTs + uint32(c)*step + uint32(c>>16)
 
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
+	nonce := obfsBuildNonce(ssrc, seq, ts)
 	padRand := 0
 	if !concealed && cfg.PaddingMax > 0 {
 		var rndBuf [1]byte
@@ -216,10 +257,13 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 	}
 
 	out[0] = 0x80 | 0x20 // V=2, X=0 (no extension), P=1 (padding present)
-	out[1] = cfg.PayloadType & 0x7F
+	out[1] = pt & 0x7F
+	if dual {
+		out[1] |= 0x80
+	}
 	binary.BigEndian.PutUint16(out[2:4], seq)
 	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	binary.BigEndian.PutUint32(out[8:12], ssrc)
 
 	if concealed {
 		out[0] &^= 0x20
@@ -370,7 +414,7 @@ type wrapPacketConn struct {
 	authLog          int32
 	obfsCfg          *ObfsConfig
 	obfsWrite        *ObfsState
-	replay           replayWindow
+	replay           mediaReplay
 	sessionIn        cipher.AEAD
 	sessionOut       cipher.AEAD
 	concealedPadding bool
@@ -463,7 +507,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		c.obfsWrite = writeState
 		atomic.StoreInt32(&c.selected, 1)
-		if !c.replay.accept(raw) {
+		if !c.replay.accept(raw, c.obfsWrite, true) {
 			return 0, addr, errors.New("wrap: replay")
 		}
 		if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
@@ -482,7 +526,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if uErr != nil {
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
-	if !c.replay.accept(raw) {
+	if !c.replay.accept(raw, c.obfsWrite, true) {
 		return 0, addr, errors.New("wrap: replay")
 	}
 	return m, addr, nil

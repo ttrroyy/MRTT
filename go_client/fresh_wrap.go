@@ -91,6 +91,6 @@ func (c *obfsDirectConn) useFreshWrapKeys(salt []byte) error {
 		return err
 	}
 	c.sessionIn, c.sessionOut = in, out
-	c.replay = replayWindow{}
+	c.replay = mediaReplay{}
 	return nil
 }

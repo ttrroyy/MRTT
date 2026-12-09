@@ -17,7 +17,21 @@ type vkBindingError struct {
 func (e *vkBindingError) Error() string { return e.err.Error() }
 func (e *vkBindingError) Unwrap() error { return e.err }
 
-func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (_ bindingLease, err error) {
+func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (bindingLease, error) {
+	call := account.callState(grant.callSlot)
+	previousID := call.ID
+	lease, err := p.vkLeaseForCall(ctx, grant, account, &call)
+	if err != nil || previousID == call.ID {
+		return lease, err
+	}
+	account.setCallState(grant.callSlot, call)
+	if err := p.store.save(grant.Account, account); err != nil {
+		return bindingLease{}, &vkBindingError{stage: "save", err: err}
+	}
+	return lease, nil
+}
+
+func (p *accountBindingProvider) vkLeaseForCall(ctx context.Context, grant bindingGrant, account maxAccount, callState *vkCallState) (_ bindingLease, err error) {
 	const origin = "https://vk.ru"
 	stage := "session"
 	defer func() {
@@ -85,7 +99,8 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	if json.Unmarshal(login["session_key"], &sessionKey) != nil || sessionKey == "" {
 		return lease, errors.New("VK: no authenticated Calls session")
 	}
-	newConversation := account.ConversationID == ""
+	newConversation := callState.ID == ""
+	conversationID := callState.ID
 	if newConversation {
 		stage = "start-call"
 		id := newCallID()
@@ -104,11 +119,11 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 				break
 			}
 		}
-		account.ConversationID = id
+		conversationID = id
 	}
 	stage = "turn"
 	response, err := post("vchat.getConversationParams", url.Values{
-		"session_key": {sessionKey}, "conversationId": {account.ConversationID},
+		"session_key": {sessionKey}, "conversationId": {conversationID},
 	})
 	if err != nil {
 		return lease, err
@@ -118,12 +133,7 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	if !validBindingLease(lease, grant) {
 		return bindingLease{}, errors.New("VK: unusable TURN parameters")
 	}
-	if newConversation {
-		stage = "save"
-		if err := p.store.save(grant.Account, account); err != nil {
-			return bindingLease{}, err
-		}
-	}
+	callState.ID = conversationID
 	return lease, nil
 }
 

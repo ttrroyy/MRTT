@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -115,6 +116,7 @@ type ObfsConfig struct {
 	SSRC        uint32 // Synchronization Source — random per session
 	PayloadType uint8  // RTP payload type (111 = OPUS dynamic)
 	PaddingMax  int    // Max random padding bytes appended
+	Unified     bool
 }
 
 // NewObfsConfig creates a config with random SSRC and sane defaults.
@@ -136,12 +138,14 @@ func NewObfsConfig(mode string) (*ObfsConfig, error) {
 		SSRC:        binary.BigEndian.Uint32(buf[:]),
 		PayloadType: pt,
 		PaddingMax:  pad,
+		Unified:     normalizeObfsMode(mode) == "unified",
 	}, nil
 }
 
 func normalizeObfsMode(mode string) string {
-	if strings.EqualFold(strings.TrimSpace(mode), "video") {
-		return "video"
+	switch normalized := strings.ToLower(strings.TrimSpace(mode)); normalized {
+	case "video", "unified":
+		return normalized
 	}
 	return "audio"
 }
@@ -150,10 +154,41 @@ func normalizeObfsMode(mode string) string {
 
 // ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
 type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
+	mu         sync.Mutex
+	initSeq    uint16
+	initTs     uint32
+	count      uint64
+	videoCount uint64
+	dual       atomic.Bool
+}
+
+const (
+	obfsVideoSSRCMask  uint32 = 0x80000000
+	obfsVideoThreshold        = 320
+)
+
+type mediaReplay struct {
+	primary replayWindow
+	video   replayWindow
+}
+
+// Only inspect the capability bit after authenticating the RTP header.
+func (r *mediaReplay) accept(wire []byte, state *ObfsState, acceptsDual bool) bool {
+	if len(wire) < 12 {
+		return false
+	}
+	marked := acceptsDual && wire[1]&0x80 != 0
+	window := &r.primary
+	if (marked || state.dual.Load()) && wire[1]&0x7f == 96 {
+		window = &r.video
+	}
+	if !window.accept(wire) {
+		return false
+	}
+	if marked {
+		state.dual.Store(true)
+	}
+	return true
 }
 
 // NewObfsState creates a state with random initial seq/ts and count=0.
@@ -221,16 +256,26 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 		return nil, errors.New("obfs: empty payload")
 	}
 
+	ssrc, pt := cfg.SSRC, cfg.PayloadType
+	dual := state.dual.Load()
+	step := uint32(960)
 	state.mu.Lock()
 	c := state.count
-	state.count++
+	if dual && len(payload) >= obfsVideoThreshold {
+		ssrc ^= obfsVideoSSRCMask
+		pt, step = 96, 3000
+		c = state.videoCount
+		state.videoCount++
+	} else {
+		state.count++
+	}
 	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
+	ts := state.initTs + uint32(c)*step + uint32(c>>16)
 
 	// Build nonce from RTP fields
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
+	nonce := obfsBuildNonce(ssrc, seq, ts)
 
 	// Determine padding
 	padRand := 0
@@ -260,10 +305,13 @@ func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *
 	// RTP Header (12 bytes, no extension).
 	// Byte 0 bit layout: V(2) P(1) X(1) CC(4) — masks 0xC0/0x20/0x10/0x0F.
 	out[0] = 0x80 | 0x20 // V=2, P=1 (padding present), X=0 (no extension)
-	out[1] = cfg.PayloadType & 0x7F
+	out[1] = pt & 0x7F
+	if dual || cfg.Unified {
+		out[1] |= 0x80
+	}
 	binary.BigEndian.PutUint16(out[2:4], seq)
 	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	binary.BigEndian.PutUint32(out[8:12], ssrc)
 
 	if concealed {
 		out[0] &^= 0x20

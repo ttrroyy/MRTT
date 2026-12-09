@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -21,26 +22,34 @@ import (
 )
 
 type turnBinding struct {
-	provider string
-	endpoint string
-	grant    string
-	peer     string
-	client   *http.Client
+	provider    string
+	endpoint    string
+	grant       string
+	peer        string
+	callSession string
+	client      *http.Client
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
 
 	requestSlot  chan struct{}
-	cacheMu      sync.Mutex
+	leases       [maxVKCallSlots]bindingLeaseCache
+	callSlots    atomic.Int32
+	workers      bindingClientBudget
+	allocateOnce sync.Once
+	allocateTick <-chan time.Time
+}
+
+const maxVKCallSlots = 100 / workersPerGroup
+
+type bindingLeaseCache struct {
+	mu           sync.Mutex
 	recent       Credentials
 	reuseUntil   time.Time
 	refreshUntil time.Time
 	refreshErr   error
 	busyUntil    time.Time
 	busyErr      error
-	workers      bindingClientBudget
-	allocateOnce sync.Once
-	allocateTick <-chan time.Time
 }
 
 var activeTurnBinding *turnBinding
@@ -103,7 +112,15 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 		client.Timeout = 90 * time.Second // the first request also waits for the DNS session
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, client: client, dns: dns,
+	var callSession string
+	if provider == "vk" {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return nil, err
+		}
+		callSession = base64.RawURLEncoding.EncodeToString(id[:])
+	}
+	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, callSession: callSession, client: client, dns: dns,
 		requestSlot: make(chan struct{}, 1)}, nil
 }
 
@@ -133,7 +150,17 @@ func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
 	return b.allocateTick
 }
 
-func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ string, _ string, _ []string, requestErr error) {
+func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (string, string, []string, error) {
+	return b.requestCallCredentials(ctx, fresh, 0)
+}
+
+func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, slot int) (_ string, _ string, _ []string, requestErr error) {
+	if b.provider != "vk" {
+		slot = 0
+	}
+	if slot < 0 || slot >= len(b.leases) {
+		return "", "", nil, errors.New("неверный номер звонка VK")
+	}
 	if b.requestSlot != nil {
 		select {
 		case b.requestSlot <- struct{}{}:
@@ -142,38 +169,45 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 			return "", "", nil, ctx.Err()
 		}
 	}
-	b.cacheMu.Lock()
+	if b.callSlots.Load() == 1 {
+		slot = 0
+	}
+	cache := &b.leases[slot]
+	cache.mu.Lock()
 	cacheNow := time.Now()
-	if (!fresh && cacheNow.Before(b.reuseUntil)) || (fresh && cacheNow.Before(b.refreshUntil)) {
-		cached, err := b.recent, b.refreshErr
-		b.cacheMu.Unlock()
+	if (!fresh && cacheNow.Before(cache.reuseUntil)) || (fresh && cacheNow.Before(cache.refreshUntil)) {
+		cached, err := cache.recent, cache.refreshErr
+		cache.mu.Unlock()
 		if fresh && err != nil {
 			return "", "", nil, err
 		}
 		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
 	}
-	if cacheNow.Before(b.busyUntil) {
-		err := b.busyErr
-		b.cacheMu.Unlock()
+	if cacheNow.Before(cache.busyUntil) {
+		err := cache.busyErr
+		cache.mu.Unlock()
 		return "", "", nil, err
 	}
-	b.cacheMu.Unlock()
+	cache.mu.Unlock()
 	defer func() {
 		if requestErr == nil || ctx.Err() != nil {
 			return
 		}
-		b.cacheMu.Lock()
-		defer b.cacheMu.Unlock()
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
 		if errors.Is(requestErr, errBindingBusy) {
-			b.busyUntil = time.Now().Add(3 * time.Second)
-			b.busyErr = requestErr
+			cache.busyUntil = time.Now().Add(3 * time.Second)
+			cache.busyErr = requestErr
 		}
 		if fresh {
-			b.refreshUntil = time.Now().Add(15 * time.Second)
-			b.refreshErr = requestErr
+			cache.refreshUntil = time.Now().Add(15 * time.Second)
+			cache.refreshErr = requestErr
 		}
 	}()
-	resp, err := b.request(ctx, b.workers.report(false))
+	report := b.workers.report(false)
+	report.CallSlot = slot
+	report.CallSession = b.callSession
+	resp, err := b.request(ctx, report)
 	if err != nil {
 		if b.dns != nil {
 			return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
@@ -230,8 +264,8 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 		Password    string   `json:"password"`
 		URLs        []string `json:"urls"`
 		ExpiresAt   int64    `json:"expires_at"`
-		Workers     int64    `json:"workers"`
 		FairWorkers int      `json:"fair_workers"`
+		VKCallSlots int32    `json:"vk_call_slots"`
 		DNSDomain   string   `json:"dns_domain"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
@@ -245,28 +279,29 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 		result.ExpiresAt <= now+10 || result.ExpiresAt > now+600 {
 		return "", "", nil, errors.New("сервер выдал неполный или просроченный TURN-доступ")
 	}
-	if result.Workers > 0 {
-		bindingWorkerLimit.Store(result.Workers)
+	if b.provider == "vk" {
+		b.callSlots.Store(max(1, result.VKCallSlots))
 	}
-	b.workers.apply(result.FairWorkers)
+	if b.provider == "max" {
+		b.workers.apply(result.FairWorkers)
+	}
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
-	// All groups of this connection reuse its lease. Failed refreshes leave
-	// existing allocations and any still-valid cached credentials usable.
-	b.cacheMu.Lock()
-	b.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
+	// Each VK group reuses its own call lease. MAX keeps the shared slot.
+	cache.mu.Lock()
+	cache.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
 	cacheNow = time.Now()
 	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
-	b.reuseUntil = expires
+	cache.reuseUntil = expires
 	if fresh {
-		b.refreshUntil = cacheNow.Add(15 * time.Second)
-		b.refreshErr = nil
+		cache.refreshUntil = cacheNow.Add(15 * time.Second)
+		cache.refreshErr = nil
 	}
-	if b.refreshErr == nil && expires.Before(b.refreshUntil) {
-		b.refreshUntil = expires
+	if cache.refreshErr == nil && expires.Before(cache.refreshUntil) {
+		cache.refreshUntil = expires
 	}
-	b.cacheMu.Unlock()
+	cache.mu.Unlock()
 	return result.Username, result.Password, urls, nil
 }
 
@@ -311,23 +346,4 @@ func vkBindingRefusal(stage string) error {
 	default:
 		return errors.New("VK: серверная выдача TURN завершилась ошибкой (HTTP 502)")
 	}
-}
-
-// bindingWorkerLimit is the server's ceiling for this config's account; workers
-// above it are not started (the server would refuse their sessions anyway).
-var bindingWorkerLimit atomic.Int64
-
-// withinWorkerLimit keeps the worker IDs (numbered from 1) the server allows.
-func withinWorkerLimit(ids []int) []int {
-	limit := int(bindingWorkerLimit.Load())
-	if limit <= 0 {
-		return ids
-	}
-	kept := make([]int, 0, len(ids))
-	for _, id := range ids {
-		if id <= limit {
-			kept = append(kept, id)
-		}
-	}
-	return kept
 }

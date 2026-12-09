@@ -29,11 +29,8 @@ class SettingsStore(context: Context) {
         const val MAX_VK_HASHES = 10
         const val VK_ACCOUNT_MAX_WORKERS = MAX_VK_HASHES * WORKERS_PER_VK_GROUP
         internal fun vkCallCount(workers: Int): Int = (workers.coerceIn(1, VK_ACCOUNT_MAX_WORKERS) - 1) / WORKERS_PER_VK_GROUP + 1
-        /**
-         * VK Teams: каждая группа потоков — это отдельный гость и звонок, поэтому
-         * потолок не зависит от аккаунта и держится небольшим (6 звонков).
-         */
-        const val TEAMS_MAX_WORKERS = 6 * WORKERS_PER_VK_GROUP
+        /** VK Teams создаёт отдельный звонок для каждой группы. */
+        const val TEAMS_MAX_WORKERS = 10 * WORKERS_PER_VK_GROUP
 
         /** Стоит вместо хеша звонка там, где он обязателен (go_client/creds_teams.go). */
         const val TEAMS_LINK_PLACEHOLDER = "vkteams"
@@ -215,7 +212,11 @@ class SettingsStore(context: Context) {
         }
 
         fun normalizeObfsMode(mode: String?): String {
-            return if (mode.equals("video", ignoreCase = true)) "video" else "audio"
+            return when {
+                mode.equals("video", ignoreCase = true) -> "video"
+                mode.equals("unified", ignoreCase = true) -> "unified"
+                else -> "audio"
+            }
         }
 
         fun normalizeConnectionMode(mode: String?): String {
@@ -231,7 +232,11 @@ class SettingsStore(context: Context) {
         fun socksListenAddress(port: Int): String = "127.0.0.1:${normalizeSocksPort(port)}"
 
         fun obfsModeDisplay(mode: String): String {
-            return if (normalizeObfsMode(mode) == "video") "Видеозвонок (H.264)" else "Аудиозвонок (OPUS)"
+            return when (normalizeObfsMode(mode)) {
+                "video" -> "Видеозвонок (H.264)"
+                "unified" -> "Аудио + видео (Opus + H.264)"
+                else -> "Аудиозвонок (Opus)"
+            }
         }
 
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */

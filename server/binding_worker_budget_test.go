@@ -46,8 +46,26 @@ func TestBindingBudgetKeepsRecentHealthyCapacityAcrossTransientDip(t *testing.T)
 		t.Fatalf("temporary loss must not be used as the account capacity, got %d", got)
 	}
 	first.Quota = false
-	now = now.Add(16 * time.Second)
+	now = now.Add(10 * time.Second)
+	budgets.update("max:shared", "second", second, 100, now)
+	now = now.Add(6 * time.Second)
 	if got := budgets.update("max:shared", "first", first, 100, now); got <= 40 {
 		t.Fatalf("account must be able to probe above the last estimate, got %d", got)
+	}
+}
+
+func TestBindingBudgetSharesOnlyObservedProviderCapacity(t *testing.T) {
+	var budgets bindingWorkerBudgets
+	now := time.Unix(1000, 0)
+	first := bindingWorkerReport{Device: "a", Demand: 100, Active: 70}
+	second := bindingWorkerReport{Device: "b", Demand: 100, Active: 70}
+	budgets.update("max:shared", "first", first, 100, now)
+	if got := budgets.update("max:shared", "second", second, 100, now); got != 100 {
+		t.Fatalf("no observed quota, want the requested 100, got %d", got)
+	}
+	first.Quota = true
+	now = now.Add(5 * time.Second)
+	if got := budgets.update("max:shared", "first", first, 100, now); got != 70 {
+		t.Fatalf("expected half of the 140 usable streams, got %d", got)
 	}
 }

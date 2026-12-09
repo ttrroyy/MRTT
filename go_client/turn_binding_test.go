@@ -49,6 +49,51 @@ func TestBindingSharesStartupLeaseButFreshRequestReportsVKStage(t *testing.T) {
 	}
 }
 
+func TestBindingKeepsVKCallLeasesApartAndReusesLegacyLease(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			var request bindingWorkerRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			reply := map[string]any{
+				"username": "first-call", "password": "test", "urls": []string{"turn:relay.example.test:3478"},
+				"expires_at": time.Now().Add(time.Minute).Unix(),
+			}
+			if supported {
+				reply["vk_call_slots"] = maxVKCallSlots
+				if request.CallSlot == 1 {
+					reply["username"] = "second-call"
+				}
+			}
+			json.NewEncoder(w).Encode(reply)
+		}))
+		binding := &turnBinding{provider: "vk", endpoint: server.URL, client: server.Client()}
+		wantUser, wantRequests := "first-call", int32(1)
+		if supported {
+			wantUser, wantRequests = "second-call", 2
+		}
+		for _, slot := range []int{0, 1, 1} {
+			user, _, _, err := binding.requestCallCredentials(context.Background(), false, slot)
+			expected := "first-call"
+			if slot == 1 {
+				expected = wantUser
+			}
+			if err != nil || user != expected {
+				t.Fatalf("slot %d returned %q, want %q (%v)", slot, user, expected, err)
+			}
+		}
+		server.Close()
+		if requests.Load() != wantRequests {
+			t.Fatalf("supported=%t requests=%d, want %d", supported, requests.Load(), wantRequests)
+		}
+	}
+}
+
 func TestMDTTProfileRequiresTunnelBinary(t *testing.T) {
 	t.Setenv("MRTT_BINDING_DNS_DOMAIN", "mdtt.example.com")
 	t.Setenv("MRTT_BINDING_DNS_KEY", "0123456789abcdef0123456789abcdef")
@@ -80,7 +125,7 @@ func TestBindingCoalescesBusyRepliesAndResumes(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("groups retried independently during a shared cooldown")
 	}
-	b.busyUntil = time.Time{}
+	b.leases[0].busyUntil = time.Time{}
 	if user, _, _, err := b.credentials(context.Background()); err != nil || user != "u" || calls.Load() != 2 {
 		t.Fatalf("group did not resume after cooldown: %v", err)
 	}

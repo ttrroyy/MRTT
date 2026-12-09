@@ -96,8 +96,6 @@ object TunnelManager {
     /** Epoch ms когда текущий Go-процесс стал running; 0 если не подключён. */
     val connectedSinceMs = MutableStateFlow(0L)
     val logs = MutableStateFlow<List<LogEntry>>(emptyList())
-    // shortcut: переключатель «Активное логирование» живёт до перезапуска приложения; сохранять в SettingsStore, если попросят.
-    val loggingEnabled = MutableStateFlow(true)
     val unreadErrorCount = MutableStateFlow(0)
     /**
      * Последняя фатальная ошибка запуска, переживающая clearLogs(). Без этого
@@ -264,8 +262,6 @@ object TunnelManager {
     }
 
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
-        // Ошибки пишутся всегда: без них не понять, почему не подключилось.
-        if (!loggingEnabled.value && !isError) return
         if (isError) {
             val list = logs.value
             if (list.none { it.key == key }) {

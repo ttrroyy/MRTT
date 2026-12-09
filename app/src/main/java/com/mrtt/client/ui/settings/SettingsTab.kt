@@ -400,7 +400,7 @@ private fun TransportNetworkOptions(store: SettingsStore, enabled: Boolean) {
         val custom by store.goDnsCustom.collectAsStateWithLifecycle(initialValue = "")
         val doh by store.goDnsDohCustom.collectAsStateWithLifecycle(initialValue = "")
         var dnsEditor by remember { mutableStateOf<String?>(null) }
-            MrttChoice("Тип медиапотока", obfs, listOf("audio" to "Аудио", "video" to "Видео"), enabled) {
+            MrttChoice("Тип медиапотока", obfs, listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Аудио + видео"), enabled) {
                 scope.launch { store.saveObfsMode(it) }
             }
             MrttChoice("DNS", dns, listOf("yandex" to "Яндекс", "cloudflare" to "Cloudflare", "google" to "Google",

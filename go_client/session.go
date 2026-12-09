@@ -52,7 +52,7 @@ type obfsDirectConn struct {
 	wrapKey          []byte
 	cfg              *ObfsConfig
 	writeState       *ObfsState
-	replay           replayWindow
+	replay           mediaReplay
 	sessionIn        cipher.AEAD
 	sessionOut       cipher.AEAD
 	concealedPadding bool
@@ -91,7 +91,7 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if unwrapErr != nil {
 			continue
 		}
-		if !c.replay.accept(wire[:n]) {
+		if !c.replay.accept(wire[:n], c.writeState, c.cfg.Unified) {
 			continue
 		}
 		return m, nil
@@ -351,7 +351,7 @@ func RunSession(
 			readBufLen := readBufSize + obfsMaxOverhead
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
-			var replay replayWindow
+			var replay mediaReplay
 			for {
 				n, _, readErr := relay.ReadFrom(buf)
 				if readErr != nil {
@@ -368,7 +368,7 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 						continue
 					}
-					if !replay.accept(payload) {
+					if !replay.accept(payload, obfsWriteState, dtlsObfsCfg.Unified) {
 						continue
 					}
 					payload = plain[:m]
@@ -892,7 +892,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		defer sessCancel()
 		buf := make([]byte, readBufSize+obfsMaxOverhead)
 		plain := make([]byte, readBufSize)
-		var replay replayWindow
+		var replay mediaReplay
 		for {
 			n, _, err := relay.ReadFrom(buf)
 			if err != nil {
@@ -907,7 +907,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 				if err != nil {
 					continue
 				}
-				if !replay.accept(payload) {
+				if !replay.accept(payload, obfsWriteState, obfsCfg.Unified) {
 					continue
 				}
 				payload = plain[:m]

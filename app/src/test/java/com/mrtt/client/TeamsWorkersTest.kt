@@ -9,7 +9,7 @@ class TeamsWorkersTest {
         assertEquals(10, SettingsStore.teamsWorkers(0))
         assertEquals(10, SettingsStore.teamsWorkers(19))
         assertEquals(40, SettingsStore.teamsWorkers(40))
-        assertEquals(60, SettingsStore.teamsWorkers(100))
-        assertEquals(SettingsStore.TEAMS_MAX_WORKERS, 60)
+        assertEquals(100, SettingsStore.teamsWorkers(110))
+        assertEquals(100, SettingsStore.TEAMS_MAX_WORKERS)
     }
 }

@@ -517,13 +517,6 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		return
 	}
 
-	releaseSession, allowed := acquireRawSession(wrapKeyID(password))
-	if !allowed {
-		clientConn.Write([]byte("DENIED:worker_limit"))
-		return
-	}
-	defer releaseSession()
-
 	dbMutex.Lock()
 	assignedIP, routing, denial := authorizeRawLocked(deviceID, password, isGetConf)
 	if denial != "" {

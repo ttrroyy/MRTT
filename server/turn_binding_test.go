@@ -98,7 +98,7 @@ func TestTurnBindingPassesOnlyAssignedAccountAndRevokes(t *testing.T) {
 	for _, step := range []struct {
 		device string
 		want   int
-	}{{"a", 100}, {"b", 50}, {"a", 50}} {
+	}{{"a", 100}, {"b", 100}, {"a", 100}} {
 		res := report(step.device)
 		var budget bindingLease
 		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &budget) != nil || budget.FairWorkers != step.want ||

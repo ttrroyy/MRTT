@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -92,8 +93,8 @@ internal fun MrttProfiles(onOpened: () -> Unit, onTransport: () -> Unit, scanQr:
             adding = false
             if (!running && !connecting && imported.profiles.size == 1) {
                 store.applyProfile(context, imported.profiles.first().id)
-                onOpened()
-            } else snack.showSnackbar("Добавлено профилей: ${imported.profiles.size}")
+            }
+            snack.showSnackbar("Добавлено профилей: ${imported.profiles.size}")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -194,7 +195,7 @@ internal fun MrttProfiles(onOpened: () -> Unit, onTransport: () -> Unit, scanQr:
                                 })
                             }
                         }
-                        if (profiles.isNotEmpty()) TextButton(enabled = !pinging, onClick = {
+                        if (profiles.isNotEmpty()) IconButton(enabled = !pinging, onClick = {
                             val snapshot = profiles
                             scope.launch {
                                 pinging = true
@@ -202,7 +203,10 @@ internal fun MrttProfiles(onOpened: () -> Unit, onTransport: () -> Unit, scanQr:
                                 try { for (profile in snapshot) pings[profile.id] = PingHelper.measurePing(context, profile) }
                                 finally { pinging = false }
                             }
-                        }) { Text(if (pinging) "Пинг…" else "Пинг") }
+                        }) {
+                            if (pinging) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Filled.Bolt, "Проверить пинг профилей")
+                        }
                     }
                     if (loadedProfiles != null && profiles.isEmpty()) Text(
                         "Профилей пока нет. Нажмите +, чтобы добавить.",

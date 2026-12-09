@@ -82,13 +82,13 @@ func (c *wrapPacketConn) acceptFreshWrap(hello []byte, peer net.Addr) ([]byte, n
 			}
 			c.sessionIn, c.sessionOut = in, out
 			c.concealedPadding = concealedPadding
-			c.replay = replayWindow{}
-			c.replay.accept(packet)
+			c.replay = mediaReplay{}
+			c.replay.accept(packet, c.obfsWrite, true)
 			return plain[:m], addr, nil
 		}
 		// A lost challenge can be requested again on the same connection.
 		if m, err := obfsUnwrapPacket(c.key, packet, plain); err == nil &&
-			bytes.Equal(plain[:m], hello) && c.replay.accept(packet) {
+			bytes.Equal(plain[:m], hello) && c.replay.accept(packet, c.obfsWrite, true) {
 			if _, err := c.WriteTo(reply, peer); err != nil {
 				return nil, nil, err
 			}

@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	bindingWorkerTTL        = 30 * time.Second
+	bindingWorkerTTL        = 15 * time.Second
 	bindingWorkerPeakWindow = 25 * time.Second
 )
 
@@ -57,13 +57,13 @@ func (b *bindingWorkerBudgets) update(account, profile string, report bindingWor
 	}
 	entry := b.accounts[account]
 	if entry == nil {
-		entry = &bindingWorkerAccount{capacity: maxBindingWorkers, adjusted: now, clients: make(map[string]bindingWorkerClient)}
+		entry = &bindingWorkerAccount{adjusted: now, clients: make(map[string]bindingWorkerClient)}
 		b.accounts[account] = entry
 	}
 	key := profile + "\x00" + report.Device
 	demand := min(limit, report.Demand)
 	if _, exists := entry.clients[key]; !exists && len(entry.clients) >= 512 {
-		return 1
+		return demand
 	}
 	client := entry.clients[key]
 	client.key, client.demand, client.lastSeen = key, demand, now
@@ -86,15 +86,15 @@ func (b *bindingWorkerBudgets) update(account, profile string, report bindingWor
 		entry.lastQuota = now
 		if totalPeak > 0 && now.Sub(entry.adjusted) >= 5*time.Second {
 			// A loss or ramp-up in one report does not measure relay capacity.
-			entry.capacity = max(len(clients), min(entry.capacity, totalPeak))
+			entry.capacity = max(len(clients), totalPeak)
 			entry.adjusted = now
 		}
-	} else if totalDemand > entry.capacity && now.Sub(entry.lastQuota) >= 15*time.Second &&
+	} else if entry.capacity > 0 && totalDemand > entry.capacity && now.Sub(entry.lastQuota) >= 15*time.Second &&
 		now.Sub(entry.adjusted) >= 15*time.Second {
 		entry.capacity = min(totalDemand, entry.capacity+max(1, min(8, entry.capacity/8)))
 		entry.adjusted = now
 	}
-	if len(clients) == 1 {
+	if len(clients) == 1 || entry.capacity == 0 {
 		return demand
 	}
 	remaining := max(entry.capacity, len(clients))
