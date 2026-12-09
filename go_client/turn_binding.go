@@ -36,6 +36,7 @@ type turnBinding struct {
 	reuseUntil   time.Time
 	refreshUntil time.Time
 	refreshErr   error
+	workers      bindingClientBudget
 }
 
 var activeTurnBinding *turnBinding
@@ -147,22 +148,7 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 			}
 		}()
 	}
-	endpoint := b.endpoint
-	if b.dns != nil {
-		viaDNS, err := b.dns.start(ctx)
-		if err != nil {
-			return "", "", nil, err
-		}
-		endpoint = viaDNS
-	}
-	payload, _ := json.Marshal(map[string]string{"provider": b.provider, "peer": b.peer})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", "", nil, errors.New("неверный адрес сервера привязки TURN")
-	}
-	req.Header.Set("Authorization", "Bearer "+b.grant)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.request(ctx, b.workers.report(false))
 	if err != nil {
 		if b.dns != nil {
 			return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
@@ -215,12 +201,13 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
-		Username  string   `json:"username"`
-		Password  string   `json:"password"`
-		URLs      []string `json:"urls"`
-		ExpiresAt int64    `json:"expires_at"`
-		Workers   int64    `json:"workers"`
-		DNSDomain string   `json:"dns_domain"`
+		Username    string   `json:"username"`
+		Password    string   `json:"password"`
+		URLs        []string `json:"urls"`
+		ExpiresAt   int64    `json:"expires_at"`
+		Workers     int64    `json:"workers"`
+		FairWorkers int      `json:"fair_workers"`
+		DNSDomain   string   `json:"dns_domain"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
@@ -236,6 +223,7 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 	if result.Workers > 0 {
 		bindingWorkerLimit.Store(result.Workers)
 	}
+	b.workers.apply(result.FairWorkers)
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
@@ -257,6 +245,26 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 	}
 	b.cacheMu.Unlock()
 	return result.Username, result.Password, urls, nil
+}
+
+func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
+	endpoint := b.endpoint
+	if b.dns != nil {
+		viaDNS, err := b.dns.start(ctx)
+		if err != nil {
+			return nil, err
+		}
+		endpoint = viaDNS
+	}
+	payload.Provider, payload.Peer = b.provider, b.peer
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.grant)
+	req.Header.Set("Content-Type", "application/json")
+	return b.client.Do(req)
 }
 
 func vkBindingRefusal(stage string) error {

@@ -212,6 +212,10 @@ func main() {
 		log.Fatal(err)
 	}
 	activeTurnBinding = binding
+	if binding != nil {
+		binding.workers.device = *deviceID
+		binding.workers.demand = min(100, max(1, *numW))
+	}
 	if *vkAuthMode != "account" && *vkAuthMode != vkAuthModeTeams {
 		log.Fatal("[VK] Ошибка: допустимы режимы авторизации account и teams")
 	}

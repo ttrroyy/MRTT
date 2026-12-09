@@ -84,9 +84,34 @@ func TestTurnBindingPassesOnlyAssignedAccountAndRevokes(t *testing.T) {
 	if request := <-accountCalls; request["account"] != "assigned-account" {
 		t.Fatalf("unexpected account: %s", request["account"])
 	}
+	report := func(device string) *httptest.ResponseRecorder {
+		payload, _ := json.Marshal(map[string]any{
+			"provider": "max", "peer": "vpn.test:56000",
+			"worker_device": device, "worker_demand": 100, "worker_budget_only": true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/turn-binding", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString(secret))
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	for _, step := range []struct {
+		device string
+		want   int
+	}{{"a", 100}, {"b", 50}, {"a", 50}} {
+		res := report(step.device)
+		var budget bindingLease
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &budget) != nil || budget.FairWorkers != step.want ||
+			budget.Username != "" || len(accountCalls) != 0 {
+			t.Fatalf("expected a budget of %d without a TURN lease, code=%d budget=%d", step.want, res.Code, budget.FairWorkers)
+		}
+	}
 	delete(registry.Grants, grantID)
 	save()
 	if res := call("max", "vpn.test:56000"); res.Code != http.StatusForbidden {
 		t.Fatalf("revoked grant: %d", res.Code)
+	}
+	if res := report("a"); res.Code != http.StatusForbidden {
+		t.Fatalf("revoked grant requested a worker budget: %d", res.Code)
 	}
 }

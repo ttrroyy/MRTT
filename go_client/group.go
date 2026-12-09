@@ -103,6 +103,9 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
+	if activeTurnBinding != nil && groupID == 1 && activeTurnBinding.workers.demand > 0 {
+		go activeTurnBinding.watchWorkerBudget(ctx, stats)
+	}
 
 	// Doze-mode пауза
 	for atomic.LoadInt32(pauseFlag) != 0 {
@@ -117,7 +120,7 @@ func WorkerGroup(
 		// MAX выдаёт TURN на сессию звонка: каждой группе свой набор, иначе упрёмся в квоту одного набора.
 		hash += "#" + strconv.Itoa(groupID)
 	}
-	if len(withinWorkerLimit(workerIDs)) == 0 {
+	if (activeTurnBinding == nil || activeTurnBinding.workers.demand == 0) && len(withinWorkerLimit(workerIDs)) == 0 {
 		if signalReady != nil {
 			close(signalReady)
 		}
@@ -148,7 +151,8 @@ func WorkerGroup(
 		return
 	}
 
-	if allowed := withinWorkerLimit(workerIDs); len(allowed) < len(workerIDs) {
+	if allowed := withinWorkerLimit(workerIDs); len(allowed) < len(workerIDs) &&
+		(activeTurnBinding == nil || !activeTurnBinding.workers.negotiated()) {
 		log.Printf("[ГРУППА #%d] Сервер разрешает этому конфигу %d потоков: лишние не запускаются", groupID, bindingWorkerLimit.Load())
 		workerIDs = allowed
 		if len(workerIDs) == 0 {
@@ -269,6 +273,14 @@ func WorkerGroup(
 				if ctx.Err() != nil {
 					return
 				}
+				sessionCtx, releaseWorker := ctx, func() {}
+				if activeTurnBinding != nil {
+					sessionCtx, releaseWorker = activeTurnBinding.workers.acquire(ctx, wid)
+				}
+				if ctx.Err() != nil {
+					releaseWorker()
+					return
+				}
 
 				getConf := false
 				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
@@ -295,13 +307,18 @@ func WorkerGroup(
 				credsMu.RUnlock()
 
 				sessStarted := time.Now()
-				configDelivered, sessErr := RunSession(ctx, &workerTransport, peer, d, localPort,
+				configDelivered, sessErr := RunSession(sessionCtx, &workerTransport, peer, d, localPort,
 					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C, onConfigDone)
+				resized := sessionCtx.Err() != nil && ctx.Err() == nil
+				releaseWorker()
 
 				quotaRetry := false
 				fastRetry := false
 				if onConfigDone != nil {
 					onConfigDone(configDelivered)
+				}
+				if resized {
+					continue
 				}
 
 				if sessErr != nil {
@@ -350,6 +367,9 @@ func WorkerGroup(
 					}
 					attempt++
 					if isTurnQuota {
+						if activeTurnBinding != nil {
+							activeTurnBinding.workers.quota.Store(true)
+						}
 						quotaStreak++
 						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (%d-й раз подряд), повтор через %v: %s", wid, quotaStreak, quotaRetryDelay(quotaStreak).Truncate(time.Second), errStr)
 						// Повторный отказ: на этих кредах слотов нет — берём

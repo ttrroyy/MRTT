@@ -34,12 +34,13 @@ type bindingRegistry struct {
 }
 
 type bindingLease struct {
-	Username  string   `json:"username"`
-	Password  string   `json:"password"`
-	URLs      []string `json:"urls"`
-	ExpiresAt int64    `json:"expires_at"`
-	Workers   int      `json:"workers,omitempty"`    // the most raw sessions the config may open
-	DNSDomain string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Username    string   `json:"username"`
+	Password    string   `json:"password"`
+	URLs        []string `json:"urls"`
+	ExpiresAt   int64    `json:"expires_at"`
+	Workers     int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	FairWorkers int      `json:"fair_workers,omitempty"`
+	DNSDomain   string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -83,6 +84,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
+	var budgets bindingWorkerBudgets
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -119,6 +121,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		var request struct {
 			Provider string `json:"provider"`
 			Peer     string `json:"peer"`
+			bindingWorkerReport
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -129,6 +132,25 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		account := grant.Provider + ":" + grant.Account
+		report := request.bindingWorkerReport
+		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
+			report.Demand <= maxBindingWorkers && report.Active >= 0 && report.Active <= report.Demand
+		if report.Only {
+			if !hasReport {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			limit, err := bindingProfileLimit(grant, registry, now)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			writeAdminJSON(w, http.StatusOK, map[string]int{
+				"workers":      limit,
+				"fair_workers": budgets.update(account, hex.EncodeToString(digest[:]), report, limit, time.Now()),
+			})
+			return
+		}
 		accountMu.Lock()
 		if inFlight[account] >= 4 {
 			accountMu.Unlock()
@@ -205,19 +227,28 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		limits, err := readWorkerLimits(workerLimitsFile)
+		lease.Workers, err = bindingProfileLimit(grant, current, time.Now().Unix())
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if grant.PasswordID == "" {
-			lease.Workers = limits.limitFor("", grant.Provider, grant.Account)
-		} else {
-			lease.Workers = limits.profileLimit(grant.PasswordID, maps.Values(current.Grants), time.Now().Unix())
+		if hasReport {
+			lease.FairWorkers = budgets.update(account, hex.EncodeToString(digest[:]), report, lease.Workers, time.Now())
 		}
 		lease.DNSDomain = currentMDTTDomain()
 		writeAdminJSON(w, http.StatusOK, lease)
 	}
+}
+
+func bindingProfileLimit(grant bindingGrant, registry bindingRegistry, now int64) (int, error) {
+	limits, err := readWorkerLimits(workerLimitsFile)
+	if err != nil {
+		return 0, err
+	}
+	if grant.PasswordID == "" {
+		return limits.limitFor("", grant.Provider, grant.Account), nil
+	}
+	return limits.profileLimit(grant.PasswordID, maps.Values(registry.Grants), now), nil
 }
 
 func (grant bindingGrant) passwordActive() bool {
