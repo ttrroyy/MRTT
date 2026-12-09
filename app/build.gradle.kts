@@ -23,7 +23,7 @@ android {
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 263
+        versionCode = 264
         versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -81,6 +81,7 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 }
 
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
+	requestAdmission := make(chan struct{}, 64)
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
@@ -99,8 +100,8 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		select {
-		case requestSlots <- struct{}{}:
-			defer func() { <-requestSlots }()
+		case requestAdmission <- struct{}{}:
+			defer func() { <-requestAdmission }()
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -149,6 +150,15 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				"workers":      limit,
 				"fair_workers": budgets.update(account, hex.EncodeToString(digest[:]), report, limit, time.Now()),
 			})
+			return
+		}
+		// Lightweight budget heartbeats must still reach the server while all
+		// provider lease requests are in flight.
+		select {
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		accountMu.Lock()

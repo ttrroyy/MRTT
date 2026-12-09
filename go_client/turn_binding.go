@@ -36,6 +36,8 @@ type turnBinding struct {
 	reuseUntil   time.Time
 	refreshUntil time.Time
 	refreshErr   error
+	busyUntil    time.Time
+	busyErr      error
 	workers      bindingClientBudget
 }
 
@@ -136,18 +138,27 @@ func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (_ str
 		}
 		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
 	}
-	b.reuseUntil = time.Time{}
-	b.cacheMu.Unlock()
-	if fresh {
-		defer func() {
-			if requestErr != nil && ctx.Err() == nil {
-				b.cacheMu.Lock()
-				b.refreshUntil = time.Now().Add(15 * time.Second)
-				b.refreshErr = requestErr
-				b.cacheMu.Unlock()
-			}
-		}()
+	if cacheNow.Before(b.busyUntil) {
+		err := b.busyErr
+		b.cacheMu.Unlock()
+		return "", "", nil, err
 	}
+	b.cacheMu.Unlock()
+	defer func() {
+		if requestErr == nil || ctx.Err() != nil {
+			return
+		}
+		b.cacheMu.Lock()
+		defer b.cacheMu.Unlock()
+		if errors.Is(requestErr, errBindingBusy) {
+			b.busyUntil = time.Now().Add(3 * time.Second)
+			b.busyErr = requestErr
+		}
+		if fresh {
+			b.refreshUntil = time.Now().Add(15 * time.Second)
+			b.refreshErr = requestErr
+		}
+	}()
 	resp, err := b.request(ctx, b.workers.report(false))
 	if err != nil {
 		if b.dns != nil {

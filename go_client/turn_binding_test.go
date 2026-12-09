@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,6 +55,34 @@ func TestMDTTProfileRequiresTunnelBinary(t *testing.T) {
 	t.Setenv("MRTT_DNS_TUNNEL_BIN", "")
 	if cfg, err := loadDNSTunnel(nil); cfg != nil || err == nil {
 		t.Fatalf("loadDNSTunnel = %v, %v; want a configuration error", cfg, err)
+	}
+}
+
+func TestBindingCoalescesBusyRepliesAndResumes(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"username": "u", "password": "p", "urls": []string{"turn:relay.example:3478"},
+			"expires_at": time.Now().Add(time.Minute).Unix(),
+		})
+	}))
+	defer server.Close()
+	b := &turnBinding{provider: "max", endpoint: server.URL, client: server.Client(), requestSlot: make(chan struct{}, 1)}
+	for range 10 {
+		if _, _, _, err := b.credentials(context.Background()); !errors.Is(err, errBindingBusy) {
+			t.Fatalf("expected temporary admission error: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("groups retried independently during a shared cooldown")
+	}
+	b.busyUntil = time.Time{}
+	if user, _, _, err := b.credentials(context.Background()); err != nil || user != "u" || calls.Load() != 2 {
+		t.Fatalf("group did not resume after cooldown: %v", err)
 	}
 }
 

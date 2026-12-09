@@ -115,3 +115,61 @@ func TestTurnBindingPassesOnlyAssignedAccountAndRevokes(t *testing.T) {
 		t.Fatalf("revoked grant requested a worker budget: %d", res.Code)
 	}
 }
+
+func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
+	dir := t.TempDir()
+	path, socket := filepath.Join(dir, "registry.json"), filepath.Join(dir, "adapter.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived, release := make(chan struct{}, 16), make(chan struct{})
+	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusBadGateway)
+	})}
+	go adapter.Serve(listener)
+	t.Cleanup(func() { close(release); _ = adapter.Close(); _ = listener.Close() })
+	registry := bindingRegistry{Sockets: map[string]string{"max": socket}, Grants: make(map[string]bindingGrant)}
+	secrets := make([]string, 4)
+	for id := range secrets {
+		secret := bytes.Repeat([]byte{byte(id + 1)}, sha256.Size)
+		digest := sha256.Sum256(secret)
+		secrets[id] = base64.RawURLEncoding.EncodeToString(secret)
+		registry.Grants[hex.EncodeToString(digest[:])] = bindingGrant{
+			Provider: "max", Account: "owner-" + strconv.Itoa(id), Peer: "vpn.test:56000",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(),
+		}
+	}
+	if err := writeBindingRegistry(path, registry); err != nil {
+		t.Fatal(err)
+	}
+	handle := turnBindingHandler(path, nil)
+	call := func(secret, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/turn-binding", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		reply := httptest.NewRecorder()
+		handle.ServeHTTP(reply, req)
+		return reply
+	}
+	for _, secret := range secrets {
+		for range 4 {
+			go call(secret, `{"provider":"max","peer":"vpn.test:56000"}`)
+		}
+	}
+	deadline := time.After(5 * time.Second)
+	for range 16 {
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatal("provider queue did not fill")
+		}
+	}
+	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000"}`); res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("provider queue exceeded its configured limit: %d", res.Code)
+	}
+	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000","worker_device":"a","worker_demand":10,"worker_budget_only":true}`); res.Code != http.StatusOK {
+		t.Fatalf("budget heartbeat blocked by provider queue: %d", res.Code)
+	}
+}

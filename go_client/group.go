@@ -134,7 +134,10 @@ func WorkerGroup(
 
 	credStreamID := groupID * 100
 	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
-	for attempt := 1; attempt <= 4 && errors.Is(err, errBindingBusy); attempt++ {
+	for attempt := 1; errors.Is(err, errBindingBusy); attempt++ {
+		if attempt == 1 {
+			log.Printf("[ГРУППА #%d] Выдача TURN временно занята, ждём свободного слота", groupID)
+		}
 		select {
 		case <-ctx.Done():
 			return
