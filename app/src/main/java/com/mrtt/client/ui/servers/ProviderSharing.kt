@@ -38,7 +38,7 @@ private fun accountReadError(error: Exception): String = when (error) {
 }
 
 @Composable
-internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, onClose: () -> Unit) {
+internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, onSaved: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var id by remember { mutableStateOf(existingId ?: "vk-owner") }
@@ -49,10 +49,6 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
             if (existingId == null) OutlinedTextField(id, { id = it.take(64) }, label = { Text("ID аккаунта на VPS") },
                 singleLine = true, shape = MaterialTheme.shapes.small)
             Text("Войдите в нужный VK. Новый ID добавит аккаунт; тот же ID обновит существующую привязку и сохранит ссылки.")
-            TextButton(enabled = !busy, onClick = {
-                VkAuthWebViewManager.clearVkAuthCookies()
-                message = "Следующий вход откроет форму авторизации VK."
-            }) { Text("Сменить аккаунт VK") }
             if (message.isNotBlank()) Text(message)
         }
     }, confirmButton = {
@@ -62,19 +58,23 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
                 busy = true
                 try {
                     if (!VkAuthWebViewManager.hasVkSessionCookie()) VkAuthWebViewManager.loginOnly(context).getOrThrow()
-                    val token = VkAuthWebViewManager.obtainAccessToken(context).getOrThrow()
-                    // VK binds a token to the IP that took it: the VPS takes its own from this session.
-                    val cookies = android.webkit.CookieManager.getInstance().getCookie("https://login.vk.ru/").orEmpty()
-                        .takeIf { "remixsid=" in it && it.length <= 16384 && '\r' !in it && '\n' !in it }.orEmpty()
+                    val session = VkCallHashGenerator.webSession(context)
+                    if (session == null) {
+                        message = "VK не выдал доступ для текущей сессии. Проверьте вход в VK и повторите."
+                        return@launch
+                    }
+                    val (token, cookies) = session
+                    // The VPS gets its own IP-bound token from the same VK session.
                     val bytes = JSONObject().put("transport", "vk").put("token", token)
                         .put("device_id", UUID.randomUUID().toString())
-                        .apply { if (cookies.isNotEmpty()) put("cookies", cookies) }.toString().toByteArray()
+                        .put("cookies", cookies).toString().toByteArray()
                     try {
                         withContext(Dispatchers.IO) {
                             ManagedServerSSH.connect(context, server).use { it.runRoot(providerImportCommand(idToSave), bytes) }
                         }
                     } finally { bytes.fill(0) }
                     message = "Аккаунт $idToSave сохранён на VPS."
+                    onSaved()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -94,6 +94,7 @@ internal fun ProviderAccountFields(
     onSelected: (Map<String, String>) -> Unit,
     onPreferred: (String) -> Unit,
     manage: Boolean = false,
+    onAccountList: (Result<Map<String, String>>?) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -110,8 +111,10 @@ internal fun ProviderAccountFields(
     LaunchedEffect(server.id, revision) {
         busy = true
         message = ""
+        onAccountList(null)
         try {
             accounts = listServerAccounts(context, server)
+            onAccountList(Result.success(accounts))
             if (accounts.isEmpty()) message = "На VPS пока нет аккаунтов. Привяжите VK или MAX."
             if (manage) accountLimits = runCatching { loadWorkerLimits(context, server, emptyList()).accounts }.getOrDefault(accountLimits)
         } catch (e: CancellationException) {
@@ -119,6 +122,7 @@ internal fun ProviderAccountFields(
         } catch (e: Exception) {
             accounts = emptyMap()
             message = accountReadError(e)
+            onAccountList(Result.failure(e))
         } finally { busy = false }
     }
 
@@ -175,9 +179,9 @@ internal fun ProviderAccountFields(
         if (message.isNotEmpty()) Text(if (!manage && accounts.isEmpty()) "На VPS нет привязанных аккаунтов: конфиг будет без серверной привязки, её можно добавить позже. Раздел «Управление аккаунтами» находится в «Пользователях»." else message)
     }
     refreshAccount?.let { (provider, id) ->
-        val close: () -> Unit = { refreshAccount = null; revision++ }
-        if (provider == "max") MaxOwnerDialog(server, id.takeIf(String::isNotBlank), onClose = close)
-        else VkOwnerDialog(server, id.takeIf(String::isNotBlank), onClose = close)
+        val close: () -> Unit = { refreshAccount = null }
+        if (provider == "max") MaxOwnerDialog(server, id.takeIf(String::isNotBlank), onSaved = { revision++ }, onClose = close)
+        else VkOwnerDialog(server, id.takeIf(String::isNotBlank), onSaved = { revision++ }, onClose = close)
     }
     pendingRemove?.let { id ->
         MrttDialog(onDismissRequest = { if (!removing) pendingRemove = null }, title = { Text("Удалить аккаунт?") }, text = {
@@ -300,7 +304,19 @@ internal fun AccountSlots(
             error = accountReadError(e)
         }
     }
-    val loaded = accounts
+    AccountSlotFields(accounts, error, selected, defaultProvider, enabled, onSelected, onDefaultProvider)
+}
+
+@Composable
+internal fun AccountSlotFields(
+    loaded: Map<String, String>?,
+    error: String?,
+    selected: Map<String, String>,
+    defaultProvider: String,
+    enabled: Boolean,
+    onSelected: (Map<String, String>) -> Unit,
+    onDefaultProvider: (String) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for ((provider, title) in listOf("vk" to "Аккаунт VK", "max" to "Аккаунт MAX")) {
             val options = listOf("" to "Нет") + loaded.orEmpty().filterValues { it == provider }.keys.map { it to it }

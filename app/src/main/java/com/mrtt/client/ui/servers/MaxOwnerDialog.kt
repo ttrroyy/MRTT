@@ -155,9 +155,13 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                         Text("Привязка MAX", style = MaterialTheme.typography.titleMedium)
                         IconButton(onClick = onClose, enabled = !busy) { Icon(Icons.Filled.Close, "Закрыть") }
                     }
-                    Text(loadError ?: if (pageReady) status else "Загружаем MAX…",
+                    Text(loadError ?: if (pageReady || saved) status else "Загружаем MAX…",
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
                         color = if (failure || loadError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (saved) {
+                        Button(onClick = onClose, modifier = Modifier.fillMaxWidth().padding(16.dp)) { Text("Готово") }
+                        return@Column
+                    }
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         AndroidView(factory = { ctx ->
                             val browser = createAuthWebView(ctx, pageScheme == "dark", background).apply {
@@ -232,7 +236,6 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                         failure = false
                         retry++
                     }) { Text("Повторить") }
-                    if (saved) Button(onClick = onClose, modifier = Modifier.fillMaxWidth().padding(16.dp)) { Text("Готово") }
                 }
             }
         }

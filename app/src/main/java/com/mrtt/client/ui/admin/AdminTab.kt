@@ -284,10 +284,12 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (providerAction == "accounts" || section == 2) {
+                    var accountList by remember(server.id) { mutableStateOf<Result<Map<String, String>>?>(null) }
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true)
-                        ApplyAccountsToAllCard(server, passwords.filter { it.password != server.adminPassword }) { refresh() }
+                        ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true,
+                            onAccountList = { accountList = it })
+                        ApplyAccountsToAllCard(server, passwords.filter { it.password != server.adminPassword }, accountList) { refresh() }
                     }
                 } else {
                 val subscriptionsShown = if (embedded) section == 1 else subscriptionsSelected
@@ -1030,17 +1032,28 @@ internal fun exitLabel(state: ExitState, password: String): String {
 
 /** Один выбор аккаунтов VK/MAX и сервиса по умолчанию для всех конфигов сервера сразу. */
 @Composable
-private fun ApplyAccountsToAllCard(server: ManagedServer, configs: List<AdminApiClient.AdminPassword>, onApplied: () -> Unit) {
+private fun ApplyAccountsToAllCard(
+    server: ManagedServer,
+    configs: List<AdminApiClient.AdminPassword>,
+    accountList: Result<Map<String, String>>?,
+    onApplied: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var accounts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var provider by remember { mutableStateOf("vk") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    val available = accountList?.getOrNull()
+    LaunchedEffect(available) {
+        if (available != null) accounts = accounts.filter { (provider, id) -> available[id] == provider }
+    }
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Для всех конфигов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        AccountSlots(server, accounts, provider, !busy, { accounts = it }, { provider = it })
-        Button(enabled = !busy && configs.isNotEmpty(), shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
+        val loadError = if (accountList?.isFailure == true) "Не удалось загрузить список аккаунтов VPS." else null
+        AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it })
+        Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, id) -> available[id] == provider },
+            shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
             busy = true
             scope.launch {
                 message = try {
