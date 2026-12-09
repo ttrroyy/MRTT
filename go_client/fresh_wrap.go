@@ -17,6 +17,7 @@ const (
 	wrapReplyPrefix = "MRTT-WRAP2-R"
 	wrapNonceBytes  = 32
 	wrapKeyContext  = "MRTT-WRAP2:client-to-server|server-to-client"
+	wrapPaddingTag  = "WRP2PAD1"
 )
 
 func (c *obfsDirectConn) handshakeFreshWrap(ctx context.Context) error {
@@ -38,6 +39,7 @@ func (c *obfsDirectConn) handshakeFreshWrap(ctx context.Context) error {
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
+	copy(nonce, wrapPaddingTag)
 	hello := append([]byte(wrapHelloPrefix), nonce...)
 	expected := append([]byte(wrapReplyPrefix), nonce...)
 	var reply [len(wrapReplyPrefix) + 2*wrapNonceBytes]byte
@@ -61,7 +63,12 @@ func (c *obfsDirectConn) handshakeFreshWrap(ctx context.Context) error {
 				return err
 			}
 			if n == len(reply) && bytes.HasPrefix(reply[:n], expected) {
-				return c.useFreshWrapKeys(reply[len(wrapReplyPrefix):])
+				salt := reply[len(wrapReplyPrefix):]
+				if err := c.useFreshWrapKeys(salt); err != nil {
+					return err
+				}
+				c.concealedPadding = bytes.HasPrefix(salt[wrapNonceBytes:], []byte(wrapPaddingTag))
+				return nil
 			}
 		}
 	}

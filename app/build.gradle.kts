@@ -19,11 +19,11 @@ android {
     compileSdk = 35
     
     defaultConfig {
-        // Тот же пакет и ключ подписи, что у MRTT 1.0: 1.1 ставится поверх неё.
+        // Keep the package and release signing key. Increment versionCode for each distributed build.
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 259
+        versionCode = 260
         versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

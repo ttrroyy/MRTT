@@ -161,6 +161,7 @@ func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
 // Должно совпадать байт-в-байт с go_client/obfs.go — отдельный Go-модуль,
 // общий код не шарится.
 const rtpHeaderLen = 12
+const obfsMaxOverhead = rtpHeaderLen + chacha20poly1305.Overhead + 60
 
 // obfsWrapPacket упаковывает payload в RTP-obfs кадр. dst переиспользуется
 // как выходной буфер, если его вместимости хватает (передайте nil, чтобы
@@ -175,6 +176,13 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst 
 }
 
 func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte) ([]byte, error) {
+	return sealObfsPacketTo(aead, payload, cfg, state, dst, false)
+}
+
+// Keep the authenticated padding format in sync between client and server.
+const concealedPaddingBlock = 16
+
+func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte, concealed bool) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
@@ -188,7 +196,7 @@ func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *Ob
 
 	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
 	padRand := 0
-	if cfg.PaddingMax > 0 {
+	if !concealed && cfg.PaddingMax > 0 {
 		var rndBuf [1]byte
 		if _, err := rand.Read(rndBuf[:]); err != nil {
 			return nil, fmt.Errorf("obfs: padding random: %w", err)
@@ -196,6 +204,9 @@ func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *Ob
 		padRand = int(rndBuf[0]) % cfg.PaddingMax
 	}
 	padTotal := padRand + 1
+	if concealed {
+		padTotal = concealedPaddingBlock - len(payload)%concealedPaddingBlock
+	}
 	outLen := rtpHeaderLen + len(payload) + chacha20poly1305.Overhead + padTotal
 	out := dst
 	if cap(out) < outLen {
@@ -210,6 +221,16 @@ func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *Ob
 	binary.BigEndian.PutUint32(out[4:8], ts)
 	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
 
+	if concealed {
+		out[0] &^= 0x20
+		start := rtpHeaderLen
+		plain := out[start : start+len(payload)+padTotal]
+		copy(plain, payload)
+		clear(plain[len(payload):])
+		plain[len(plain)-1] = byte(padTotal)
+		aead.Seal(plain[:0], nonce, plain, out[:start])
+		return out, nil
+	}
 	sealed := aead.Seal(out[rtpHeaderLen:rtpHeaderLen], nonce, payload, out[:rtpHeaderLen])
 	padStart := rtpHeaderLen + len(sealed)
 	if padRand > 0 {
@@ -230,6 +251,10 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 }
 
 func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
+	return openObfsPacketWithPadding(aead, wire, dst, false)
+}
+
+func openObfsPacketWithPadding(aead cipher.AEAD, wire, dst []byte, concealed bool) (int, error) {
 	if len(wire) < rtpHeaderLen+1 {
 		return 0, errors.New("obfs: packet too short")
 	}
@@ -242,6 +267,9 @@ func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
+		if concealed {
+			return 0, errors.New("obfs: unexpected RTP padding")
+		}
 		padLen := int(wire[len(wire)-1])
 		if padLen == 0 || padLen > payloadEnd-rtpHeaderLen {
 			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
@@ -252,13 +280,29 @@ func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 	if ciphertextLen <= chacha20poly1305.Overhead {
 		return 0, errors.New("obfs: no payload")
 	}
-	if ciphertextLen-chacha20poly1305.Overhead > len(dst) {
+	if !concealed && ciphertextLen-chacha20poly1305.Overhead > len(dst) {
 		return 0, errors.New("obfs: dst buffer too small")
 	}
 	nonce := obfsBuildNonce(ssrc, seq, ts)
-	plain, err := aead.Open(dst[:0], nonce, wire[rtpHeaderLen:payloadEnd], wire[:rtpHeaderLen])
+	body := wire[rtpHeaderLen:payloadEnd]
+	out := dst[:0]
+	if concealed {
+		out = body[:0]
+	}
+	plain, err := aead.Open(out, nonce, body, wire[:rtpHeaderLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
+	}
+	if concealed {
+		padding := int(plain[len(plain)-1])
+		if len(plain)%concealedPaddingBlock != 0 || padding < 1 || padding > concealedPaddingBlock || padding >= len(plain) {
+			return 0, errors.New("obfs: invalid concealed padding")
+		}
+		plain = plain[:len(plain)-padding]
+		if len(plain) > len(dst) {
+			return 0, errors.New("obfs: dst buffer too small")
+		}
+		copy(dst, plain)
 	}
 	return len(plain), nil
 }
@@ -316,19 +360,20 @@ func (l *wrapPacketListener) Close() error   { return l.inner.Close() }
 func (l *wrapPacketListener) Addr() net.Addr { return l.inner.Addr() }
 
 type wrapPacketConn struct {
-	inner      net.PacketConn
-	keys       *wrapKeyStore
-	listener   string // dtls / direct / raw — см. listenWrapped
-	key        []byte
-	keyID      string
-	bindingID  string
-	selected   int32
-	authLog    int32
-	obfsCfg    *ObfsConfig
-	obfsWrite  *ObfsState
-	replay     replayWindow
-	sessionIn  cipher.AEAD
-	sessionOut cipher.AEAD
+	inner            net.PacketConn
+	keys             *wrapKeyStore
+	listener         string // dtls / direct / raw — см. listenWrapped
+	key              []byte
+	keyID            string
+	bindingID        string
+	selected         int32
+	authLog          int32
+	obfsCfg          *ObfsConfig
+	obfsWrite        *ObfsState
+	replay           replayWindow
+	sessionIn        cipher.AEAD
+	sessionOut       cipher.AEAD
+	concealedPadding bool
 }
 
 func wrapConnectionBindingID(local, remote net.Addr) string {
@@ -352,7 +397,7 @@ func connectionCredentialMatches(conn net.Conn, password string) bool {
 // поверх p (см. ReadFrom ниже). Раньше аллоцировался заново на КАЖДЫЙ входящий
 // пакет — при сотнях клиентов и тысячах pps это заметное GC-давление в
 // downlink-пути. p приходит из bufPool (1600 байт, см. handleConn/handleConnRaw),
-// поэтому 1700 с запасом хватает под len(p)+80.
+// поэтому 1700 с запасом хватает под datagram и RTP-обёртку.
 var wrapReadBufPool = sync.Pool{
 	New: func() interface{} {
 		b := make([]byte, 1700)
@@ -364,7 +409,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	// Extra space for RTP header (12) + AEAD tag (16) + padding.
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
-	need := len(p) + 80
+	need := len(p) + obfsMaxOverhead
 	if cap(*bufPtr) < need {
 		*bufPtr = make([]byte, need)
 	}
@@ -430,7 +475,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	var m int
 	var uErr error
 	if c.sessionIn != nil {
-		m, uErr = openObfsPacket(c.sessionIn, raw, p)
+		m, uErr = openObfsPacketWithPadding(c.sessionIn, raw, p, c.concealedPadding)
 	} else {
 		m, uErr = obfsUnwrapPacket(c.key, raw, p)
 	}
@@ -464,7 +509,7 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	var wrapped []byte
 	var wErr error
 	if c.sessionOut != nil {
-		wrapped, wErr = sealObfsPacket(c.sessionOut, p, c.obfsCfg, c.obfsWrite, *bufPtr)
+		wrapped, wErr = sealObfsPacketTo(c.sessionOut, p, c.obfsCfg, c.obfsWrite, *bufPtr, c.concealedPadding)
 	} else {
 		wrapped, wErr = obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *bufPtr)
 	}

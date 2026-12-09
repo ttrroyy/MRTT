@@ -47,20 +47,32 @@ const (
 // Используется только когда tp.NoDTLS=true И useWrap=true (иначе тут вообще
 // нет шифрования — тогда обязателен DTLS, см. ветку ниже).
 type obfsDirectConn struct {
-	relay      net.PacketConn
-	peer       net.Addr
-	wrapKey    []byte
-	cfg        *ObfsConfig
-	writeState *ObfsState
-	replay     replayWindow
-	sessionIn  cipher.AEAD
-	sessionOut cipher.AEAD
+	relay            net.PacketConn
+	peer             net.Addr
+	wrapKey          []byte
+	cfg              *ObfsConfig
+	writeState       *ObfsState
+	replay           replayWindow
+	sessionIn        cipher.AEAD
+	sessionOut       cipher.AEAD
+	concealedPadding bool
 }
 
 var errDTLSHandshake = errors.New("DTLS handshake failed")
 
+var obfsWirePool = sync.Pool{New: func() any {
+	buf := make([]byte, 2048)
+	return &buf
+}}
+
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	buf := obfsWirePool.Get().(*[]byte)
+	defer obfsWirePool.Put(buf)
+	need := len(b) + obfsMaxOverhead
+	if cap(*buf) < need {
+		*buf = make([]byte, need)
+	}
+	wire := (*buf)[:need]
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -74,7 +86,7 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if c.sessionIn == nil {
 			m, unwrapErr = obfsUnwrapPacket(c.wrapKey, wire[:n], b)
 		} else {
-			m, unwrapErr = openObfsPacket(c.sessionIn, wire[:n], b)
+			m, unwrapErr = openObfsPacketWithPadding(c.sessionIn, wire[:n], b, c.concealedPadding)
 		}
 		if unwrapErr != nil {
 			continue
@@ -92,7 +104,9 @@ func (c *obfsDirectConn) Write(b []byte) (int, error) {
 	if c.sessionOut == nil {
 		wrapped, err = obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
 	} else {
-		wrapped, err = sealObfsPacket(c.sessionOut, b, c.cfg, c.writeState)
+		buf := obfsWirePool.Get().(*[]byte)
+		defer obfsWirePool.Put(buf)
+		wrapped, err = sealObfsPacketTo(c.sessionOut, b, c.cfg, c.writeState, *buf, c.concealedPadding)
 	}
 	if err != nil {
 		return 0, err
@@ -333,7 +347,7 @@ func RunSession(
 			defer relayWg.Done()
 			defer sessCancel()
 			// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-			readBufLen := readBufSize + 80
+			readBufLen := readBufSize + obfsMaxOverhead
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
 			var replay replayWindow
@@ -372,6 +386,7 @@ func RunSession(
 			defer relayWg.Done()
 			defer sessCancel()
 			b := make([]byte, readBufSize)
+			wire := make([]byte, readBufSize+obfsMaxOverhead)
 			for {
 				n, _, readErr := pipeA.ReadFrom(b)
 				if readErr != nil {
@@ -380,7 +395,7 @@ func RunSession(
 				out := b[:n]
 				if useWrap {
 					if dtlsObfsCfg != nil && obfsWriteState != nil {
-						wrapped, wrapErr := obfsWrapPacket(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState)
+						wrapped, wrapErr := obfsWrapPacketTo(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState, wire)
 						if wrapErr != nil {
 							log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
 							return
@@ -865,7 +880,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 	go func() {
 		defer relayWg.Done()
 		defer sessCancel()
-		buf := make([]byte, readBufSize+80)
+		buf := make([]byte, readBufSize+obfsMaxOverhead)
 		plain := make([]byte, readBufSize)
 		var replay replayWindow
 		for {
@@ -896,6 +911,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		defer relayWg.Done()
 		defer sessCancel()
 		b := make([]byte, readBufSize)
+		wire := make([]byte, readBufSize+obfsMaxOverhead)
 		for {
 			n, _, err := pipeA.ReadFrom(b)
 			if err != nil {
@@ -903,7 +919,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 			}
 			out := b[:n]
 			if useWrap {
-				wrapped, err := obfsWrapPacket(tp.WrapKey, out, obfsCfg, obfsWriteState)
+				wrapped, err := obfsWrapPacketTo(tp.WrapKey, out, obfsCfg, obfsWriteState, wire)
 				if err != nil {
 					return
 				}
