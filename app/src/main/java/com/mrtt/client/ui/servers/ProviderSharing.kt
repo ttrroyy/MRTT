@@ -16,15 +16,26 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.*
 import com.mrtt.client.R
+import com.jcraft.jsch.JSchException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
 
 private const val accountCommand = "/usr/local/bin/mrtt-server --provider-accounts-dir /etc/mrtt/max-accounts --provider-key-file /etc/mrtt/max.key"
+
+private class ServerBinaryMissing : IllegalStateException()
+
+private fun accountReadError(error: Exception): String = when (error) {
+    is ServerBinaryMissing -> "MRTT не установлен на VPS или его бинарник недоступен. Проверьте деплой."
+    is JSchException -> "Не удалось прочитать аккаунты по SSH (${error.message.orEmpty()})."
+    is JSONException -> "Сервер вернул некорректный список аккаунтов. Проверьте версию MRTT на VPS."
+    else -> "Не удалось прочитать аккаунты на VPS. Проверьте права sudo и хранилище аккаунтов."
+}
 
 @Composable
 internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, onClose: () -> Unit) {
@@ -100,18 +111,14 @@ internal fun ProviderAccountFields(
         busy = true
         message = ""
         try {
-            accounts = withContext(Dispatchers.IO) {
-                ManagedServerSSH.connect(context, server).use { ssh ->
-                    val result = JSONObject(ssh.runRoot("$accountCommand --provider-list"))
-                    result.keys().asSequence().associateWith(result::getString).toSortedMap()
-                }
-            }
-            if (accounts.isEmpty()) message = "Сначала привяжите VK или MAX на этом VPS."
+            accounts = listServerAccounts(context, server)
+            if (accounts.isEmpty()) message = "На VPS пока нет аккаунтов. Привяжите VK или MAX."
             if (manage) accountLimits = runCatching { loadWorkerLimits(context, server, emptyList()).accounts }.getOrDefault(accountLimits)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            message = "Аккаунты недоступны. Обновите сервер и проверьте SSH."
+        } catch (e: Exception) {
+            accounts = emptyMap()
+            message = accountReadError(e)
         } finally { busy = false }
     }
 
@@ -251,7 +258,19 @@ internal fun copyAccessLink(context: Context, link: String) {
 /** Аккаунты VK и MAX этого сервера: ID → провайдер. */
 internal suspend fun listServerAccounts(context: Context, server: ManagedServer): Map<String, String> = withContext(Dispatchers.IO) {
     ManagedServerSSH.connect(context, server).use { ssh ->
-        val result = JSONObject(ssh.runRoot("$accountCommand --provider-list"))
+        // The first import provisions the store. A partially created store still goes through server validation.
+        val response = ssh.runRoot("""
+            if [ ! -x /usr/local/bin/mrtt-server ]; then
+                printf '%s\n' MRTT_SERVER_BINARY_MISSING
+            elif [ ! -e /etc/mrtt/max-accounts ] && [ ! -L /etc/mrtt/max-accounts ] &&
+                 [ ! -e /etc/mrtt/max.key ] && [ ! -L /etc/mrtt/max.key ]; then
+                printf '%s\n' '{}'
+            else
+                $accountCommand --provider-list
+            fi
+        """.trimIndent())
+        if (response == "MRTT_SERVER_BINARY_MISSING") throw ServerBinaryMissing()
+        val result = JSONObject(response)
         result.keys().asSequence().associateWith(result::getString).toSortedMap()
     }
 }
@@ -271,8 +290,15 @@ internal fun AccountSlots(
 ) {
     val context = LocalContext.current
     var accounts by remember(server.id) { mutableStateOf<Map<String, String>?>(null) }
+    var error by remember(server.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(server.id) {
-        accounts = try { listServerAccounts(context, server) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyMap() }
+        try {
+            accounts = listServerAccounts(context, server)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = accountReadError(e)
+        }
     }
     val loaded = accounts
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -283,8 +309,8 @@ internal fun AccountSlots(
             }
         }
         MrttChoice("Сервис по умолчанию", defaultProvider, listOf("vk" to "VK", "max" to "MAX"), enabled, onSelect = onDefaultProvider)
-        if (loaded != null && loaded.isEmpty()) {
-            Text("Аккаунтов на сервере нет: добавьте их во вкладке «Аккаунты».", style = MaterialTheme.typography.bodySmall,
+        if (error != null || loaded?.isEmpty() == true) {
+            Text(error ?: "Аккаунтов на сервере пока нет. Добавьте их во вкладке «Аккаунты».", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
