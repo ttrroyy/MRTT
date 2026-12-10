@@ -80,6 +80,9 @@ object TunnelManager {
     @Volatile
     internal var serviceHttpSocket: String? = null
         private set
+    @Volatile
+    internal var activeProviderLabel: String? = null
+        private set
 
     @Volatile
     private var rawTunSockName: String = ""
@@ -317,6 +320,7 @@ object TunnelManager {
             config.value = null
             connectingStartedAtMs = System.currentTimeMillis()
             isConnecting.value = true
+            activeProviderLabel = null
             stats.value = "Подключение…"
             trafficRates.value = emptyList()
             
@@ -419,6 +423,7 @@ object TunnelManager {
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
                 val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
@@ -835,6 +840,10 @@ object TunnelManager {
                     // «timeout», «refused» и т.п., которые не должны их запускать).
                     if (lineTrim.startsWith(ConnectionDiagnostics.LINE_PREFIX)) {
                         onDiagnosticsEvent(lineTrim)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("[HTTP]")) {
+                        updateLog("tunnel_http", lineTrim, 2)
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("[ДИАГ]")) {
@@ -1798,6 +1807,14 @@ object TunnelManager {
 
     /** Режим работающего туннеля (vpn / rawtun / socks) или null, если туннеля нет. */
     fun connectedProfileId(): String? = currentParams?.profileId
+
+    internal fun matchesConnectedProfile(profile: ConnectionProfile): Boolean {
+        val params = currentParams ?: return false
+        if (params.profileId == profile.id) return true
+        val port = params.peer.substringAfterLast(':').toIntOrNull() ?: return false
+        return params.connectionPassword == profile.password &&
+            params.peer.equals(PeerAddress.ensurePort(profile.peer, port), ignoreCase = true)
+    }
 
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }

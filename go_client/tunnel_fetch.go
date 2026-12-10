@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -179,6 +180,13 @@ func serveTunnelFetch(ctx context.Context, client *http.Client, conn net.Conn) {
 		}
 		result, err := measureHTTPProbe(req, transport)
 		if err != nil {
+			// A wrapped URL error contains the configured endpoint and its query.
+			// Report the underlying error without including that URL in the log.
+			cause := err
+			if urlErr, ok := err.(*url.Error); ok {
+				cause = urlErr.Err
+			}
+			fmt.Printf("[HTTP] Не удалось измерить задержку через туннель (%T).\n", cause)
 			result.Error = "HTTP probe through MRTT failed"
 		}
 		_ = enc.Encode(result)

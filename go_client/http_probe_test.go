@@ -44,6 +44,22 @@ func TestHTTPProbeExcludesConnectionSetup(t *testing.T) {
 	}
 }
 
+func TestHTTPProbeMeasuresErrorStatus(t *testing.T) {
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer endpoint.Close()
+
+	req, err := http.NewRequest(http.MethodGet, endpoint.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := measureHTTPProbe(req, &http.Transport{})
+	if err != nil || result.Code != http.StatusForbidden || result.Millis < 1 {
+		t.Fatalf("expected a measurable response, got %+v: %v", result, err)
+	}
+}
+
 func TestHTTPProbeStopsAfterFiveSeconds(t *testing.T) {
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
