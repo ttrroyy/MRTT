@@ -839,7 +839,7 @@ object TunnelManager {
                     }
                     if (lineTrim.startsWith("[HTTP]")) {
                         updateLog("tunnel_http", lineTrim, 2)
-                        continue
+                        return@forEachLine
                     }
                     if (lineTrim.startsWith("[ДИАГ]")) {
                         logDiagnosticsLine(lineTrim)
