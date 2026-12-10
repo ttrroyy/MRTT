@@ -675,11 +675,12 @@ class TunnelService : Service() {
             }
         }
         val statsText = TunnelManager.stats.value.trim()
-        return when {
+        val text = when {
             statsText.isEmpty() -> "Туннель активен"
             statsText == "Ожидание данных..." -> "Туннель активен"
             else -> statsText
         }
+        return TunnelManager.activeProviderLabel?.let { "$it | $text" } ?: text
     }
 
     private fun createNotificationChannel() {

@@ -79,6 +79,9 @@ object TunnelManager {
     // Генерируется заново на каждый запуск в start(), читается в startLogReader().
     @Volatile
     internal var serviceHttpSocket: String? = null
+    @Volatile
+    internal var activeProviderLabel: String? = null
+        private set
         private set
 
     @Volatile
@@ -317,6 +320,7 @@ object TunnelManager {
             config.value = null
             connectingStartedAtMs = System.currentTimeMillis()
             isConnecting.value = true
+            activeProviderLabel = null
             stats.value = "Подключение…"
             trafficRates.value = emptyList()
             
@@ -419,6 +423,7 @@ object TunnelManager {
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
                 val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
