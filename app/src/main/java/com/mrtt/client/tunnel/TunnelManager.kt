@@ -79,9 +79,9 @@ object TunnelManager {
     // Генерируется заново на каждый запуск в start(), читается в startLogReader().
     @Volatile
     internal var serviceHttpSocket: String? = null
+        private set
     @Volatile
     internal var activeProviderLabel: String? = null
-        private set
         private set
 
     @Volatile
