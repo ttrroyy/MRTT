@@ -77,6 +77,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import com.mrtt.client.ui.AppUpdateDialog
 import com.mrtt.client.ui.MrttProfiles
+import com.mrtt.client.ui.ProfileListState
 import com.mrtt.client.ui.LogsTab
 import com.mrtt.client.ui.SettingsTab
 import com.mrtt.client.ui.rememberTransportDetails
@@ -84,6 +85,7 @@ import com.mrtt.client.ui.MrttQuickSettings
 import com.mrtt.client.ui.ServersTab
 import com.mrtt.client.ui.ExceptionsTab
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
 
 class MainActivity : ComponentActivity() {
 
@@ -307,6 +309,13 @@ fun MainScreen(
     val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
     val serversStore = remember(context) { ServersStore(context) }
     val servers by serversStore.servers.collectAsStateWithLifecycle<List<ManagedServer>?>(null)
+    val profilesStore = remember(context) { ProfilesStore(context) }
+    val profileList by remember(profilesStore, settingsStore) {
+        combine(profilesStore.profiles, profilesStore.groups, profilesStore.subscriptions, settingsStore.currentProfileId) {
+            profiles, groups, subscriptions, active -> ProfileListState(profiles, groups, subscriptions, active)
+        }
+    }.collectAsStateWithLifecycle<ProfileListState?>(null)
+    val hideProfileAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
     LaunchedEffect(serversStore) { serversStore.migrateLegacyServerIfNeeded() }
     val currentTransport = transportState
     val transportDetails = if (currentTransport != null) {
@@ -514,6 +523,10 @@ fun MainScreen(
                         }
                         1 -> ServersTab(serversStore, servers)
                         2 -> MrttProfiles(
+                            state = profileList,
+                            store = profilesStore,
+                            servers = servers.orEmpty(),
+                            hideAddress = hideProfileAddress,
                             scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,
                             onFileHandled = { MainActivity.pendingFileUri.value = null },

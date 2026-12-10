@@ -52,21 +52,30 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal data class ProfileListState(
+    val profiles: List<ConnectionProfile>,
+    val groups: List<ProfileGroup>,
+    val subscriptions: List<ProfileSubscription>,
+    val active: String,
+)
+
 @Composable
-internal fun MrttProfiles(scanQr: () -> Unit,
+internal fun MrttProfiles(
+    state: ProfileListState?,
+    store: ProfilesStore,
+    servers: List<ManagedServer>,
+    hideAddress: Boolean,
+    scanQr: () -> Unit,
     link: String?, onLinkHandled: () -> Unit,
     file: Uri?, onFileHandled: () -> Unit, requestImport: Boolean, onImportHandled: () -> Unit) {
     val context = LocalContext.current
-    val store = remember(context) { ProfilesStore(context) }
+    if (state == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
     val settings = remember(context) { SettingsStore(context) }
-    val loadedProfiles by store.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(null)
-    val profiles = loadedProfiles.orEmpty()
-    val groups by store.groups.collectAsStateWithLifecycle(emptyList())
-    val subscriptions by store.subscriptions.collectAsStateWithLifecycle(emptyList())
+    val (profiles, groups, subscriptions, active) = state
     val refreshableSubscriptions = subscriptions.filter { it.url.isNotBlank() }
-    val active by settings.currentProfileId.collectAsStateWithLifecycle("")
-    val hideAddress by settings.hideProfileAddress.collectAsStateWithLifecycle(true)
-    val servers by remember(context) { ServersStore(context).servers }.collectAsStateWithLifecycle(emptyList())
     // Главный профиль — подключение с паролем владельца своего сервера.
     val ownerProfiles = remember(profiles, servers) {
         profiles.filter { profile -> servers.any { it.adminPassword.isNotBlank() && it.adminPassword == profile.password &&
@@ -276,7 +285,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                             Icon(Icons.Filled.Bolt, "Проверить пинг основной группы")
                         }
                     }
-                    if (loadedProfiles != null && profiles.isEmpty()) Text(
+                    if (profiles.isEmpty()) Text(
                         "Профилей пока нет. Нажмите +, чтобы добавить.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

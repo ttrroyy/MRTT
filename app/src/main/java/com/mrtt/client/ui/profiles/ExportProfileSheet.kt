@@ -10,9 +10,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,9 +23,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -45,9 +45,8 @@ fun ExportProfileSheet(
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
-    val export by produceState<Pair<String?, Bitmap?>?>(null, profile, serverDtlsPort) {
-        value = null
-        val link = withContext(Dispatchers.IO) {
+    val export by produceState<Result<String>?>(null, profile, serverDtlsPort) {
+        value = withContext(Dispatchers.IO) {
             runCatching {
                 val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
                 val saved = TurnBindings(context).options(profile.id, exportPeer)
@@ -55,13 +54,10 @@ fun ExportProfileSheet(
                 val binding = if (saved != null && preferred != null && saved.grants.any { it.provider == preferred })
                     saved.copy(selected = preferred) else saved
                 LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer), binding)
-            }.getOrNull()
+            }
         }
-        val bitmap = withContext(Dispatchers.Default) { link?.let { generateQrCode(it, 600) } }
-        value = link to bitmap
     }
-    val link = export?.first
-    val qrBitmap = export?.second
+    val link = export?.getOrNull()
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -79,101 +75,56 @@ fun ExportProfileSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
+    ModalBottomSheet(onDismissRequest = onDismissRequest, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(
-                "Экспорт профиля",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                profile.name,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            if (qrBitmap != null) {
-                Box(
-                    modifier = Modifier
-                        .size(220.dp)
-                        .background(Color.White, RoundedCornerShape(16.dp))
-                        .padding(16.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "QR Code",
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            } else if (export == null) {
-                CircularProgressIndicator()
+            ProfileLinkPreview(profile.name, link, loading = export == null) {
+                val text = link ?: return@ProfileLinkPreview
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("MRTT", text))
+                Toast.makeText(context, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
             }
-
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                when {
-                    qrBitmap != null -> "Отсканируйте код в MRTT на другом устройстве"
-                    export == null -> "Подготовка ссылки…"
-                    link == null -> "Не удалось создать ссылку"
-                    else -> "Не удалось создать QR-код. Скопируйте ссылку или сохраните её в файл."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Button(
-                    enabled = link != null,
-                    onClick = {
-                        val text = link ?: return@Button
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("MRTT", text))
-                        Toast.makeText(context, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.weight(1f).height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Ссылка", color = MaterialTheme.colorScheme.onSecondaryContainer, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
-
-                Button(
-                    enabled = link != null,
-                    onClick = {
-                        createDocumentLauncher.launch("${profile.name}.conf")
-                    },
-                    modifier = Modifier.weight(1f).height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                    shape = RoundedCornerShape(16.dp)
+            if (link != null) {
+                TextButton(
+                    onClick = { createDocumentLauncher.launch("${profile.name}.conf") },
+                    modifier = Modifier.align(Alignment.End),
                 ) {
                     Icon(Icons.Default.Save, null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("В файл", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("Сохранить в файл")
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun ProfileLinkPreview(title: String, link: String?, loading: Boolean = false, onCopy: () -> Unit) {
+    val qr by produceState<Pair<String, Bitmap?>?>(null, link) {
+        if (link != null) value = link to withContext(Dispatchers.Default) { generateQrCode(link, 600) }
+    }
+    val bitmap = qr?.takeIf { it.first == link }?.second
+    Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (bitmap != null || loading || (link != null && qr?.first != link)) {
+        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+            if (bitmap != null) {
+                Image(bitmap.asImageBitmap(), "QR-код для подключения", Modifier.size(220.dp)
+                    .background(Color.White, RoundedCornerShape(16.dp)).padding(12.dp))
+            } else {
+                Box(Modifier.size(220.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            }
+        }
+    }
+    if (link != null) {
+        LinkRow("Ссылка подключения", link, onCopy)
+    } else if (!loading) {
+        Text("Не удалось создать ссылку", color = MaterialTheme.colorScheme.error)
     }
 }
 

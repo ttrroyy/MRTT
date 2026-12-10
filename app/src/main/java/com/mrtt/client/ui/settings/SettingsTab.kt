@@ -159,14 +159,20 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
             warning?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             if (serverSelected && binding?.hasDnsTunnel == true) MdttDnsChoice(store, enabled)
             if (binding != null) {
-                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = enabled && bindingMatches && !checking, onClick = {
+                val activeProfile = running && TunnelManager.connectedProfileId() == profileId && !reconnecting
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = (enabled || activeProfile) && bindingMatches && !checking, onClick = {
                     val id = profileId
                     scope.launch {
                         checking = true
                         try {
                             val profile = withContext(Dispatchers.IO) { profiles.getProfileOnce(id) }
-                            val rtt = profile?.let { PingHelper.measurePing(context, it.copy(peer = endpoint), binding.provider) } ?: -1
-                            message = if (rtt >= 0) "Доступен ($rtt мс)." else "Привязка недоступна."
+                            val rtt = when {
+                                profile == null -> -1
+                                activeProfile -> PingHelper.measureHttpPing(context, profile)
+                                else -> PingHelper.measurePing(context, profile.copy(peer = endpoint), binding.provider)
+                            }
+                            message = if (rtt >= 0) "Доступен ($rtt мс)."
+                                else if (activeProfile) "Нет ответа через активный туннель." else "Привязка недоступна."
                         } finally { checking = false }
                     }
                 }) { Text(if (checking) "Проверяем привязку…" else "Проверить привязку") }
