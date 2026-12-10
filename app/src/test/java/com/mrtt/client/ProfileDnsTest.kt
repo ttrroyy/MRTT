@@ -33,4 +33,16 @@ class ProfileDnsTest {
         assertEquals("", profileDnsValue("custom", "nope"))
         assertEquals("", profileDnsValue("", ""))
     }
+
+    @Test
+    fun newDefaultsAndCustomResolverTransports() {
+        assertEquals("operator", SettingsStore.normalizeGoDnsPreset(null))
+        assertEquals("unified", SettingsStore.normalizeObfsMode(null))
+        assertEquals("audio", SettingsStore.normalizeObfsMode("audio"))
+        val addresses = "udp://9.9.9.9:53,tls://dns.google,https://dns.google/dns-query"
+        val profile = profileDnsValue("custom", addresses)
+        assertEquals("custom:$addresses", SettingsStore.profileGoDnsArg(profile))
+        assertEquals(addresses, SettingsStore.profileMdttResolvers(profile))
+        assertEquals("custom" to "https://dns.google/dns-query", profileDnsChoice("doh:https://dns.google/dns-query"))
+    }
 }

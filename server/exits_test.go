@@ -11,8 +11,8 @@ import (
 func TestExitPriorityAndConfigChoice(t *testing.T) {
 	s := exitSettings{Exits: []serverExit{{ID: "aaaaaaaa", Table: 2001}, {ID: "bbbbbbbb", Table: 2002}},
 		Default: "aaaaaaaa", Configs: map[string]string{"own": "bbbbbbbb", "direct": exitDirect}}
-	if s.exitFor("own") != "aaaaaaaa" || s.exitFor("none") != "aaaaaaaa" {
-		t.Fatal("server priority: the server exit wins")
+	if s.exitFor("own") != "bbbbbbbb" || s.exitFor("none") != "aaaaaaaa" {
+		t.Fatal("the config exit overrides the server default, including for legacy settings")
 	}
 	s.Priority = exitPriorityConfig
 	if s.exitFor("own") != "bbbbbbbb" || s.exitFor("direct") != exitDirect || s.exitFor("none") != "aaaaaaaa" {
@@ -43,6 +43,13 @@ func TestManageExitsKeepsConfigChoices(t *testing.T) {
 	}
 	if _, err := manageExits(path, strings.NewReader(`{"op":"config","password":"p2","exit":"cccccccc"}`)); err == nil {
 		t.Fatal("accepted an unknown exit")
+	}
+	run(`{"op":"configs","passwords":["p2","p3"],"exit":"aaaaaaaa"}`)
+	if _, err := manageExits(path, strings.NewReader(`{"op":"configs","passwords":["p2",""],"exit":"direct"}`)); err == nil {
+		t.Fatal("accepted a subscription with an invalid profile")
+	}
+	if configs := run(`{"op":"get","passwords":["p2","p3"]}`)["configs"].([]any); configs[0] != "aaaaaaaa" || configs[1] != "aaaaaaaa" {
+		t.Fatalf("batch update was not atomic: %v", configs)
 	}
 	upsert := `{"op":"upsert","record":{"id":"aaaaaaaa","name":"NL","host":"1.2.3.4","table":2001,
 		"access_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`

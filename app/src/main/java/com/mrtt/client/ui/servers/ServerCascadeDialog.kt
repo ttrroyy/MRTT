@@ -169,7 +169,6 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     var loaded by remember(entry.id) { mutableStateOf<ExitState?>(null) }
     var statuses by remember(entry.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var defaultExit by remember(entry.id) { mutableStateOf("") }
-    var priority by remember(entry.id) { mutableStateOf("") }
     var message by remember(entry.id) { mutableStateOf("") }
     var busy by remember(entry.id) { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
@@ -177,12 +176,10 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     var revision by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(entry.id, revision) {
-        message = ""
         try {
             val state = loadExits(context, entry, emptyList())
             loaded = state
             defaultExit = state.defaultExit
-            priority = state.priority
             statuses = exitStatuses(context, entry, state.exits)
         } catch (e: CancellationException) {
             throw e
@@ -208,22 +205,34 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Выходной IP", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Выход по умолчанию", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             val state = loaded
             if (state == null) {
                 Text(message.ifEmpty { "Загружаем…" }, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 return@AppSectionCard
             }
-            MrttChoice("Приоритет выходного IP", priority,
-                listOf("" to "Настройка сервера", EXIT_PRIORITY_CONFIG to "Настройка конфига"), !busy) { priority = it }
-            MrttChoice("Выход сервера", defaultExit.takeIf { id -> state.exits.any { it.id == id } }.orEmpty(),
-                listOf("" to "Этот сервер") + state.exits.map { it.id to it.name }, !busy) { defaultExit = it }
+            MrttChoice("Маршрут", defaultExit.takeIf { id -> state.exits.any { it.id == id } }.orEmpty(),
+                listOf("" to "Напрямую") + state.exits.map { it.id to it.name }, !busy) { defaultExit = it }
+            Text("Этот маршрут используется, если у конфига нет своего выхода.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(
+                onClick = { act("Настройки выхода сохранены") { saveExitSettings(context, entry, it.exits, defaultExit, EXIT_PRIORITY_CONFIG) } },
+                enabled = !busy && defaultExit != state.defaultExit,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить маршрут") }
+        }
+        if (loaded != null) AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Выходные серверы", style = MaterialTheme.typography.titleMedium)
+            val state = loaded ?: return@AppSectionCard
             state.exits.forEach { exit ->
+                val target = servers.firstOrNull {
+                    PeerAddress.host(it.ip).removeSurrounding("[", "]").equals(exit.host, ignoreCase = true)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("${exit.name} · ${exit.host}", style = MaterialTheme.typography.bodyMedium)
@@ -238,22 +247,21 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                                 else MaterialTheme.colorScheme.error,
                         )
                     }
-                    TextButton(enabled = !busy, onClick = { removing = exit }) { Text("Убрать") }
+                    TextButton(enabled = !busy, onClick = { removing = exit }) { Text("Удалить") }
                 }
+                if (target != null) OutlinedButton(
+                    enabled = !busy,
+                    onClick = { act("Каскад обновлён") { updateExit(context, entry, exit, target) } },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Обновить каскад") }
             }
             OutlinedButton(onClick = { adding = true }, enabled = !busy, shape = CircleShape, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Выполняется…" else "Добавить выход через другой VPS", maxLines = 1)
+                Text(if (busy) "Выполняется…" else "Добавить выход")
             }
             Text(
-                "Трафик клиентов уходит на выбранный VPS по протоколу MRTT, UDP тоже. Если связь между серверами " +
-                    "пропадёт, такие клиенты остаются без интернета, а не выходят через этот сервер.",
+                "Каскад передаёт TCP и UDP через MRTT. Если выход недоступен, трафик через него блокируется.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
-                onClick = { act("Настройки выхода сохранены") { saveExitSettings(context, entry, it.exits, defaultExit, priority) } },
-                enabled = !busy && (defaultExit != state.defaultExit || priority != state.priority),
-                shape = CircleShape, modifier = Modifier.fillMaxWidth(),
-            ) { Text("Сохранить") }
             if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
         }
     }

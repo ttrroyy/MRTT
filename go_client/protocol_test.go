@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -89,7 +90,30 @@ func TestRawWorkerLimitIsRetryable(t *testing.T) {
 		}
 	}()
 	_, _, _, err := RequestRawConfig(local, "device", "password")
-	if err == nil || strings.Contains(err.Error(), "FATAL_AUTH") {
+	if !errors.Is(err, errRawWorkerLimit) {
 		t.Fatalf("expected a retryable worker-limit error, got %v", err)
+	}
+}
+
+func TestRawConfigRetriesLostFirstReply(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	go func() {
+		defer peer.Close()
+		buf := make([]byte, 128)
+		n, err := peer.Read(buf)
+		if err != nil {
+			return
+		}
+		initial := string(buf[:n])
+		n, err = peer.Read(buf)
+		if err == nil && string(buf[:n]) == initial {
+			peer.Write([]byte("RAWCONF:10.70.0.2|1.1.1.1|1300"))
+		}
+	}()
+	ip, _, _, err := RequestRawConfig(local, "device", "password")
+	if err != nil || ip != "10.70.0.2" {
+		t.Fatalf("configuration retry: %q, %v", ip, err)
 	}
 }

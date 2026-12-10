@@ -74,9 +74,13 @@ class ProfileTurnBindingsTest {
     }
 
     @Test
-    fun serverGrantCapsWorkersInsteadOfForcingItsMaximum() {
-        assertEquals(7, grant("max").workerCount(7))
-        assertEquals(20, grant("max").workerCount(100))
+    fun serverGrantKeepsLegacyWorkerFieldButUsesClientWorkerCount() {
+        val max = grant("max")
+        val saved = TurnBindingConfig.parse(max.encode())
+        assertEquals(20, saved.workers)
+        assertEquals(7, saved.workerCount(7))
+        assertEquals(100, saved.workerCount(100))
+        assertEquals(100, grant("vk").workerCount(101))
         assertEquals(1, grant("vk").workerCount(0))
     }
 }

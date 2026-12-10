@@ -1,5 +1,8 @@
 package com.mrtt.client
 
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.semantics.clearAndSetSemantics
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +54,7 @@ internal fun ConnectionHome(
 ) {
     val context = LocalContext.current
     val peer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = null)
+    val hideAddress by settingsStore.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
     val loadedProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle<String?>(initialValue = null)
     val profilesStore = remember(context) { ProfilesStore(context) }
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle<List<ConnectionProfile>?>(initialValue = null)
@@ -102,7 +106,7 @@ internal fun ConnectionHome(
                 if (running) TrafficRates()
                 if (running || busy) {
                     val workers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
-                    Text("Воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Text("Активных воркеров: $workers", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
             }
         }
@@ -113,7 +117,9 @@ internal fun ConnectionHome(
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
                 Text(profile?.name ?: if (loadingProfile) "" else "Профиль не выбран", style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(profile?.peer ?: if (loadingProfile) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,
+                Text(if (hideAddress && profile != null && android.os.Build.VERSION.SDK_INT < 31) "••••••••"
+                    else profile?.peer ?: if (loadingProfile) "" else "Нажмите, чтобы выбрать", style = MaterialTheme.typography.bodyMedium,
+                    modifier = if (hideAddress && profile != null) Modifier.blur(7.dp).clearAndSetSemantics {} else Modifier,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

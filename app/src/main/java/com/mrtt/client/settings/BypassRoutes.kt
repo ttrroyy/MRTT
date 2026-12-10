@@ -93,7 +93,7 @@ object BypassRoutes {
     }
 
     fun hasDomainRules(raw: String): Boolean {
-        return parseRules(raw).any { parseRule(it) == null && domainLookupHosts(it) != null }
+        return parseRules(raw).any { GeoDatabases.kindOf(it) == GeoKind.SITE || domainLookupHosts(it) != null }
     }
 
     fun noteAppliedAllowedIps(allowedIps: String) {
@@ -180,6 +180,18 @@ object BypassRoutes {
                 val semaphore = Semaphore(MAX_PARALLEL_DNS_RULES)
                 rules.map { rule ->
                     async {
+                        val kind = GeoDatabases.kindOf(rule)
+                        if (kind != null) {
+                            val resolved = runCatching {
+                                val entries = GeoDatabases(app).entries(rule,
+                                    if (kind == GeoKind.IP) MAX_EXCLUDE_PREFIXES else 64)
+                                if (kind == GeoKind.IP) entries.mapNotNull(::parseCidr)
+                                else semaphore.withPermit {
+                                    resolveHosts(goDnsArg, entries.flatMap { domainLookupHosts(it).orEmpty() }).toList()
+                                }
+                            }.getOrNull()
+                            return@async RuleResult(rule, resolved?.ifEmpty { null }, kind == GeoKind.SITE)
+                        }
                         val parsed = parseRule(rule)
                         if (parsed != null) {
                             return@async RuleResult(rule, parsed, false)
@@ -276,12 +288,17 @@ object BypassRoutes {
                 val items = routing.optJSONArray(key) ?: return emptyList()
                 return (0 until items.length()).map(items::getString)
             }
-            val domains = values("domains")
-            val ips = values("ips")
+            val databases = GeoDatabases(context)
+            val domains = values("domains").flatMap { rule ->
+                if (GeoDatabases.kindOf(rule) == GeoKind.SITE) databases.entries(rule, 64) else listOf(rule)
+            }
+            val ips = values("ips").flatMap { rule ->
+                if (GeoDatabases.kindOf(rule) == GeoKind.IP) databases.entries(rule, MAX_EXCLUDE_PREFIXES) else listOf(rule)
+            }
             if (domains.isEmpty() && ips.isEmpty()) return@withContext null
             val dns = SettingsStore(context).resolveGoDnsArg()
             val domainCidrs = domains.flatMap { host ->
-                resolveHosts(dns, listOf(host)).also {
+                resolveHosts(dns, domainLookupHosts(host) ?: listOf(host)).also {
                     check(it.isNotEmpty()) { "App routing: не удалось разрешить домен $host" }
                 }
             }
@@ -318,7 +335,7 @@ object BypassRoutes {
         }
 
     /** Правило-адрес (IP, подсеть, маска со звёздочкой), а не домен: для счётчиков на экране «Маршрут». */
-    fun isAddressRule(rule: String): Boolean = parseRule(rule.trim()) != null
+    fun isAddressRule(rule: String): Boolean = GeoDatabases.kindOf(rule) == GeoKind.IP || parseRule(rule.trim()) != null
 
     private fun parseRule(rule: String): List<Ipv4Cidr>? {
         parseCidr(rule)?.let { return listOf(it) }

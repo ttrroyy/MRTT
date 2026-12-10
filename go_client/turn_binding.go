@@ -3,33 +3,57 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 type turnBinding struct {
-	provider string
-	endpoint string
-	grant    string
-	peer     string
-	client   *http.Client
+	provider    string
+	endpoint    string
+	grant       string
+	peer        string
+	callSession string
+	client      *http.Client
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
+
+	requestSlot  chan struct{}
+	leases       [maxVKCallSlots]bindingLeaseCache
+	callSlots    atomic.Int32
+	workers      bindingClientBudget
+	allocateOnce sync.Once
+	allocateTick <-chan time.Time
+}
+
+const maxVKCallSlots = 100 / workersPerGroup
+
+type bindingLeaseCache struct {
+	mu           sync.Mutex
+	recent       Credentials
+	reuseUntil   time.Time
+	refreshUntil time.Time
+	refreshErr   error
+	busyUntil    time.Time
+	busyErr      error
 }
 
 var activeTurnBinding *turnBinding
+var errBindingBusy = errors.New("сервер привязки TURN временно занят")
 
 func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 	provider := os.Getenv("MRTT_BINDING_PROVIDER")
@@ -88,7 +112,16 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 		}
 		client.Timeout = 90 * time.Second // the first request also waits for the DNS session
 	}
-	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, client: client, dns: dns}, nil
+	var callSession string
+	if provider == "vk" {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return nil, err
+		}
+		callSession = base64.RawURLEncoding.EncodeToString(id[:])
+	}
+	return &turnBinding{provider: provider, endpoint: endpoint, grant: grant, peer: peer, callSession: callSession, client: client, dns: dns,
+		requestSlot: make(chan struct{}, 1)}, nil
 }
 
 // warmUp raises the DNS tunnel ahead of time, so its setup is not counted as
@@ -102,22 +135,76 @@ func (b *turnBinding) warmUp(ctx context.Context) error {
 }
 
 func (b *turnBinding) credentials(ctx context.Context) (string, string, []string, error) {
-	endpoint := b.endpoint
-	if b.dns != nil {
-		viaDNS, err := b.dns.start(ctx)
-		if err != nil {
+	return b.requestCredentials(ctx, false)
+}
+
+func (b *turnBinding) allocateGate(ctx context.Context) <-chan time.Time {
+	b.allocateOnce.Do(func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		b.allocateTick = ticker.C
+		go func() {
+			<-ctx.Done()
+			ticker.Stop()
+		}()
+	})
+	return b.allocateTick
+}
+
+func (b *turnBinding) requestCredentials(ctx context.Context, fresh bool) (string, string, []string, error) {
+	return b.requestCallCredentials(ctx, fresh, 0)
+}
+
+func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, slot int) (_ string, _ string, _ []string, requestErr error) {
+	if slot < 0 || slot >= len(b.leases) {
+		return "", "", nil, errors.New("неверный номер группы TURN")
+	}
+	if b.requestSlot != nil {
+		select {
+		case b.requestSlot <- struct{}{}:
+			defer func() { <-b.requestSlot }()
+		case <-ctx.Done():
+			return "", "", nil, ctx.Err()
+		}
+	}
+	if slot >= int(b.callSlots.Load()) {
+		slot = 0
+	}
+	cache := &b.leases[slot]
+	cache.mu.Lock()
+	cacheNow := time.Now()
+	if (!fresh && cacheNow.Before(cache.reuseUntil)) || (fresh && cacheNow.Before(cache.refreshUntil)) {
+		cached, err := cache.recent, cache.refreshErr
+		cache.mu.Unlock()
+		if fresh && err != nil {
 			return "", "", nil, err
 		}
-		endpoint = viaDNS
+		return cached.User, cached.Pass, cloneStringSlice(cached.TurnURLs), nil
 	}
-	payload, _ := json.Marshal(map[string]string{"provider": b.provider, "peer": b.peer})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", "", nil, errors.New("неверный адрес сервера привязки TURN")
+	if cacheNow.Before(cache.busyUntil) {
+		err := cache.busyErr
+		cache.mu.Unlock()
+		return "", "", nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+b.grant)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	cache.mu.Unlock()
+	defer func() {
+		if requestErr == nil || ctx.Err() != nil {
+			return
+		}
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if errors.Is(requestErr, errBindingBusy) {
+			cache.busyUntil = time.Now().Add(3 * time.Second)
+			cache.busyErr = requestErr
+		}
+		if fresh {
+			cache.refreshUntil = time.Now().Add(15 * time.Second)
+			cache.refreshErr = requestErr
+		}
+	}()
+	report := b.workers.report(false)
+	report.CallSlot = slot
+	report.CallSession = b.callSession
+	resp, err := b.request(ctx, report)
 	if err != nil {
 		if b.dns != nil {
 			return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
@@ -136,6 +223,9 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 		}
 		return "", "", nil, errors.New("сессия серверной привязки недоступна")
 	case http.StatusBadGateway:
+		if b.provider == "vk" {
+			return "", "", nil, vkBindingRefusal(resp.Header.Get("MRTT-VK-Stage"))
+		}
 		if b.provider == "max" {
 			switch resp.Header.Get("MRTT-MAX-Stage") {
 			case "socket":
@@ -158,17 +248,23 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 				return "", "", nil, errors.New("MAX: сервер не получил пригодные параметры TURN")
 			}
 		}
-		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ")
+		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ (HTTP 502)")
+	case http.StatusTooManyRequests:
+		return "", "", nil, fmt.Errorf("%w (HTTP 429)", errBindingBusy)
+	case http.StatusServiceUnavailable:
+		return "", "", nil, fmt.Errorf("%w (HTTP 503)", errBindingBusy)
 	default:
-		return "", "", nil, errors.New("сервер привязки сейчас не выдаёт TURN-доступ")
+		return "", "", nil, fmt.Errorf("сервер привязки не выдал TURN-доступ (HTTP %d)", resp.StatusCode)
 	}
 	var result struct {
-		Username  string   `json:"username"`
-		Password  string   `json:"password"`
-		URLs      []string `json:"urls"`
-		ExpiresAt int64    `json:"expires_at"`
-		Workers   int64    `json:"workers"`
-		DNSDomain string   `json:"dns_domain"`
+		Username      string   `json:"username"`
+		Password      string   `json:"password"`
+		URLs          []string `json:"urls"`
+		ExpiresAt     int64    `json:"expires_at"`
+		FairWorkers   int      `json:"fair_workers"`
+		VKCallSlots   int32    `json:"vk_call_slots"`
+		MAXLeaseSlots int32    `json:"max_lease_slots"`
+		DNSDomain     string   `json:"dns_domain"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10+1))
 	if err != nil || len(raw) > 16<<10 || json.Unmarshal(raw, &result) != nil {
@@ -181,30 +277,72 @@ func (b *turnBinding) credentials(ctx context.Context) (string, string, []string
 		result.ExpiresAt <= now+10 || result.ExpiresAt > now+600 {
 		return "", "", nil, errors.New("сервер выдал неполный или просроченный TURN-доступ")
 	}
-	if result.Workers > 0 {
-		bindingWorkerLimit.Store(result.Workers)
+	if b.provider == "vk" {
+		b.callSlots.Store(max(1, result.VKCallSlots))
+	}
+	if b.provider == "max" {
+		b.callSlots.Store(max(1, result.MAXLeaseSlots))
+		b.workers.apply(result.FairWorkers)
 	}
 	if b.dns != nil {
 		b.dns.follow(result.DNSDomain)
 	}
+	// Each group reuses its own lease when supported by the server.
+	cache.mu.Lock()
+	cache.recent = Credentials{User: result.Username, Pass: result.Password, TurnURLs: cloneStringSlice(urls)}
+	cacheNow = time.Now()
+	expires := time.Unix(result.ExpiresAt, 0).Add(-10 * time.Second)
+	cache.reuseUntil = expires
+	if fresh {
+		cache.refreshUntil = cacheNow.Add(15 * time.Second)
+		cache.refreshErr = nil
+	}
+	if cache.refreshErr == nil && expires.Before(cache.refreshUntil) {
+		cache.refreshUntil = expires
+	}
+	cache.mu.Unlock()
 	return result.Username, result.Password, urls, nil
 }
 
-// bindingWorkerLimit is the server's ceiling for this config's account; workers
-// above it are not started (the server would refuse their sessions anyway).
-var bindingWorkerLimit atomic.Int64
-
-// withinWorkerLimit keeps the worker IDs (numbered from 1) the server allows.
-func withinWorkerLimit(ids []int) []int {
-	limit := int(bindingWorkerLimit.Load())
-	if limit <= 0 {
-		return ids
-	}
-	kept := make([]int, 0, len(ids))
-	for _, id := range ids {
-		if id <= limit {
-			kept = append(kept, id)
+func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
+	endpoint := b.endpoint
+	if b.dns != nil {
+		viaDNS, err := b.dns.start(ctx)
+		if err != nil {
+			return nil, err
 		}
+		endpoint = viaDNS
 	}
-	return kept
+	payload.Provider, payload.Peer = b.provider, b.peer
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.grant)
+	req.Header.Set("Content-Type", "application/json")
+	return b.client.Do(req)
+}
+
+func vkBindingRefusal(stage string) error {
+	switch stage {
+	case "session":
+		return errors.New("VK: VPS не получил токен из сохранённой сессии VK")
+	case "token-ip":
+		return errors.New("VK: токен привязан к другому IP, требуется заново сохранить сессию VK на сервере")
+	case "call-token":
+		return errors.New("VK: VPS не получил токен звонка (messages.getCallToken)")
+	case "calls-login":
+		return errors.New("VK: VPS не смог войти в сервис звонков VK Calls")
+	case "start-call":
+		return errors.New("VK: VPS не смог создать звонок")
+	case "call-missing":
+		return errors.New("VK: звонок недоступен, сервер не смог его восстановить")
+	case "turn":
+		return errors.New("VK: сервер не получил пригодные параметры TURN звонка")
+	case "save":
+		return errors.New("VK: VPS не смог сохранить новый звонок")
+	default:
+		return errors.New("VK: серверная выдача TURN завершилась ошибкой (HTTP 502)")
+	}
 }

@@ -10,6 +10,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -97,13 +98,13 @@ object VkCallHashGenerator {
 
     // As proxy-turn-vk-android: the web token by cookies without windows, then the OAuth chain, the window last.
     private suspend fun obtainAccessToken(context: Context): String? {
-        runCatching { webToken(context) }.getOrNull()?.let { return it }
+        webSession(context)?.first?.let { return it }
         obtainAccessTokenViaHttp(context)?.let { return it }
         return VkAuthWebViewManager.obtainAccessToken(context).getOrNull()
     }
 
     /** The token of VK's web version, as vk.com itself gets it: POST login.<domain>/?act=web_token with the session cookies. */
-    private fun webToken(context: Context): String? {
+    internal suspend fun webSession(context: Context): Pair<String, String>? = withContext(Dispatchers.IO) {
         val ua = WebSettings.getDefaultUserAgent(context)
         val cm = android.webkit.CookieManager.getInstance()
         val client = OkHttpClient.Builder()
@@ -113,7 +114,7 @@ object VkCallHashGenerator {
             .build()
         for (domain in listOf("vk.ru", "vk.com")) {
             val cookies = cm.getCookie("https://login.$domain/").orEmpty()
-            if (cookies.isBlank()) continue
+            if (cookies.isBlank() || cookies.length > 16_384 || '\r' in cookies || '\n' in cookies) continue
             val form = okhttp3.FormBody.Builder()
                 .add("version", "1")
                 .add("app_id", VK_CLIENT_ID)
@@ -127,11 +128,15 @@ object VkCallHashGenerator {
                 .header("Referer", "https://$domain/")
                 .post(form)
                 .build()
-            val body = client.newCall(request).execute().use { it.body?.string().orEmpty() }
+            val body = try {
+                client.newCall(request).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
+            } catch (_: IOException) {
+                continue
+            }
             val token = webTokenFrom(body)
-            if (token != null) return token
+            if (token != null) return@withContext token to cookies
         }
-        return null
+        null
     }
 
     internal fun webTokenFrom(body: String): String? =

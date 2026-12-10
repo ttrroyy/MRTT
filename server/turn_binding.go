@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -21,11 +20,13 @@ import (
 )
 
 type bindingGrant struct {
-	Provider   string `json:"provider"`
-	Account    string `json:"account"`
-	Peer       string `json:"peer"`
-	ExpiresAt  int64  `json:"expires_at"`
-	PasswordID string `json:"password_id,omitempty"`
+	Provider    string `json:"provider"`
+	Account     string `json:"account"`
+	Peer        string `json:"peer"`
+	ExpiresAt   int64  `json:"expires_at"`
+	PasswordID  string `json:"password_id,omitempty"`
+	callSlot    int
+	callSession string
 }
 
 type bindingRegistry struct {
@@ -34,12 +35,15 @@ type bindingRegistry struct {
 }
 
 type bindingLease struct {
-	Username  string   `json:"username"`
-	Password  string   `json:"password"`
-	URLs      []string `json:"urls"`
-	ExpiresAt int64    `json:"expires_at"`
-	Workers   int      `json:"workers,omitempty"`    // the most raw sessions the config may open
-	DNSDomain string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Username      string   `json:"username"`
+	Password      string   `json:"password"`
+	URLs          []string `json:"urls"`
+	ExpiresAt     int64    `json:"expires_at"`
+	Workers       int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	FairWorkers   int      `json:"fair_workers,omitempty"`
+	VKCallSlots   int      `json:"vk_call_slots,omitempty"`
+	MAXLeaseSlots int      `json:"max_lease_slots,omitempty"`
+	DNSDomain     string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -80,9 +84,11 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 }
 
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
+	requestAdmission := make(chan struct{}, 64)
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
+	var budgets bindingWorkerBudgets
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -97,8 +103,8 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		select {
-		case requestSlots <- struct{}{}:
-			defer func() { <-requestSlots }()
+		case requestAdmission <- struct{}{}:
+			defer func() { <-requestAdmission }()
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -117,8 +123,11 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
 		var request struct {
-			Provider string `json:"provider"`
-			Peer     string `json:"peer"`
+			Provider    string `json:"provider"`
+			Peer        string `json:"peer"`
+			CallSlot    int    `json:"call_slot,omitempty"`
+			CallSession string `json:"call_session,omitempty"`
+			bindingWorkerReport
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -128,7 +137,48 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		socket := registry.Sockets[grant.Provider]
+		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots ||
+			request.CallSlot > 0 && grant.Provider == "max" && (socket != "" || accountProvider == nil) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.CallSession != "" {
+			decoded, err := base64.RawURLEncoding.Strict().DecodeString(request.CallSession)
+			if grant.Provider != "vk" || err != nil || len(decoded) != 16 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
 		account := grant.Provider + ":" + grant.Account
+		profile := hex.EncodeToString(digest[:])
+		report := request.bindingWorkerReport
+		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
+			report.Demand <= maxBindingWorkers && report.Active >= 0 && report.Active <= report.Demand
+		if report.Only {
+			if !hasReport {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			share := report.Demand
+			if grant.Provider == "max" {
+				share = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
+			}
+			writeAdminJSON(w, http.StatusOK, map[string]int{
+				"workers":      maxBindingWorkers,
+				"fair_workers": share,
+			})
+			return
+		}
+		// Lightweight budget heartbeats must still reach the server while all
+		// provider lease requests are in flight.
+		select {
+		case requestSlots <- struct{}{}:
+			defer func() { <-requestSlots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		accountMu.Lock()
 		if inFlight[account] >= 4 {
 			accountMu.Unlock()
@@ -145,13 +195,20 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			accountMu.Unlock()
 		}()
 
-		socket := registry.Sockets[grant.Provider]
 		var lease bindingLease
 		switch {
 		case socket != "":
 			lease, err = requestBindingLease(r.Context(), socket, grant)
 		case (grant.Provider == "max" || grant.Provider == "vk") && accountProvider != nil:
-			lease, err = accountProvider.lease(r.Context(), grant)
+			providerGrant := grant
+			// MAX fetches a fresh lease per group for the same conversation.
+			if grant.Provider == "vk" {
+				providerGrant.callSlot = request.CallSlot
+			}
+			if request.CallSession != "" {
+				providerGrant.callSession = grant.Account + ":" + profile + ":" + request.CallSession
+			}
+			lease, err = accountProvider.lease(r.Context(), providerGrant)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -161,6 +218,19 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		if err != nil || !validBindingLease(lease, grant) {
+			if grant.Provider == "vk" {
+				stage := "turn"
+				var vkErr *vkBindingError
+				switch {
+				case errors.Is(err, errCallsGone):
+					stage = "call-missing"
+				case errors.As(err, &vkErr):
+					stage = vkErr.stage
+				case err != nil:
+					stage = "adapter"
+				}
+				w.Header().Set("MRTT-VK-Stage", stage)
+			}
 			if grant.Provider == "max" {
 				stage := "turn"
 				switch {
@@ -192,17 +262,21 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		limits, err := readWorkerLimits(workerLimitsFile)
-		if err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		if grant.PasswordID == "" {
-			lease.Workers = limits.limitFor("", grant.Provider, grant.Account)
-		} else {
-			lease.Workers = limits.profileLimit(grant.PasswordID, maps.Values(current.Grants), time.Now().Unix())
+		lease.Workers = maxBindingWorkers
+		if hasReport {
+			lease.FairWorkers = report.Demand
+			if grant.Provider == "max" {
+				lease.FairWorkers = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
+			}
 		}
 		lease.DNSDomain = currentMDTTDomain()
+		if socket == "" {
+			if grant.Provider == "max" {
+				lease.MAXLeaseSlots = vkCallSlots
+			} else {
+				lease.VKCallSlots = vkCallSlots
+			}
+		}
 		writeAdminJSON(w, http.StatusOK, lease)
 	}
 }

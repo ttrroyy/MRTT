@@ -7,7 +7,7 @@ import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -16,18 +16,29 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.*
 import com.mrtt.client.R
+import com.jcraft.jsch.JSchException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.util.UUID
 
 private const val accountCommand = "/usr/local/bin/mrtt-server --provider-accounts-dir /etc/mrtt/max-accounts --provider-key-file /etc/mrtt/max.key"
 
+private class ServerBinaryMissing : IllegalStateException()
+
+private fun accountReadError(error: Exception): String = when (error) {
+    is ServerBinaryMissing -> "MRTT не установлен на VPS или его бинарник недоступен. Проверьте деплой."
+    is JSchException -> "Не удалось прочитать аккаунты по SSH (${error.message.orEmpty()})."
+    is JSONException -> "Сервер вернул некорректный список аккаунтов. Проверьте версию MRTT на VPS."
+    else -> "Не удалось прочитать аккаунты на VPS. Проверьте права sudo и хранилище аккаунтов."
+}
+
 @Composable
-internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, onClose: () -> Unit) {
+internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, onSaved: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var id by remember { mutableStateOf(existingId ?: "vk-owner") }
@@ -35,13 +46,10 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
     var busy by remember { mutableStateOf(false) }
     MrttDialog(onDismissRequest = { if (!busy) onClose() }, title = { Text(if (existingId == null) "Привязка VK" else "Обновить VK") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (existingId == null) OutlinedTextField(id, { id = it.take(64) }, label = { Text("ID аккаунта на VPS") },
+            if (existingId == null) OutlinedTextField(id, { id = it.take(64) }, modifier = Modifier.fillMaxWidth(), label = { Text("Имя аккаунта на сервере") },
                 singleLine = true, shape = MaterialTheme.shapes.small)
-            Text("Войдите в нужный VK. Новый ID добавит аккаунт; тот же ID обновит существующую привязку и сохранит ссылки.")
-            TextButton(enabled = !busy, onClick = {
-                VkAuthWebViewManager.clearVkAuthCookies()
-                message = "Следующий вход откроет форму авторизации VK."
-            }) { Text("Сменить аккаунт VK") }
+            Text("После входа аккаунт можно выбрать в конфиге или подписке.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (message.isNotBlank()) Text(message)
         }
     }, confirmButton = {
@@ -51,19 +59,23 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
                 busy = true
                 try {
                     if (!VkAuthWebViewManager.hasVkSessionCookie()) VkAuthWebViewManager.loginOnly(context).getOrThrow()
-                    val token = VkAuthWebViewManager.obtainAccessToken(context).getOrThrow()
-                    // VK binds a token to the IP that took it: the VPS takes its own from this session.
-                    val cookies = android.webkit.CookieManager.getInstance().getCookie("https://login.vk.ru/").orEmpty()
-                        .takeIf { "remixsid=" in it && it.length <= 16384 && '\r' !in it && '\n' !in it }.orEmpty()
+                    val session = VkCallHashGenerator.webSession(context)
+                    if (session == null) {
+                        message = "VK не выдал доступ для текущей сессии. Проверьте вход в VK и повторите."
+                        return@launch
+                    }
+                    val (token, cookies) = session
+                    // The VPS gets its own IP-bound token from the same VK session.
                     val bytes = JSONObject().put("transport", "vk").put("token", token)
                         .put("device_id", UUID.randomUUID().toString())
-                        .apply { if (cookies.isNotEmpty()) put("cookies", cookies) }.toString().toByteArray()
+                        .put("cookies", cookies).toString().toByteArray()
                     try {
                         withContext(Dispatchers.IO) {
                             ManagedServerSSH.connect(context, server).use { it.runRoot(providerImportCommand(idToSave), bytes) }
                         }
                     } finally { bytes.fill(0) }
-                    message = "Аккаунт $idToSave сохранён на VPS."
+                    onSaved()
+                    onClose()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -83,6 +95,7 @@ internal fun ProviderAccountFields(
     onSelected: (Map<String, String>) -> Unit,
     onPreferred: (String) -> Unit,
     manage: Boolean = false,
+    onAccountList: (Result<Map<String, String>>?) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -94,24 +107,21 @@ internal fun ProviderAccountFields(
     var tab by remember { mutableStateOf("vk") }
     var pendingRemove by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf(false) }
-    var accountLimits by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
     LaunchedEffect(server.id, revision) {
         busy = true
         message = ""
+        onAccountList(null)
         try {
-            accounts = withContext(Dispatchers.IO) {
-                ManagedServerSSH.connect(context, server).use { ssh ->
-                    val result = JSONObject(ssh.runRoot("$accountCommand --provider-list"))
-                    result.keys().asSequence().associateWith(result::getString).toSortedMap()
-                }
-            }
-            if (accounts.isEmpty()) message = "Сначала привяжите VK или MAX на этом VPS."
-            if (manage) accountLimits = runCatching { loadWorkerLimits(context, server, emptyList()).accounts }.getOrDefault(accountLimits)
+            accounts = listServerAccounts(context, server)
+            onAccountList(Result.success(accounts))
+            if (accounts.isEmpty()) message = "На VPS пока нет аккаунтов. Привяжите VK или MAX."
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            message = "Аккаунты недоступны. Обновите сервер и проверьте SSH."
+        } catch (e: Exception) {
+            accounts = emptyMap()
+            message = accountReadError(e)
+            onAccountList(Result.failure(e))
         } finally { busy = false }
     }
 
@@ -125,26 +135,16 @@ internal fun ProviderAccountFields(
             }
         } else Text("Аккаунты транспорта", style = MaterialTheme.typography.titleSmall)
         accounts.filterValues { !manage || it == tab }.forEach { (id, provider) ->
-            if (manage) AppSectionCard {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            if (manage) AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
-                    Text(id, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.bodyMedium)
-                    OutlinedButton(enabled = enabled && !busy && !removing, onClick = { refreshAccount = provider to id }, shape = CircleShape) { Text("Обновить") }
+                    Text(id, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.titleSmall, maxLines = 2)
                     IconButton(enabled = enabled && !busy && !removing, onClick = { pendingRemove = id }) {
-                        Icon(Icons.Filled.Delete, "Удалить аккаунт", tint = MaterialTheme.colorScheme.error)
+                        Icon(Icons.Filled.DeleteOutline, "Удалить аккаунт")
                     }
                 }
-                // Потолок для всех конфигов на этом аккаунте; у конфига может быть свой, меньший.
-                WorkerLimitSlider("Лимит потоков", accountLimits[id] ?: 0, enabled && !busy) { workers ->
-                    scope.launch {
-                        message = try {
-                            setAccountWorkerLimit(context, server, id, workers)
-                            accountLimits = accountLimits + (id to workers)
-                            ""
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { "Лимит не сохранён. Обновите MRTT на VPS и проверьте SSH." }
-                    }
-                }
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = enabled && !busy && !removing,
+                    onClick = { refreshAccount = provider to id }) { Text("Обновить привязку") }
             } else
             Row {
                 val label = "${provider.uppercase()} · $id"
@@ -168,9 +168,9 @@ internal fun ProviderAccountFields(
         if (message.isNotEmpty()) Text(if (!manage && accounts.isEmpty()) "На VPS нет привязанных аккаунтов: конфиг будет без серверной привязки, её можно добавить позже. Раздел «Управление аккаунтами» находится в «Пользователях»." else message)
     }
     refreshAccount?.let { (provider, id) ->
-        val close: () -> Unit = { refreshAccount = null; revision++ }
-        if (provider == "max") MaxOwnerDialog(server, id.takeIf(String::isNotBlank), onClose = close)
-        else VkOwnerDialog(server, id.takeIf(String::isNotBlank), onClose = close)
+        val close: () -> Unit = { refreshAccount = null }
+        if (provider == "max") MaxOwnerDialog(server, id.takeIf(String::isNotBlank), onSaved = { revision++ }, onClose = close)
+        else VkOwnerDialog(server, id.takeIf(String::isNotBlank), onSaved = { revision++ }, onClose = close)
     }
     pendingRemove?.let { id ->
         MrttDialog(onDismissRequest = { if (!removing) pendingRemove = null }, title = { Text("Удалить аккаунт?") }, text = {
@@ -251,7 +251,19 @@ internal fun copyAccessLink(context: Context, link: String) {
 /** Аккаунты VK и MAX этого сервера: ID → провайдер. */
 internal suspend fun listServerAccounts(context: Context, server: ManagedServer): Map<String, String> = withContext(Dispatchers.IO) {
     ManagedServerSSH.connect(context, server).use { ssh ->
-        val result = JSONObject(ssh.runRoot("$accountCommand --provider-list"))
+        // The first import provisions the store. A partially created store still goes through server validation.
+        val response = ssh.runRoot("""
+            if [ ! -x /usr/local/bin/mrtt-server ]; then
+                printf '%s\n' MRTT_SERVER_BINARY_MISSING
+            elif [ ! -e /etc/mrtt/max-accounts ] && [ ! -L /etc/mrtt/max-accounts ] &&
+                 [ ! -e /etc/mrtt/max.key ] && [ ! -L /etc/mrtt/max.key ]; then
+                printf '%s\n' '{}'
+            else
+                $accountCommand --provider-list
+            fi
+        """.trimIndent())
+        if (response == "MRTT_SERVER_BINARY_MISSING") throw ServerBinaryMissing()
+        val result = JSONObject(response)
         result.keys().asSequence().associateWith(result::getString).toSortedMap()
     }
 }
@@ -271,10 +283,29 @@ internal fun AccountSlots(
 ) {
     val context = LocalContext.current
     var accounts by remember(server.id) { mutableStateOf<Map<String, String>?>(null) }
+    var error by remember(server.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(server.id) {
-        accounts = try { listServerAccounts(context, server) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyMap() }
+        try {
+            accounts = listServerAccounts(context, server)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = accountReadError(e)
+        }
     }
-    val loaded = accounts
+    AccountSlotFields(accounts, error, selected, defaultProvider, enabled, onSelected, onDefaultProvider)
+}
+
+@Composable
+internal fun AccountSlotFields(
+    loaded: Map<String, String>?,
+    error: String?,
+    selected: Map<String, String>,
+    defaultProvider: String,
+    enabled: Boolean,
+    onSelected: (Map<String, String>) -> Unit,
+    onDefaultProvider: (String) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for ((provider, title) in listOf("vk" to "Аккаунт VK", "max" to "Аккаунт MAX")) {
             val options = listOf("" to "Нет") + loaded.orEmpty().filterValues { it == provider }.keys.map { it to it }
@@ -283,8 +314,8 @@ internal fun AccountSlots(
             }
         }
         MrttChoice("Сервис по умолчанию", defaultProvider, listOf("vk" to "VK", "max" to "MAX"), enabled, onSelect = onDefaultProvider)
-        if (loaded != null && loaded.isEmpty()) {
-            Text("Аккаунтов на сервере нет: добавьте их во вкладке «Аккаунты».", style = MaterialTheme.typography.bodySmall,
+        if (error != null || loaded?.isEmpty() == true) {
+            Text(error ?: "Аккаунтов на сервере пока нет. Добавьте их во вкладке «Аккаунты».", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

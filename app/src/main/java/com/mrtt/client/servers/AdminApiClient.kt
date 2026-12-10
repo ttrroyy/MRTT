@@ -106,7 +106,7 @@ object AdminApiClient {
         return if (text.isNullOrBlank()) this::class.java.simpleName else "${this::class.java.simpleName}: $text"
     }
 
-    private fun parsePassword(o: JSONObject): AdminPassword {
+    internal fun parsePassword(o: JSONObject): AdminPassword {
         val deviceIds = mutableListOf<String>()
         o.optJSONArray("device_ids")?.let { arr ->
             for (i in 0 until arr.length()) deviceIds.add(arr.optString(i))

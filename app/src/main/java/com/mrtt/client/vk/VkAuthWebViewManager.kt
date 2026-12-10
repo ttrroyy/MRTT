@@ -22,7 +22,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.os.Message
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -859,8 +858,8 @@ object VkAuthWebViewManager {
             useWideViewPort = true
             blockNetworkLoads = false
             cacheMode = WebSettings.LOAD_DEFAULT
-            javaScriptCanOpenWindowsAutomatically = true
-            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             userAgentString = authUserAgent(context, loginAttempt)
         }
@@ -1297,18 +1296,6 @@ class VkAuthActivity : ComponentActivity() {
 
                                         }
                                         webChromeClient = object : WebChromeClient() {
-                                            override fun onCreateWindow(
-                                                view: WebView,
-                                                isDialog: Boolean,
-                                                isUserGesture: Boolean,
-                                                resultMsg: Message
-                                            ): Boolean {
-                                                val transport = resultMsg.obj as WebView.WebViewTransport
-                                                transport.webView = view
-                                                resultMsg.sendToTarget()
-                                                return true
-                                            }
-
                                             override fun onJsAlert(
                                                 view: WebView?,
                                                 url: String?,

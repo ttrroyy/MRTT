@@ -17,6 +17,7 @@ const (
 	wrapReplyPrefix = "MRTT-WRAP2-R"
 	wrapNonceBytes  = 32
 	wrapKeyContext  = "MRTT-WRAP2:client-to-server|server-to-client"
+	wrapPaddingTag  = "WRP2PAD1"
 )
 
 // Keep the salt order and key directions in sync with go_client/fresh_wrap.go.
@@ -51,6 +52,10 @@ func (c *wrapPacketConn) acceptFreshWrap(hello []byte, peer net.Addr) ([]byte, n
 	if _, err := rand.Read(salt[wrapNonceBytes:]); err != nil {
 		return nil, nil, err
 	}
+	concealedPadding := bytes.HasPrefix(salt[:wrapNonceBytes], []byte(wrapPaddingTag))
+	if concealedPadding {
+		copy(salt[wrapNonceBytes:], wrapPaddingTag)
+	}
 	in, out, err := freshWrapCiphers(c.key, salt)
 	if err != nil {
 		return nil, nil, err
@@ -71,18 +76,19 @@ func (c *wrapPacketConn) acceptFreshWrap(hello []byte, peer net.Addr) ([]byte, n
 			return nil, nil, err
 		}
 		packet := wire[:n]
-		if m, err := openObfsPacket(in, packet, plain); err == nil {
+		if m, err := openObfsPacketWithPadding(in, packet, plain, concealedPadding); err == nil {
 			if !isRawGreeting(plain[:m]) {
 				continue
 			}
 			c.sessionIn, c.sessionOut = in, out
-			c.replay = replayWindow{}
-			c.replay.accept(packet)
+			c.concealedPadding = concealedPadding
+			c.replay = mediaReplay{}
+			c.replay.accept(packet, c.obfsWrite, true)
 			return plain[:m], addr, nil
 		}
 		// A lost challenge can be requested again on the same connection.
 		if m, err := obfsUnwrapPacket(c.key, packet, plain); err == nil &&
-			bytes.Equal(plain[:m], hello) && c.replay.accept(packet) {
+			bytes.Equal(plain[:m], hello) && c.replay.accept(packet, c.obfsWrite, true) {
 			if _, err := c.WriteTo(reply, peer); err != nil {
 				return nil, nil, err
 			}

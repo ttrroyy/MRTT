@@ -23,6 +23,13 @@ type appRouting struct {
 var androidPackagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var routingDomainPattern = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
+var geoRoutingSelector = regexp.MustCompile(`^[a-z0-9_.-]{1,128}(?::[a-z0-9_.-]{1,128})?$`)
+
+func isGeoRoutingSelector(rule, prefix string) bool {
+	selector, ok := strings.CutPrefix(rule, prefix+":")
+	return ok && geoRoutingSelector.MatchString(selector)
+}
+
 func appRoutingOptions(raw json.RawMessage, inherited *appRouting, template []string) (*appRouting, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -69,12 +76,12 @@ func appRoutingOptions(raw json.RawMessage, inherited *appRouting, template []st
 		return nil, errors.New("app_routing: неверный режим маршрутизации домена или IP")
 	}
 	for _, host := range rule.Domains {
-		if len(host) > 253 || !routingDomainPattern.MatchString(host) {
+		if !isGeoRoutingSelector(host, "geosite") && (len(host) > 253 || !routingDomainPattern.MatchString(host)) {
 			return nil, errors.New("app_routing: неверный домен")
 		}
 	}
 	for _, ip := range rule.IPs {
-		if !validRoutingIP(ip) {
+		if !isGeoRoutingSelector(ip, "geoip") && !validRoutingIP(ip) {
 			return nil, errors.New("app_routing: неверный IPv4, сеть или диапазон")
 		}
 	}

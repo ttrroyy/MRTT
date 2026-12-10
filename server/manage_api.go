@@ -278,6 +278,13 @@ func handleAdminGroupDelete(w http.ResponseWriter, r *http.Request) {
 				next.Passwords[pass] = &copy
 			}
 		}
+		next.Subscriptions = maps.Clone(db.Subscriptions)
+		for id, subscription := range next.Subscriptions {
+			if subscription.GroupID == in.ID {
+				subscription.GroupID = ""
+				next.Subscriptions[id] = subscription
+			}
+		}
 		if !saveManageChangeLocked(w, &next) {
 			return
 		}
@@ -518,6 +525,7 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 var errLocalProxyUnsupported = errors.New("локальный прокси недоступен: сервер запущен с --no-nat")
 
 func registerManageAPIRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/admin/subscriptions", handleAdminSubscriptions)
 	mux.HandleFunc("/admin/routing-rules", handleAdminRoutingRules)
 	mux.HandleFunc("/admin/routing-rules/delete", handleAdminRoutingRuleDelete)
 	mux.HandleFunc("/admin/groups", handleAdminGroups)

@@ -224,9 +224,9 @@ func Bootstrap(configPath string, logPath string, overrides config.ClientConfigO
 func BootstrapLoadedConfig(cfg config.ClientConfig, logPath string) (*Client, error) {
 	var log *logger.Logger
 	if logPath != "" {
-		log = logger.NewWithFile("MasterDnsVPN Client", cfg.LogLevel, logPath)
+		log = logger.NewWithFile("MDTT Client", cfg.LogLevel, logPath)
 	} else {
-		log = logger.New("MasterDnsVPN Client", cfg.LogLevel)
+		log = logger.New("MDTT Client", cfg.LogLevel)
 	}
 
 	codec, err := security.NewCodec(cfg.DataEncryptionMethod, cfg.EncryptionKey)

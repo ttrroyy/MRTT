@@ -56,7 +56,7 @@ func main() {
 	providerList := flag.Bool("provider-list", false, "вывести идентификаторы привязанных аккаунтов")
 	providerRemove := flag.String("provider-remove", "", "удалить аккаунт и отозвать его привязки")
 	issueBinding := flag.Bool("issue-turn-binding", false, "выдать ключи MRTT по JSON из stdin")
-	manageLimitsFlag := flag.Bool("worker-limits", false, "лимиты потоков привязок: JSON-запрос get/account/config на stdin")
+	manageLimitsFlag := flag.Bool("worker-limits", false, "сервис привязки по умолчанию: JSON-запрос get/default на stdin")
 	manageExitsFlag := flag.Bool("exits", false, "выходы каскада: JSON-запрос get/set/config на stdin")
 	listBindings := flag.Bool("list-turn-bindings", false, "вывести аккаунты VK/MAX конфигов из JSON {\"passwords\":[...]} на stdin")
 	flag.StringVar(maxAccounts, "max-accounts-dir", "", "совместимость: --provider-accounts-dir")
@@ -90,7 +90,6 @@ func main() {
 		}
 		return
 	}
-	workerLimitsFile = filepath.Join(*configDir, "worker-limits.json")
 	if *manageExitsFlag {
 		reply, err := manageExits(filepath.Join(*configDir, "exits.json"), os.Stdin)
 		if err != nil {
@@ -173,7 +172,6 @@ func main() {
 		if _, err := readBindingRegistry(*bindings); err != nil {
 			log.Fatalf("[TURN] %v", err)
 		}
-		workerBindingsFile = *bindings
 	}
 	explicitConfigDir := false
 	flag.Visit(func(f *flag.Flag) {

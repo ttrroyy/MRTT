@@ -37,11 +37,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 enum class ConnectionStep(val order: Int, val label: String, val detail: String) {
-    DNS(0, "DNS", "Проверка DNS до VK"),
+    DNS(0, "DNS", "Проверка DNS"),
     VK(1, "VK", "Получение TURN-кредов"),
     CAPTCHA(2, "Капча", "Решение Smart Captcha"),
     WRAP(3, "WRAP", "RTP-маскировка трафика"),
-    TURN(4, "TURN", "Relay через VK"),
+    TURN(4, "TURN", "Подключение через TURN"),
     DTLS(5, "DTLS", "Handshake с сервером"),
     WORKERS(6, "Потоки", "Активация воркеров"),
     VPN(7, "VPN", "Запуск VPN"),
@@ -68,7 +68,7 @@ data class ConnectionPipelineState(
      * мгновенно "проскакивал", что вводило в заблуждение.
      */
     val dtlsUsed: Boolean = true,
-    /** Подпись шага получения TURN: «MDTT» при серверной привязке, иначе «VK». */
+    /** Подпись шага получения TURN через MDTT или напрямую у сервиса. */
     val credsLabel: String? = null,
 ) {
     fun finalTransportStep(): ConnectionStep = when (transportKind) {

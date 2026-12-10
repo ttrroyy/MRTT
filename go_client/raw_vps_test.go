@@ -11,8 +11,85 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v3"
+	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/turn/v5"
 )
+
+func TestRawWorkerDisconnectReleasesTURN(t *testing.T) {
+	const deviceID = "test-worker"
+	turnAddr, turnServer := startCountedTestTURN(t, "127.0.0.1")
+	cert, err := selfsign.GenerateSelfSigned()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := dtls.ListenWithOptions("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+		dtls.WithCertificates(cert), dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
+		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	disconnected := make(chan string, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var buffer [512]byte
+		if _, err := conn.Read(buffer[:]); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte("RAWCONF:10.77.66.2|1.1.1.1|1280")); err != nil {
+			return
+		}
+		if n, err := conn.Read(buffer[:]); err == nil {
+			disconnected <- string(buffer[:n])
+			_, _ = conn.Write([]byte("RAW_DISCONNECTED"))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	stats := &Stats{}
+	dispatcher := NewDispatcherPendingTUN(ctx, stats)
+	defer dispatcher.Shutdown()
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunSession(ctx, &TurnParams{RawMode: true, NativeSRTP: "dtls"}, listener.Addr().(*net.UDPAddr),
+			dispatcher, "", true, ready, 1, 0, &Credentials{User: "u", Pass: "p", TurnURLs: []string{turnAddr}},
+			deviceID, "test-password", stats, nil, nil)
+		done <- err
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("worker stopped before authorization: %v", err)
+	case <-ctx.Done():
+		t.Fatal("worker didn't authorize")
+	}
+	cancel()
+	select {
+	case got := <-disconnected:
+		if got != "DISCONNECT_RAW:"+deviceID {
+			t.Fatalf("unexpected disconnect packet %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RAW server didn't receive disconnect")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker didn't stop")
+	}
+	for deadline := time.Now().Add(time.Second); turnServer.AllocationCount() != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("TURN allocation remained active after worker stopped")
+		}
+	}
+}
 
 // Optional local benchmark. Start the server inside an isolated network namespace
 // with --no-nat, --listen-raw 127.0.0.1:<port> and --password local-benchmark-only.

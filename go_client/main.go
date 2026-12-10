@@ -171,6 +171,8 @@ func main() {
 	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
 	numW := flag.Int("n", 9, "количество воркеров")
+	httpSocket := flag.String("http-socket", "", "закрытый служебный сокет HTTP поверх RAW")
+	httpProbe := flag.String("http-probe", "", "запрос HTTP через временное MRTT-подключение")
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
 
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
@@ -181,9 +183,9 @@ func main() {
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
 	personalMAX := flag.Bool("personal-max", false, "TURN личной сессии MAX передаётся локальным UI")
-	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
+	goDNS := flag.String("go-dns", "operator", "DNS для транспорта (operator/yandex/cloudflare/google, doh-* или custom:адреса)")
 	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети (оператора/роутера) через запятую — запасной для -go-dns, основной для -go-dns operator")
-	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
+	obfsMode := flag.String("obfs", "unified", "режим медиапотока (audio/video/unified)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
 	connMode := flag.String("mode", "rawtun", "режим клиента (только rawtun)")
 	noDTLS := flag.Bool("notls", false, "прямой режим: RTP-obfs AEAD без DTLS поверх TURN (нужен сервер с -listen-direct)")
@@ -201,6 +203,9 @@ func main() {
 	diagTrigger := flag.String("diag-trigger", "", "файл-триггер: появился — запустить проверку (для приложения)")
 
 	flag.Parse()
+	if *httpProbe != "" {
+		*numW = 1
+	}
 	if *cascadeTun != "" {
 		if err := runCascade(ctx, *cascadeTun, *cascadeHook, *peerAddr, *deviceID, *cascadePasswordFile, *obfsMode); err != nil {
 			log.Fatal(err)
@@ -212,6 +217,10 @@ func main() {
 		log.Fatal(err)
 	}
 	activeTurnBinding = binding
+	if binding != nil {
+		binding.workers.device = *deviceID
+		binding.workers.demand = min(100, max(1, *numW))
+	}
 	if *vkAuthMode != "account" && *vkAuthMode != vkAuthModeTeams {
 		log.Fatal("[VK] Ошибка: допустимы режимы авторизации account и teams")
 	}
@@ -487,6 +496,13 @@ func main() {
 				}
 				fmt.Println("╚══════════════════════════════════════╝")
 
+				if *httpProbe != "" {
+					defer cancel()
+					if err := runHTTPProbe(ctx, disp, ip, dnsCSV, mtuStr, *httpProbe); err != nil {
+						fmt.Printf("PING_ERROR|%v\n", err)
+					}
+					return
+				}
 				if *tunFdSock == "" {
 					log.Println("[RAW] Ошибка: -tun-fd-sock не указан")
 					return
@@ -512,6 +528,11 @@ func main() {
 				}
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
 				disp.AttachTUN(tunFile)
+				if *httpSocket != "" {
+					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {
+						log.Printf("[HTTP] %v", err)
+					}
+				}
 				log.Println("[RAW] TUN подключён, трафик пошёл")
 				return
 			}

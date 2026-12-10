@@ -2,8 +2,6 @@ package com.mrtt.client.ui
 
 import com.mrtt.client.BINDING_PORT
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,7 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PauseCircle
@@ -64,7 +62,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -284,10 +281,12 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (providerAction == "accounts" || section == 2) {
+                    var accountList by remember(server.id) { mutableStateOf<Result<Map<String, String>>?>(null) }
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true)
-                        ApplyAccountsToAllCard(server, passwords.filter { it.password != server.adminPassword }) { refresh() }
+                        ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true,
+                            onAccountList = { accountList = it })
+                        ApplyAccountsToAllCard(server, passwords.filter { it.password != server.adminPassword }, accountList) { refresh() }
                     }
                 } else {
                 val subscriptionsShown = if (embedded) section == 1 else subscriptionsSelected
@@ -324,7 +323,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (subscriptionsShown) {
-                    AccessSubscriptions(server, passwords, workerLimits, createSubscriptionOnEntry, { createSubscriptionOnEntry = false }, Modifier.weight(1f))
+                    AccessSubscriptions(server, passwords, exitState, createSubscriptionOnEntry,
+                        { createSubscriptionOnEntry = false }, { refresh() }, Modifier.weight(1f))
                 } else if (isLoading && passwords.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
@@ -368,7 +368,6 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                 entry = entry,
                                 accounts = bindings[entry.password].orEmpty(),
                                 exit = exitLabel(exitState, entry.password),
-                                limits = workerLimits.configs[entry.password].orEmpty(),
                                 isBusy = busyPassword == entry.password,
                                 onOpenDetails = { detailsEntry = entry },
                                 onEdit = { editEntry = entry },
@@ -414,7 +413,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             failure = failure,
             onDismiss = { showCreateSheet = false },
             exits = exitState.exits,
-            onSubmit = { label, days, maxDevices, accounts, provider, exit, limits ->
+            onSubmit = { label, days, maxDevices, accounts, provider, exit ->
                 saving = true
                 failure = ""
                 scope.launch {
@@ -429,9 +428,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                     if (accounts.isNotEmpty()) {
                                         bindConfigAccounts(context, server, accounts, lifetime, entry.password)
                                         setConfigDefaultProvider(context, server, entry.password, provider)
-                                        for ((service, workers) in limits) {
-                                            setConfigWorkerLimit(context, server, entry.password, service, workers)
-                                        }
+
                                     }
                                 } catch (e: Exception) {
                                     withContext(kotlinx.coroutines.NonCancellable) {
@@ -463,10 +460,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             initialAccounts = bindings[entry.password].orEmpty(),
             exits = exitState.exits,
             initialExit = exitState.configs[entry.password].orEmpty(),
-            initialLimits = workerLimits.configs[entry.password].orEmpty(),
             initialDefault = workerLimits.defaults[entry.password].orEmpty(),
             onDismiss = { editEntry = null },
-            onSubmit = { label, days, maxDevices, accounts, provider, exit, limits ->
+            onSubmit = { label, days, maxDevices, accounts, provider, exit ->
                 saving = true
                 failure = ""
                 scope.launch {
@@ -492,10 +488,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         if (exit != exitState.configs[entry.password].orEmpty()) setConfigExit(context, server, entry.password, exit)
                         if (accounts.isNotEmpty()) {
                             if (provider != workerLimits.defaults[entry.password]) setConfigDefaultProvider(context, server, entry.password, provider)
-                            val previousLimits = workerLimits.configs[entry.password].orEmpty()
-                            for ((service, workers) in limits) if (workers != (previousLimits[service] ?: 0)) {
-                                setConfigWorkerLimit(context, server, entry.password, service, workers)
-                            }
+
                         }
                         editEntry = null
                         refresh()
@@ -561,7 +554,6 @@ private fun AdminPasswordCard(
     entry: AdminApiClient.AdminPassword,
     accounts: Map<String, String>,
     exit: String,
-    limits: Map<String, Int>,
     isBusy: Boolean,
     onOpenDetails: () -> Unit,
     onEdit: () -> Unit,
@@ -605,7 +597,7 @@ private fun AdminPasswordCard(
                 Icon(Icons.Filled.Edit, "Редактировать конфиг", modifier = Modifier.size(20.dp))
             }
             IconButton(onClick = onDelete, enabled = !isBusy) {
-                Icon(Icons.Filled.Delete, "Удалить", modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
+                Icon(Icons.Filled.DeleteOutline, "Удалить", modifier = Modifier.size(20.dp))
             }
         }
 
@@ -616,8 +608,6 @@ private fun AdminPasswordCard(
         }
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход", value = exit, modifier = Modifier.weight(1f))
-            InfoStat(label = "Потоки VK / MAX", value = "${limits["vk"]?.takeIf { it > 0 } ?: 100} / ${limits["max"]?.takeIf { it > 0 } ?: 100}",
-                modifier = Modifier.weight(1f))
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -691,10 +681,8 @@ private fun PasswordFormSheet(
     initialAccounts: Map<String, String> = emptyMap(),
     exits: List<ServerExit> = emptyList(),
     initialExit: String = "",
-    initialLimits: Map<String, Int> = emptyMap(),
     initialDefault: String = "",
-    onSubmit: (label: String, days: Int?, maxDevices: Int, accounts: Map<String, String>, provider: String, exit: String,
-        limits: Map<String, Int>) -> Unit,
+    onSubmit: (label: String, days: Int?, maxDevices: Int, accounts: Map<String, String>, provider: String, exit: String) -> Unit,
 ) {
     val isEdit = existing != null
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -709,7 +697,6 @@ private fun PasswordFormSheet(
         mutableStateOf(initialDefault.ifBlank { initialAccounts.keys.firstOrNull() ?: "vk" })
     }
     var exit by remember(initialExit) { mutableStateOf(initialExit) }
-    var limits by remember(initialLimits) { mutableStateOf(initialLimits) }
     ModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() }, sheetState = sheetState) {
         Column(
             modifier = Modifier
@@ -766,12 +753,6 @@ private fun PasswordFormSheet(
                 AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
                 MrttChoice("Выходной IP", exit, listOf("" to "Как на сервере", EXIT_DIRECT to "Этот сервер") +
                     exits.map { it.id to it.name }, !saving) { exit = it }
-                if (accounts.isNotEmpty()) {
-                    WorkerLimitSlider("Потоки VK", limits["vk"] ?: 0, !saving) { limits = limits + ("vk" to it) }
-                    WorkerLimitSlider("Потоки MAX", limits["max"] ?: 0, !saving) { limits = limits + ("max" to it) }
-                    Text("Для этого профиля действует меньший из настроенных лимитов.",
-                        style = MaterialTheme.typography.bodySmall)
-                }
                 if (isEdit && accounts.isNotEmpty()) Text("Для выбранных аккаунтов будет создана новая ссылка.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -784,7 +765,7 @@ private fun PasswordFormSheet(
                         daysInput.toIntOrNull()?.coerceIn(1, 365) ?: 30
                     }
                     val maxDevices = maxDevicesInput.toIntOrNull()?.takeIf { it > 0 } ?: -1
-                    onSubmit(label.trim(), days, maxDevices, accounts, provider, exit, limits)
+                    onSubmit(label.trim(), days, maxDevices, accounts, provider, exit)
                 },
                 // Без аккаунтов получается обычная ссылка: пользователь войдёт своим аккаунтом или привязку добавят позже.
                 enabled = !saving && label.isNotBlank(),
@@ -816,7 +797,6 @@ private fun PasswordDetailsSheet(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var qrBitmap by remember(entry.password) { mutableStateOf<android.graphics.Bitmap?>(null) }
     var unbindingDeviceId by remember(entry.password) { mutableStateOf<String?>(null) }
 
     val link by produceState<String?>(null, entry, host, peerPort) {
@@ -825,10 +805,6 @@ private fun PasswordDetailsSheet(
         }
     }
     val mrttLink = link ?: return
-    LaunchedEffect(mrttLink) {
-        qrBitmap = withContext(Dispatchers.Default) { generateQrCode(mrttLink, 600) }
-    }
-
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
@@ -837,47 +813,9 @@ private fun PasswordDetailsSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    entry.label.ifBlank { entry.password },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+            ProfileLinkPreview(entry.label.ifBlank { entry.password }, mrttLink) {
+                clipboard.setText(AnnotatedString(mrttLink))
             }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                val bmp = qrBitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "QR-код для подключения",
-                        modifier = Modifier
-                            .size(220.dp)
-                            .background(Color.White, RoundedCornerShape(16.dp))
-                            .padding(12.dp),
-                    )
-                } else {
-                    Box(modifier = Modifier.size(220.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                }
-            }
-
-            LinkRow(
-                label = "Ссылка подключения",
-                value = mrttLink,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(mrttLink))
-                },
-            )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -986,7 +924,7 @@ internal fun serverAccessJson(server: ManagedServer, provider: String? = null): 
 }
 
 @Composable
-private fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
+internal fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
     Column {
         Text(
             label,
@@ -1022,25 +960,35 @@ private fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
 /** Через что выходит конфиг с учётом приоритета, как это решает сервер. */
 internal fun exitLabel(state: ExitState, password: String): String {
     val own = state.configs[password].orEmpty()
-    val chosen = if (state.priority == EXIT_PRIORITY_CONFIG) own.ifEmpty { state.defaultExit }
-        else state.defaultExit.ifEmpty { own }
+    val chosen = own.ifEmpty { state.defaultExit }
     val exit = state.exits.firstOrNull { it.id == chosen } ?: return "Этот сервер"
     return "Через ${exit.name}"
 }
 
 /** Один выбор аккаунтов VK/MAX и сервиса по умолчанию для всех конфигов сервера сразу. */
 @Composable
-private fun ApplyAccountsToAllCard(server: ManagedServer, configs: List<AdminApiClient.AdminPassword>, onApplied: () -> Unit) {
+private fun ApplyAccountsToAllCard(
+    server: ManagedServer,
+    configs: List<AdminApiClient.AdminPassword>,
+    accountList: Result<Map<String, String>>?,
+    onApplied: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var accounts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var provider by remember { mutableStateOf("vk") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    val available = accountList?.getOrNull()
+    LaunchedEffect(available) {
+        if (available != null) accounts = accounts.filter { (provider, id) -> available[id] == provider }
+    }
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Для всех конфигов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        AccountSlots(server, accounts, provider, !busy, { accounts = it }, { provider = it })
-        Button(enabled = !busy && configs.isNotEmpty(), shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
+        val loadError = if (accountList?.isFailure == true) "Не удалось загрузить список аккаунтов VPS." else null
+        AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it })
+        Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, id) -> available[id] == provider },
+            shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
             busy = true
             scope.launch {
                 message = try {

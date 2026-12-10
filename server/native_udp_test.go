@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/tls"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ func TestNativeUDPDispatchesWrapAndDTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"wrap-main", "wrap-raw", "dtls"} {
+	for _, mode := range []string{"wrap-main", "wrap-raw", "wrap-raw-padding", "dtls"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -29,10 +30,10 @@ func TestNativeUDPDispatchesWrapAndDTLS(t *testing.T) {
 			defer client.Close()
 			var reply [16]byte
 			if mode != "dtls" {
-				if mode == "wrap-raw" {
-					testFreshWrapListener(t, ctx, client, tls.Certificate{})
+				if strings.HasPrefix(mode, "wrap-raw") {
+					testFreshWrapListener(t, ctx, client, tls.Certificate{}, mode == "wrap-raw-padding")
 				} else {
-					testFreshWrapListener(t, ctx, client, cert)
+					testFreshWrapListener(t, ctx, client, cert, false)
 				}
 				return
 			}
@@ -66,7 +67,7 @@ func TestNativeUDPDispatchesWrapAndDTLS(t *testing.T) {
 	}
 }
 
-func testFreshWrapListener(t *testing.T, ctx context.Context, client net.PacketConn, cert tls.Certificate) {
+func testFreshWrapListener(t *testing.T, ctx context.Context, client net.PacketConn, cert tls.Certificate, concealed bool) {
 	t.Helper()
 	const password = "test-fresh-wrap"
 	key, err := deriveWrapKey(password)
@@ -101,6 +102,9 @@ func testFreshWrapListener(t *testing.T, ctx context.Context, client net.PacketC
 		t.Fatal(err)
 	}
 	nonce := bytes.Repeat([]byte{1}, wrapNonceBytes)
+	if concealed {
+		copy(nonce, wrapPaddingTag)
+	}
 	hello, err := obfsWrapPacket(key, append([]byte(wrapHelloPrefix), nonce...), cfg, state, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -119,11 +123,15 @@ func testFreshWrapListener(t *testing.T, ctx context.Context, client net.PacketC
 		!bytes.HasPrefix(reply[:m], append([]byte(wrapReplyPrefix), nonce...)) {
 		t.Fatalf("invalid challenge: %v", err)
 	}
-	out, in, err := freshWrapCiphers(key, reply[len(wrapReplyPrefix):m])
+	salt := reply[len(wrapReplyPrefix):m]
+	if got := bytes.HasPrefix(salt[wrapNonceBytes:], []byte(wrapPaddingTag)); got != concealed {
+		t.Fatalf("unexpected padding negotiation: %v", got)
+	}
+	out, in, err := freshWrapCiphers(key, salt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ping, err := sealObfsPacket(out, []byte("PING"), cfg, state, nil)
+	ping, err := sealObfsPacketTo(out, []byte("PING"), cfg, state, nil, concealed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +142,7 @@ func testFreshWrapListener(t *testing.T, ctx context.Context, client net.PacketC
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err = openObfsPacket(in, wire[:n], reply[:])
+	m, err = openObfsPacketWithPadding(in, wire[:n], reply[:], concealed)
 	if err != nil || string(reply[:m]) != "PONG" {
 		t.Fatalf("fresh WRAP ping failed: %v", err)
 	}

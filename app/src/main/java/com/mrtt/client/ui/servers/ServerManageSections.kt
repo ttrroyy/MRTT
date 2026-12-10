@@ -213,6 +213,9 @@ private fun RoutingRuleDialog(rule: RoutingRuleData, onDismiss: () -> Unit, onDe
                     "tunnel" to "Только через туннель")) { domainsMode = it }
                 if (domainsMode.isNotEmpty()) OutlinedTextField(domains, { domains = it.lowercase() }, label = { Text("Домены, по одному в строке") },
                     modifier = Modifier.fillMaxWidth(), minLines = 2)
+                if (domainsMode.isNotEmpty()) GeoRuleSuggestions(domains.substringAfterLast('\n')) {
+                    domains = domains.substringBeforeLast('\n', "").let { text -> if (text.isEmpty()) it else "$text\n$it" }
+                }
                 if (domainsMode == "direct") Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Готовый список RU доменов", Modifier.weight(1f))
                     Switch(template, { template = it })
@@ -222,6 +225,9 @@ private fun RoutingRuleDialog(rule: RoutingRuleData, onDismiss: () -> Unit, onDe
                     "tunnel" to "Только через туннель")) { ipsMode = it }
                 if (ipsMode.isNotEmpty()) OutlinedTextField(ips, { ips = it }, label = { Text("IPv4, сети и диапазоны") },
                     modifier = Modifier.fillMaxWidth(), minLines = 2)
+                if (ipsMode.isNotEmpty()) GeoRuleSuggestions(ips.substringAfterLast('\n')) {
+                    ips = ips.substringBeforeLast('\n', "").let { text -> if (text.isEmpty()) it else "$text\n$it" }
+                }
                 if (rule.id.isNotEmpty()) TextButton(onClick = onDelete) {
                     Text("Удалить правило", color = MaterialTheme.colorScheme.error)
                 }

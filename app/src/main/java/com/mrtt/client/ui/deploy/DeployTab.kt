@@ -38,7 +38,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.SftpException
 import com.mrtt.client.DeployManager
 import com.mrtt.client.ManagedServer
 import com.mrtt.client.ServersStore
@@ -321,24 +323,45 @@ private class SSHClient(private val session: Session, private val pass: String) 
         }
     }
 
-    fun upload(localFile: File, remotePath: String) {
-        if (!session.isConnected) {
-            DeployManager.writeError("SSH upload: сессия разорвана")
-            throw Exception("Session is down")
-        }
+    fun upload(files: List<File>, remoteDir: String) {
+        check(session.isConnected) { "SSH-сессия разорвана перед загрузкой файлов" }
         var sftp: ChannelSftp? = null
-        try {
-            sftp = session.openChannel("sftp") as ChannelSftp
-            sftp.connect(15000)
-            sftp.put(localFile.absolutePath, remotePath)
+        var index = 0
+        val sftpFailure = try {
+            val channel = (session.openChannel("sftp") as ChannelSftp).also { sftp = it }
+            channel.connect(15_000)
+            for (file in files) {
+                channel.put(file.absolutePath, "$remoteDir/${file.name}")
+                index++
+            }
+            return
         } catch (e: Exception) {
-            if (e !is com.jcraft.jsch.JSchException && e !is com.jcraft.jsch.SftpException) throw e
-            if (!session.isConnected) throw e
-            sftp?.disconnect()
-            sftp = null
-            uploadViaExec(localFile, remotePath)
+            if (e !is JSchException && e !is SftpException) throw e
+            e
         } finally {
-            try { sftp?.disconnect() } catch (_: Exception) {}
+            sftp?.disconnect()
+        }
+
+        TunnelManager.addDeployLog("SFTP недоступен. Пробую загрузку через SSH.")
+        for (file in files.drop(index)) {
+            try {
+                val destination = "$remoteDir/${file.name}"
+                try {
+                    uploadViaExec(file, destination)
+                } catch (e: JSchException) {
+                    if (e.message != "channel is not opened." || !session.isConnected) throw e
+                    // Retry just the staged file. The installer has not started yet.
+                    Thread.sleep(500)
+                    uploadViaExec(file, destination)
+                }
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: java.io.InterruptedIOException) {
+                throw e
+            } catch (e: Exception) {
+                e.addSuppressed(sftpFailure)
+                throw IllegalStateException("Не удалось загрузить ${file.name} по SSH (${e.message})", e)
+            }
         }
     }
 
@@ -514,9 +537,8 @@ private suspend fun performDeploy(
                 remoteStaging = it
             }
         }
-        for (file in listOf(scriptFile, serverFile, adminTokenFile, mainPasswordFile, mdttFile).filter { it.exists() }) {
-            runInterruptible { ssh.upload(file, "$remoteDir/${file.name}") }
-        }
+        val files = listOf(scriptFile, serverFile, adminTokenFile, mainPasswordFile, mdttFile).filter { it.exists() }
+        runInterruptible { ssh.upload(files, remoteDir) }
 
         onProgress(0.08f, "Установка...")
         val rawPortEnv = if (rawPort != null) "MRTT_RAW_PORT=$rawPort " else ""
@@ -537,6 +559,7 @@ private suspend fun performDeploy(
             exit "${'$'}result"
         """.trimIndent()
         val output = runInterruptible { ssh.exec(rootCommand(watchedInstall), timeout = CMD_TIMEOUT, stoppable = true) }
+        val installError = Regex("""MRTT_DEPLOY_ERROR\|([^\r\n]{1,240})""").find(output)?.groupValues?.get(1)
         val certPin = Regex("MRTT_ADMIN_PIN\\|(sha256/[A-Za-z0-9+/=]+)")
             .find(output)
             ?.groupValues
@@ -550,6 +573,10 @@ private suspend fun performDeploy(
             val dnsError = Regex("""MRTT_DNS_ERROR\|(.{1,200})""").find(output)?.groupValues?.get(1).orEmpty()
             if (dnsError.isNotBlank()) TunnelManager.addDeployErrorLog("MDTT не установлен: $dnsError")
             return@withContext DeployResult(true, adminApiToken, certPin, dnsKey = dnsKey, dnsError = dnsError)
+        } else if (installError != null) {
+            DeployManager.writeError(installError)
+            status = installError
+            return@withContext DeployResult(false, message = status)
         } else if (output.contains("CreateTUN") && output.contains("operation not permitted")) {
             DeployManager.writeError("Server cannot create TUN: operation not permitted")
             status = "Сервер не смог создать TUN-интерфейс"
@@ -579,10 +606,12 @@ private suspend fun performDeploy(
         val connected = session
         val remoteDir = remoteStaging
         if (connected != null && connected.isConnected && remoteDir != null) {
-            SSHClient(connected, sshAuth.sudoPassword).exec(
-                "rm -f -- $remoteDir/deploy.sh $remoteDir/mrtt-server $remoteDir/mrtt-admin.token $remoteDir/mrtt-main.password $remoteDir/mdtt-server && rmdir -- $remoteDir",
-                timeout = 5_000,
-            )
+            runCatching {
+                SSHClient(connected, sshAuth.sudoPassword).exec(
+                    "rm -f -- $remoteDir/deploy.sh $remoteDir/mrtt-server $remoteDir/mrtt-admin.token $remoteDir/mrtt-main.password $remoteDir/mdtt-server && rmdir -- $remoteDir",
+                    timeout = 5_000,
+                )
+            }
         }
         try { session?.disconnect() } catch (_: Exception) {}
         DeployManager.activeSession = null

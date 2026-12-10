@@ -69,6 +69,10 @@ internal suspend fun setConfigExit(context: Context, server: ManagedServer, pass
     exitsRequest(context, server, JSONObject().put("op", "config").put("password", password).put("exit", exit))
 }
 
+internal suspend fun setSubscriptionExit(context: Context, server: ManagedServer, passwords: List<String>, exit: String) {
+    exitsRequest(context, server, JSONObject().put("op", "configs").put("passwords", JSONArray(passwords)).put("exit", exit))
+}
+
 private fun exitScript(context: Context) = context.assets.open("cascade-exit.sh").bufferedReader().use { it.readText() }
 
 private val exitChanges = Mutex()
@@ -112,6 +116,46 @@ internal suspend fun addExit(context: Context, entry: ManagedServer, target: Man
     withContext(Dispatchers.IO) { addExitLocked(context, entry, target) }
 }
 
+internal suspend fun updateExit(context: Context, entry: ManagedServer, exit: ServerExit, target: ManagedServer) =
+    exitChanges.withLock {
+        withContext(Dispatchers.IO) {
+            val host = PeerAddress.host(target.ip).removeSurrounding("[", "]")
+            check(exit.host.equals(host, ignoreCase = true)) { "Адрес выходного VPS изменился" }
+            val routeId = cascadeDigest("${PeerAddress.host(entry.ip).lowercase()}\n${host.lowercase()}")
+            check(exit.id == routeId.take(8)) { "Выход создан для другого адреса входного сервера" }
+            val port = if (target.manualPortsEnabled) target.dtlsPort else 56000
+            ManagedServerSSH.connect(context, entry).use { ssh ->
+                val stage = stageCascadeClient(context, ssh)
+                try {
+                    ssh.runRoot("umask 077; install -m 600 /etc/mrtt-exit/${exit.id}/password '$stage/password'")
+                    val output = ssh.runRoot("bash -c ${quoted(exitScript(context))} mrtt-exit install ${exit.id} '$stage' '$host:$port' 'mrtt-exit-${routeId.take(32)}'", timeoutMs = 120_000)
+                    check(activeExitTable(output) == exit.table) { "Каскад не поднялся. Проверьте порт MRTT на выходном VPS." }
+                } finally {
+                    runCatching { ssh.runRoot("rm -rf -- '$stage'") }
+                }
+            }
+        }
+    }
+
+private suspend fun stageCascadeClient(context: Context, ssh: ManagedServerSSH): String {
+    val architecture = when (ssh.runRoot("uname -m").trim()) {
+        "x86_64" -> "amd64"
+        "aarch64", "arm64" -> "arm64"
+        "armv7l", "armv8l" -> "armv7"
+        else -> error("Архитектура входного VPS не поддерживается")
+    }
+    val stage = ssh.runRoot("umask 077; mktemp -d /etc/.mrtt-exit.XXXXXXXX").trim()
+    check(stage.matches(Regex("/etc/\\.mrtt-exit\\.[A-Za-z0-9]{8}")))
+    try {
+        val binary = context.assets.open("cascade-linux-$architecture").use { it.readBytes() }
+        ssh.runRoot("umask 077; cat > '$stage/client'; chmod 700 '$stage/client'", binary, 180_000)
+        return stage
+    } catch (e: Exception) {
+        withContext(NonCancellable) { runCatching { ssh.runRoot("rm -rf -- '$stage'") } }
+        throw e
+    }
+}
+
 private suspend fun addExitLocked(context: Context, entry: ManagedServer, target: ManagedServer) {
     val host = PeerAddress.host(target.ip).removeSurrounding("[", "]")
     val port = if (target.manualPortsEnabled) target.dtlsPort else 56000
@@ -134,17 +178,8 @@ private suspend fun addExitLocked(context: Context, entry: ManagedServer, target
     val accessId = cascadeDigest(password)
     try {
         val exit = ManagedServerSSH.connect(context, entry).use { ssh ->
-            val architecture = when (ssh.runRoot("uname -m").trim()) {
-                "x86_64" -> "amd64"
-                "aarch64", "arm64" -> "arm64"
-                "armv7l", "armv8l" -> "armv7"
-                else -> error("Архитектура входного VPS не поддерживается")
-            }
-            val stage = ssh.runRoot("umask 077; mktemp -d /etc/.mrtt-exit.XXXXXXXX").trim()
-            check(stage.matches(Regex("/etc/\\.mrtt-exit\\.[A-Za-z0-9]{8}")))
+            val stage = stageCascadeClient(context, ssh)
             try {
-                val binary = context.assets.open("cascade-linux-$architecture").use { it.readBytes() }
-                ssh.runRoot("umask 077; cat > '$stage/client'; chmod 700 '$stage/client'", binary, 180_000)
                 val secret = password.toByteArray()
                 try { ssh.runRoot("umask 077; cat > '$stage/password'", secret) } finally { secret.fill(0) }
                 val device = "mrtt-exit-" + routeId.take(32)

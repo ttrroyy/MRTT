@@ -52,7 +52,7 @@ func main() {
 	flag.Parse()
 
 	if *versionFlag {
-		fmt.Printf("MasterDnsVPN Server Version: %s\n", version.GetVersion())
+		fmt.Printf("MDTT Server Version: %s\n", version.GetVersion())
 		return
 	}
 
@@ -96,9 +96,9 @@ func main() {
 
 	var log *logger.Logger
 	if *logPath != "" {
-		log = logger.NewWithFile("MasterDnsVPN Server", cfg.LogLevel, *logPath)
+		log = logger.NewWithFile("MDTT Server", cfg.LogLevel, *logPath)
 	} else {
-		log = logger.New("MasterDnsVPN Server", cfg.LogLevel)
+		log = logger.New("MDTT Server", cfg.LogLevel)
 	}
 
 	log.Infof("============================================================")
@@ -107,7 +107,7 @@ func main() {
 	log.Infof("<cyan>Build Version:</cyan> <yellow>%s</yellow>", version.GetVersion())
 	log.Infof("============================================================")
 
-	log.Infof("\U0001F680 <magenta>MasterDnsVPN Server starting ...</magenta>")
+	log.Infof("\U0001F680 <magenta>MDTT Server starting ...</magenta>")
 
 	keyInfo, err := security.EnsureServerEncryptionKey(cfg)
 	if err != nil {

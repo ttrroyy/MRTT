@@ -26,7 +26,7 @@ internal class TurnBindingConfig private constructor(
     val dnsDomain: String = "",
     val dnsKey: String = "",
 ) {
-    fun workerCount(requested: Int): Int = requested.coerceIn(1, workers)
+    fun workerCount(requested: Int): Int = requested.coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
     val label: String get() = if (provider == "max") "Серверная привязка MAX" else "Серверная привязка VK"
 
     val hasDnsTunnel: Boolean get() = dnsDomain.isNotEmpty() && dnsKey.isNotEmpty()

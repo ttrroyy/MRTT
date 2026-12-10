@@ -517,13 +517,6 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		return
 	}
 
-	releaseSession, allowed := acquireRawSession(wrapKeyID(password))
-	if !allowed {
-		clientConn.Write([]byte("DENIED:worker_limit"))
-		return
-	}
-	defer releaseSession()
-
 	dbMutex.Lock()
 	assignedIP, routing, denial := authorizeRawLocked(deviceID, password, isGetConf)
 	if denial != "" {
@@ -548,15 +541,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		}
 	}
 
-	var fragmentedConfig string
+	var rawConfig string
 	if isGetConf {
 		config := fmt.Sprintf("RAWCONF:%s|%s|%d", assignedIP, dns, rawMTU)
 		if len(parts) == 3 && parts[2] == "app-routing2" {
 			if comment := routing.wireComment(); comment != "" {
 				config += "|" + strings.TrimPrefix(comment, "\n# MRTT-APP-ROUTING ")
-			}
-			if len(config) > 800 {
-				fragmentedConfig = config
 			}
 			if err := writeClientConfig(clientConn, config); err != nil {
 				return
@@ -564,6 +554,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		} else if _, err := clientConn.Write([]byte(config)); err != nil {
 			return
 		}
+		rawConfig = config
 	}
 
 	dlWorker := router.register(assignedIP, clientConn, deviceID)
@@ -626,18 +617,19 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			answerKeepalive(clientConn, nn) // keepalive
 			continue
 		}
-		if fragmentedConfig != "" && configRetries > 0 && string((*b)[:nn]) == "GETCONF_RAW_RETRY" {
+		if rawConfig != "" && configRetries > 0 &&
+			(string((*b)[:nn]) == first || len(rawConfig) > 800 && string((*b)[:nn]) == "GETCONF_RAW_RETRY") {
 			configRetries--
 			_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if err := writeClientConfig(clientConn, fragmentedConfig); err != nil {
+			if err := writeClientConfig(clientConn, rawConfig); err != nil {
 				return
 			}
 			_ = clientConn.SetWriteDeadline(time.Time{})
 			continue
 		}
-		if strings.HasPrefix(string((*b)[:nn]), "DISCONNECT_RAW:") {
-			// Клиент явно сообщил об отключении — сразу освобождаем слот,
-			// не дожидаясь idleTimeout (см. комментарий выше и session.go).
+		if string((*b)[:nn]) == "DISCONNECT_RAW:"+deviceID {
+			_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return
 		}
 		if nn < 20 || (*b)[0]>>4 != 4 || assignedAddr == nil || !bytes.Equal((*b)[12:16], assignedAddr) {

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// obfs.go — WebRTC SRTP-like obfuscation for DTLS traffic
-// Each UDP packet is wrapped in an RTP header making it indistinguishable
-// from a real WebRTC OPUS audio stream to DPI systems.
+// Each encrypted datagram is wrapped in a 12-byte RTP header.
 //
 // Packet format:
 //   [RTP Header 12 bytes][ChaCha20-Poly1305 payload+tag][Padding 0-N bytes][PadLen 1 byte]
+// With negotiated concealed padding, the RTP P bit is clear and the padding
+// and its length move inside the AEAD payload.
 //
 // The RTP header fields (SSRC + SeqNum + Timestamp) form the 12-byte AEAD
 // nonce, so no separate nonce prefix is needed. The 12-byte header is the
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -115,6 +116,7 @@ type ObfsConfig struct {
 	SSRC        uint32 // Synchronization Source — random per session
 	PayloadType uint8  // RTP payload type (111 = OPUS dynamic)
 	PaddingMax  int    // Max random padding bytes appended
+	Unified     bool
 }
 
 // NewObfsConfig creates a config with random SSRC and sane defaults.
@@ -136,12 +138,14 @@ func NewObfsConfig(mode string) (*ObfsConfig, error) {
 		SSRC:        binary.BigEndian.Uint32(buf[:]),
 		PayloadType: pt,
 		PaddingMax:  pad,
+		Unified:     normalizeObfsMode(mode) == "unified",
 	}, nil
 }
 
 func normalizeObfsMode(mode string) string {
-	if strings.EqualFold(strings.TrimSpace(mode), "video") {
-		return "video"
+	switch normalized := strings.ToLower(strings.TrimSpace(mode)); normalized {
+	case "video", "unified":
+		return normalized
 	}
 	return "audio"
 }
@@ -150,10 +154,41 @@ func normalizeObfsMode(mode string) string {
 
 // ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
 type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
+	mu         sync.Mutex
+	initSeq    uint16
+	initTs     uint32
+	count      uint64
+	videoCount uint64
+	dual       atomic.Bool
+}
+
+const (
+	obfsVideoSSRCMask  uint32 = 0x80000000
+	obfsVideoThreshold        = 320
+)
+
+type mediaReplay struct {
+	primary replayWindow
+	video   replayWindow
+}
+
+// Only inspect the capability bit after authenticating the RTP header.
+func (r *mediaReplay) accept(wire []byte, state *ObfsState, acceptsDual bool) bool {
+	if len(wire) < 12 {
+		return false
+	}
+	marked := acceptsDual && wire[1]&0x80 != 0
+	window := &r.primary
+	if (marked || state.dual.Load()) && wire[1]&0x7f == 96 {
+		window = &r.video
+	}
+	if !window.accept(wire) {
+		return false
+	}
+	if marked {
+		state.dual.Store(true)
+	}
+	return true
 }
 
 // NewObfsState creates a state with random initial seq/ts and count=0.
@@ -192,6 +227,7 @@ func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
 const (
 	rtpHeaderLenFull   = 24
 	rtpHeaderLenLegacy = 12
+	obfsMaxOverhead    = rtpHeaderLenFull + chacha20poly1305.Overhead + 60
 )
 
 // ─── Wrap (encrypt + add RTP header) ───
@@ -201,54 +237,92 @@ const (
 //
 //	[V=2,P=1,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
 func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
+	return obfsWrapPacketTo(key, payload, cfg, state, nil)
+}
+
+func obfsWrapPacketTo(key, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte) ([]byte, error) {
 	aead, err := getAEAD(key)
 	if err != nil {
 		return nil, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	return sealObfsPacket(aead, payload, cfg, state)
+	return sealObfsPacketTo(aead, payload, cfg, state, dst, false)
 }
 
-func sealObfsPacket(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
+// Keep the authenticated padding format in sync between client and server.
+const concealedPaddingBlock = 16
+
+func sealObfsPacketTo(aead cipher.AEAD, payload []byte, cfg *ObfsConfig, state *ObfsState, dst []byte, concealed bool) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
 	}
 
+	ssrc, pt := cfg.SSRC, cfg.PayloadType
+	dual := state.dual.Load()
+	step := uint32(960)
 	state.mu.Lock()
 	c := state.count
-	state.count++
+	if dual && len(payload) >= obfsVideoThreshold {
+		ssrc ^= obfsVideoSSRCMask
+		pt, step = 96, 3000
+		c = state.videoCount
+		state.videoCount++
+	} else {
+		state.count++
+	}
 	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
+	ts := state.initTs + uint32(c)*step + uint32(c>>16)
 
 	// Build nonce from RTP fields
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
+	nonce := obfsBuildNonce(ssrc, seq, ts)
 
 	// Determine padding
 	padRand := 0
-	if cfg.PaddingMax > 0 {
+	if !concealed && cfg.PaddingMax > 0 {
 		var rndBuf [1]byte
 		if _, err := rand.Read(rndBuf[:]); err != nil {
 			return nil, fmt.Errorf("obfs: padding random: %w", err)
 		}
 		padRand = int(rndBuf[0]) % cfg.PaddingMax
 	}
-	padTotal := padRand + 1 // +1 for the length byte itself
+	padTotal := padRand + 1
+	if concealed {
+		padTotal = concealedPaddingBlock - len(payload)%concealedPaddingBlock
+	}
 
 	headerLen := rtpHeaderLenLegacy
 
 	// Allocate output: header + payload + AEAD tag + padTotal
 	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
-	out := make([]byte, outLen)
+	out := dst
+	if cap(out) < outLen {
+		out = make([]byte, outLen)
+	} else {
+		out = out[:outLen]
+	}
 
 	// RTP Header (12 bytes, no extension).
 	// Byte 0 bit layout: V(2) P(1) X(1) CC(4) — masks 0xC0/0x20/0x10/0x0F.
 	out[0] = 0x80 | 0x20 // V=2, P=1 (padding present), X=0 (no extension)
-	out[1] = cfg.PayloadType & 0x7F
+	out[1] = pt & 0x7F
+	if dual || cfg.Unified {
+		out[1] |= 0x80
+	}
 	binary.BigEndian.PutUint16(out[2:4], seq)
 	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
+	binary.BigEndian.PutUint32(out[8:12], ssrc)
 
+	if concealed {
+		out[0] &^= 0x20
+		start := headerLen
+		plain := out[start : start+len(payload)+padTotal]
+		copy(plain, payload)
+		clear(plain[len(payload):])
+		plain[len(plain)-1] = byte(padTotal)
+		aead.Seal(plain[:0], nonce, plain, out[:start])
+		return out, nil
+	}
 	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
 
 	// Random padding bytes
@@ -278,6 +352,10 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 }
 
 func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
+	return openObfsPacketWithPadding(aead, wire, dst, false)
+}
+
+func openObfsPacketWithPadding(aead cipher.AEAD, wire, dst []byte, concealed bool) (int, error) {
 	if len(wire) < rtpHeaderLenLegacy+1 { // minimum: bare 12-byte header + at least 1 byte
 		return 0, errors.New("obfs: packet too short")
 	}
@@ -308,6 +386,9 @@ func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 	// Handle padding (P bit)
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
+		if concealed {
+			return 0, errors.New("obfs: unexpected RTP padding")
+		}
 		padLen := int(wire[len(wire)-1])
 		if padLen == 0 || padLen > payloadEnd-headerLen {
 			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
@@ -319,17 +400,33 @@ func openObfsPacket(aead cipher.AEAD, wire, dst []byte) (int, error) {
 	if ciphertextLen <= chacha20poly1305.Overhead {
 		return 0, errors.New("obfs: no payload after stripping header/padding")
 	}
-	if ciphertextLen-chacha20poly1305.Overhead > len(dst) {
+	if !concealed && ciphertextLen-chacha20poly1305.Overhead > len(dst) {
 		return 0, errors.New("obfs: dst buffer too small")
 	}
 
 	// Build nonce and decrypt
 	nonce := obfsBuildNonce(ssrc, seq, ts)
-	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
+	body := wire[headerLen:payloadEnd]
+	out := dst[:0]
+	if concealed {
+		out = body[:0]
+	}
+	plain, err := aead.Open(out, nonce, body, wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
 	}
 
+	if concealed {
+		padding := int(plain[len(plain)-1])
+		if len(plain)%concealedPaddingBlock != 0 || padding < 1 || padding > concealedPaddingBlock || padding >= len(plain) {
+			return 0, errors.New("obfs: invalid concealed padding")
+		}
+		plain = plain[:len(plain)-padding]
+		if len(plain) > len(dst) {
+			return 0, errors.New("obfs: dst buffer too small")
+		}
+		copy(dst, plain)
+	}
 	return len(plain), nil
 }
 

@@ -9,6 +9,12 @@ import (
 )
 
 func TestFreshWrapClientRetriesLostChallenge(t *testing.T) {
+	t.Run("legacy peer", func(t *testing.T) { testFreshWrapClient(t, false) })
+	t.Run("padding peer", func(t *testing.T) { testFreshWrapClient(t, true) })
+}
+
+func testFreshWrapClient(t *testing.T, concealed bool) {
+	t.Helper()
 	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +64,13 @@ func TestFreshWrapClientRetriesLostChallenge(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("retry changed the handshake nonce")
 	}
+	if !bytes.HasPrefix(first, []byte(wrapPaddingTag)) {
+		t.Fatal("client did not offer concealed padding")
+	}
 	salt := append(second, bytes.Repeat([]byte{9}, wrapNonceBytes)...)
+	if concealed {
+		copy(salt[wrapNonceBytes:], wrapPaddingTag)
+	}
 	writeReply := func(salt []byte) error {
 		peerWriter, err := NewObfsState()
 		if err != nil {
@@ -79,5 +91,8 @@ func TestFreshWrapClientRetriesLostChallenge(t *testing.T) {
 	}
 	if conn.sessionIn == nil || conn.sessionOut == nil {
 		t.Fatal("missing directional ciphers after handshake")
+	}
+	if conn.concealedPadding != concealed {
+		t.Fatalf("negotiated padding = %v, want %v", conn.concealedPadding, concealed)
 	}
 }

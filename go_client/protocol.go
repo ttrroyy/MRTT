@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"time"
 )
+
+var errRawWorkerLimit = errors.New("достигнут лимит потоков профиля")
 
 // RequestConfig запрашивает конфиг через DTLS-соединение.
 func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string, error) {
@@ -117,18 +120,26 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 	if routing {
 		payload += "|app-routing2"
 	}
-	if _, err = conn.Write([]byte(payload)); err != nil {
-		return "", "", 0, "", fmt.Errorf("отправка GETCONF_RAW: %w", err)
-	}
-
 	b := make([]byte, 4096)
-	if err = conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
-		return "", "", 0, "", fmt.Errorf("установка дедлайна: %w", err)
-	}
-	n, readErr := conn.Read(b)
 	defer conn.SetReadDeadline(time.Time{})
-	if readErr != nil {
-		return "", "", 0, "", fmt.Errorf("чтение ответа RAWCONF: %w", readErr)
+	var n int
+	for _, wait := range []time.Duration{1500 * time.Millisecond, 3 * time.Second, 10 * time.Second} {
+		if _, err = conn.Write([]byte(payload)); err != nil {
+			return "", "", 0, "", fmt.Errorf("отправка GETCONF_RAW: %w", err)
+		}
+		if err = conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
+			return "", "", 0, "", fmt.Errorf("установка дедлайна: %w", err)
+		}
+		n, err = conn.Read(b)
+		if err == nil {
+			break
+		}
+		if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+			break
+		}
+	}
+	if err != nil {
+		return "", "", 0, "", fmt.Errorf("чтение ответа RAWCONF: %w", err)
 	}
 
 	resp := string(b[:n])
@@ -158,7 +169,7 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 		reason := strings.TrimPrefix(resp, "DENIED:")
 		switch reason {
 		case "worker_limit":
-			return "", "", 0, "", fmt.Errorf("сервер временно исчерпал лимит воркеров")
+			return "", "", 0, "", errRawWorkerLimit
 		case "wrong_password":
 			return "", "", 0, "", fmt.Errorf("FATAL_AUTH: неверный пароль подключения")
 		case "expired":

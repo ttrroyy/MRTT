@@ -37,6 +37,9 @@ func TestVKBindingUsesAuthenticatedCalls(t *testing.T) {
 	var expired atomic.Bool
 	const firstCall = "0e99a16f-d56b-403e-ad5e-a5387514bc58"
 	const renewedCall = "0e99a16f-d56b-403e-ad5e-a5387514bc59"
+	const secondSlot = "0e99a16f-d56b-403e-ad5e-a5387514bc60"
+	const firstSession = "0e99a16f-d56b-403e-ad5e-a5387514bc61"
+	const secondSession = "0e99a16f-d56b-403e-ad5e-a5387514bc62"
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		if r.URL.Path == "/token" {
@@ -58,8 +61,15 @@ func TestVKBindingUsesAuthenticatedCalls(t *testing.T) {
 			io.WriteString(w, `{"session_key":"vk-call-session"}`)
 		case "vchat.startConversation":
 			id := firstCall
-			if starts.Add(1) > 1 {
+			switch starts.Add(1) {
+			case 2:
 				id = renewedCall
+			case 3:
+				id = secondSlot
+			case 4:
+				id = firstSession
+			case 5:
+				id = secondSession
 			}
 			json.NewEncoder(w).Encode(map[string]string{"id": id})
 		case "vchat.getConversationParams":
@@ -67,7 +77,8 @@ func TestVKBindingUsesAuthenticatedCalls(t *testing.T) {
 				io.WriteString(w, `{"error_code":951}`)
 				return
 			}
-			if (r.Form.Get("conversationId") != firstCall && r.Form.Get("conversationId") != renewedCall) ||
+			id := r.Form.Get("conversationId")
+			if (id != firstCall && id != renewedCall && id != secondSlot && id != firstSession && id != secondSession) ||
 				r.Form.Get("session_key") != "vk-call-session" {
 				t.Error("incorrect VK Calls context")
 			}
@@ -97,6 +108,28 @@ func TestVKBindingUsesAuthenticatedCalls(t *testing.T) {
 	if err != nil || updated.ConversationID != renewedCall || starts.Load() != 2 {
 		t.Fatal("renewed call not saved under same account")
 	}
+	grant.callSlot = 1
+	for range 2 {
+		if _, err := p.lease(context.Background(), grant); err != nil {
+			t.Fatalf("second VK call failed: %v", err)
+		}
+	}
+	updated, err = store.load(grant.Account)
+	if err != nil || updated.ConversationID != renewedCall || updated.callState(1).ID != secondSlot || starts.Load() != 3 {
+		t.Fatal("second slot did not persist and reuse its own call")
+	}
+	grant.callSlot = 0
+	for _, session := range []string{"session-a", "session-a", "session-b", "session-b"} {
+		grant.callSession = session
+		if _, err := p.lease(context.Background(), grant); err != nil {
+			t.Fatalf("VK session-scoped call failed: %v", err)
+		}
+	}
+	updated, err = store.load(grant.Account)
+	if err != nil || updated.ConversationID != renewedCall || starts.Load() != 5 {
+		t.Fatal("each new session must have its own call without overwriting the persistent account")
+	}
+	grant.callSession = ""
 	grant.Provider = "max"
 	if _, err := p.lease(context.Background(), grant); err == nil {
 		t.Fatal("MAX accepted a VK account")

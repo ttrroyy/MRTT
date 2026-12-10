@@ -8,9 +8,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CancellationException
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -29,7 +27,26 @@ object PingHelper {
     suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile, provider: String? = null): Long =
         pingSlots.withPermit { runPing(context, profile, provider) }
 
-    private suspend fun runPing(context: android.content.Context, profile: ConnectionProfile, provider: String?): Long = withContext(Dispatchers.IO) {
+    suspend fun measureHttpPing(context: android.content.Context, profile: ConnectionProfile): Long =
+        pingSlots.withPermit {
+            val store = SettingsStore(context)
+            val url = store.httpProbeUrl.first()
+            if (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
+                val current = store.savedConnection()
+                if (TunnelManager.running.value && TunnelManager.connectedProfileId() == profile.id) {
+                    return@withPermit TunnelHttpConnection.measure(url)
+                }
+                if (!TunnelManager.running.value) return@withPermit -1L
+                // RAW replies are distributed between workers registered to the same IP.
+                if (PeerAddress.host(current.peer).equals(PeerAddress.host(profile.peer), ignoreCase = true)) {
+                    return@withPermit -1L
+                }
+            }
+            runPing(context, profile, null, url)
+        }
+
+    private suspend fun runPing(context: android.content.Context, profile: ConnectionProfile, provider: String?,
+        httpUrl: String? = null): Long = withContext(Dispatchers.IO) {
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         var process: Process? = null
         var credsFile: java.io.File? = null
@@ -54,7 +71,6 @@ object PingHelper {
             val goDnsArg = profile.goDns?.let(SettingsStore::profileGoDnsArg) ?: store.globalGoDnsArg()
             val cmd = mutableListOf(
                 binaryPath,
-                "-ping-only",
                 "-mode", "rawtun",
                 "-native-srtp", store.nativeSrtpMode.first(),
                 "-obfs", SettingsStore.normalizeObfsMode(store.obfsMode.first()),
@@ -63,6 +79,12 @@ object PingHelper {
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            if (httpUrl == null) cmd += "-ping-only"
+            else {
+                val androidId = android.provider.Settings.Secure.getString(
+                    context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: return@withContext -1L
+                cmd += listOf("-http-probe", httpUrl, "-device-id", androidId, "-listen", "127.0.0.1:0")
+            }
             if (binding == null) {
                 store.turnHosts.first().trim().takeIf(String::isNotEmpty)?.let { cmd += listOf("-turn", it) }
             }
@@ -103,6 +125,7 @@ object PingHelper {
             android.util.Log.d("PingHelper", "Process started, reading output...")
 
             val timeMs = AtomicLong(-1L)
+            val probeStartedAt = AtomicLong(0L)
 
             // Read merged stdout+stderr synchronously (since redirectErrorStream=true)
             val reader = BufferedReader(InputStreamReader(pingProcess.inputStream))
@@ -113,6 +136,8 @@ object PingHelper {
                         if (line.startsWith("PING_RESULT|")) {
                             val timeStr = line.substringAfter("PING_RESULT|").trim()
                             timeMs.set(timeStr.toLongOrNull() ?: -1L)
+                        } else if (line == "PING_READY") {
+                            probeStartedAt.compareAndSet(0L, android.os.SystemClock.elapsedRealtime())
                         } else if (line.startsWith("PING_ERROR|")) {
                             android.util.Log.e("PingHelper", "PING_ERROR: $line")
                         }
@@ -124,25 +149,26 @@ object PingHelper {
                 }
             }
 
-            // Wait for process with timeout
-            var exitVal = -1
-            try {
-                // Задержку клиент меряет после получения TURN: подъём MDTT в неё не входит.
-                withTimeout(45_000L) {
-                    while (pingProcess.isAlive) {
-                        delay(100)
-                    }
-                }
-                exitVal = pingProcess.exitValue()
-                withTimeoutOrNull(1_000L) { readerJob.join() }
-            } catch (e: TimeoutCancellationException) {
+            val startupDeadline = android.os.SystemClock.elapsedRealtime() + 45_000L
+            while (pingProcess.isAlive) {
+                val started = probeStartedAt.get()
+                // The native probe caps the network request at 5s. Give it a
+                // short grace period to return the result and close its worker.
+                val deadline = if (started == 0L) startupDeadline else started + 5_400L
+                val remaining = deadline - android.os.SystemClock.elapsedRealtime()
+                if (remaining <= 0L) break
+                delay(minOf(100L, remaining))
+            }
+            if (pingProcess.isAlive) {
                 pingProcess.destroyForcibly()
                 readerJob.cancel()
-                android.util.Log.e("PingHelper", "Ping process timed out after 45s")
+                android.util.Log.e("PingHelper", "Ping process timed out")
+            } else {
+                withTimeoutOrNull(1_000L) { readerJob.join() }
             }
 
             val measuredMs = timeMs.get()
-            android.util.Log.d("PingHelper", "Process finished: exitVal=$exitVal timeMs=$measuredMs")
+            android.util.Log.d("PingHelper", "Process finished: timeMs=$measuredMs")
 
             if (measuredMs != -1L) {
                 return@withContext measuredMs

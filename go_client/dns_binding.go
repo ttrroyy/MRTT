@@ -32,6 +32,7 @@ type dnsTunnel struct {
 	key       string
 	binary    string
 	resolvers []string
+	upstreams []dnsUpstream
 
 	mu        sync.Mutex
 	endpoint  string
@@ -58,7 +59,11 @@ func loadDNSTunnel(resolvers []string) (*dnsTunnel, error) {
 	}
 	// The app passes the resolvers chosen in Transport; otherwise the network's own.
 	if chosen := os.Getenv("MRTT_DNS_TUNNEL_RESOLVERS"); chosen != "" {
-		resolvers = strings.Split(chosen, ",")
+		upstreams := parseCustomDNS(chosen)
+		if len(upstreams) == 0 {
+			return nil, errors.New("MDTT: неверные адреса DNS")
+		}
+		return &dnsTunnel{domain: domain, key: key, binary: binary, upstreams: upstreams}, nil
 	}
 	return &dnsTunnel{domain: domain, key: key, binary: binary, resolvers: dnsTunnelResolvers(resolvers)}, nil
 }
@@ -122,7 +127,24 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 			t.retryAt = time.Now().Add(time.Second)
 		}
 	}()
-	if len(t.resolvers) == 0 {
+	resolvers := t.resolvers
+	stopDNS := func() {}
+	if len(t.upstreams) > 0 {
+		proxy, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return "", fmt.Errorf("MDTT: локальный DNS: %w", err)
+		}
+		proxyCtx, cancel := context.WithCancel(context.Background())
+		stopDNS = func() { cancel(); proxy.Close() }
+		go serveMDTTDNS(proxyCtx, proxy, newDNSChain("MDTT", t.upstreams))
+		resolvers = []string{proxy.LocalAddr().String()}
+	}
+	defer func() {
+		if t.endpoint == "" {
+			stopDNS()
+		}
+	}()
+	if len(resolvers) == 0 {
 		return "", errors.New("MDTT: нет DNS-серверов")
 	}
 	// The working directory is the app's private files dir; Android has no /tmp.
@@ -151,7 +173,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	if err := os.WriteFile(configPath, config, 0o600); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(resolversPath, []byte(strings.Join(t.resolvers, "\n")+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(resolversPath, []byte(strings.Join(resolvers, "\n")+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	cmd := exec.Command(t.binary, "-json", configPath, "-resolvers", resolversPath)
@@ -170,6 +192,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer stopDNS()
 		scanner := bufio.NewScanner(output)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
@@ -182,7 +205,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 					}
 				}
 			} else if line != "" {
-				log.Printf("[MDTT] %s", line)
+				log.Printf("[MDTT] %s", strings.ReplaceAll(line, "MasterDnsVPN Client", "MDTT Client"))
 			}
 		}
 		_, _ = io.Copy(io.Discard, output)
@@ -198,7 +221,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 			return "", errors.New("MDTT завершился во время запуска")
 		default:
 		}
-		log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers))
+		log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers)+len(t.upstreams))
 		t.endpoint = "https://" + address + "/api/turn-binding"
 		t.childDone = done
 		return t.endpoint, nil
@@ -210,5 +233,34 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 	case <-startup.C:
 		_ = cmd.Process.Kill()
 		return "", errors.New("MDTT не поднялся: проверьте домен MDTT и его NS-запись")
+	}
+}
+
+func serveMDTTDNS(ctx context.Context, conn *net.UDPConn, chain *dnsChain) {
+	buf := make([]byte, 65535)
+	pending := make(chan struct{}, 64)
+	for {
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		select {
+		case pending <- struct{}{}:
+		default:
+			continue
+		}
+		query := append([]byte(nil), buf[:n]...)
+		go func() {
+			defer func() { <-pending }()
+			request, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			reply, err := chain.resolve(request, query)
+			if err == nil {
+				_, _ = conn.WriteToUDPAddrPort(reply, from)
+			}
+		}()
 	}
 }

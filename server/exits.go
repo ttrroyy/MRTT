@@ -61,17 +61,10 @@ func (s exitSettings) table(id string) int {
 // exitFor picks the exit of one config: the priority decides whether the
 // server default or the config's own choice wins when both are set.
 func (s exitSettings) exitFor(passwordID string) string {
-	own := s.Configs[passwordID]
-	if s.Priority == exitPriorityConfig {
-		if own != "" {
-			return own
-		}
-		return s.Default
+	if own := s.Configs[passwordID]; own != "" {
+		return own
 	}
-	if s.Default != "" {
-		return s.Default
-	}
-	return own
+	return s.Default
 }
 
 func (s exitSettings) validate() error {
@@ -218,14 +211,24 @@ func manageExits(path string, input io.Reader) (any, error) {
 				delete(settings.Configs, id)
 			}
 		}
-	case "config":
-		if request.Password == "" || len(request.Password) > 256 {
-			return nil, errors.New("invalid config password")
+	case "config", "configs":
+		passwords := request.Passwords
+		if request.Op == "config" {
+			passwords = []string{request.Password}
 		}
-		if request.Exit == "" {
-			delete(settings.Configs, wrapKeyID(request.Password))
-		} else {
-			settings.Configs[wrapKeyID(request.Password)] = request.Exit
+		if len(passwords) == 0 {
+			return nil, errors.New("no configs selected")
+		}
+		for _, password := range passwords {
+			if password == "" || len(password) > 256 {
+				return nil, errors.New("invalid config password")
+			}
+			key := wrapKeyID(password)
+			if request.Exit == "" {
+				delete(settings.Configs, key)
+			} else {
+				settings.Configs[key] = request.Exit
+			}
 		}
 	default:
 		return nil, errors.New("unknown exits operation")

@@ -156,6 +156,20 @@ class TunnelService : Service() {
                     }
                 }
             }
+            "SWITCH_PROFILE" -> {
+                val profileId = intent.getStringExtra("profile_id")
+                TunnelManager.scope.launch(Dispatchers.Main) {
+                    if (profileId == null || SettingsStore(applicationContext).currentProfileId.first() != profileId) return@launch
+                    if (!TunnelManager.running.value && !TunnelManager.isConnecting.value &&
+                        !TunnelManager.isReconnecting.value) return@launch
+                    updateJob?.cancel()
+                    TunnelManager.stop(force = true)
+                    TunnelManager.beginConnecting("Переключаем профиль…")
+                    onStartCommand(Intent(applicationContext, TunnelService::class.java).apply {
+                        action = "START_SAVED"
+                    }, 0, startId)
+                }
+            }
             "STOP" -> stopTunnel()
             "DEPLOY_START" -> {
                 val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
@@ -165,9 +179,11 @@ class TunnelService : Service() {
                     !TunnelManager.isReconnecting.value) return START_NOT_STICKY
             }
             "DEPLOY_CANCEL" -> {
-                DeployManager.writeError("[!] ❌ Установка отменена пользователем")
-                DeployManager.stopDeploy("error: Отменена пользователем")
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (!com.mrtt.client.ui.DeploymentQueue.stopActive()) {
+                    DeployManager.writeError("[!] ❌ Установка отменена пользователем")
+                    DeployManager.stopDeploy("error: Отменена пользователем")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
             }
             "DEPLOY_STOP" -> {
                 if (!TunnelManager.running.value) {

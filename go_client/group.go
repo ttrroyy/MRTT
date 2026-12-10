@@ -103,6 +103,9 @@ func WorkerGroup(
 	if !getConfig {
 		configSent = 1
 	}
+	if activeTurnBinding != nil && activeTurnBinding.provider == "max" && groupID == 1 && activeTurnBinding.workers.demand > 0 {
+		go activeTurnBinding.watchWorkerBudget(ctx, stats)
+	}
 
 	// Doze-mode пауза
 	for atomic.LoadInt32(pauseFlag) != 0 {
@@ -124,7 +127,24 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
 
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	getGroupCreds := func() (string, string, []string, error) {
+		if activeTurnBinding != nil {
+			return activeTurnBinding.requestCallCredentials(ctx, false, groupID-1)
+		}
+		return GetCreds(ctx, hash, credStreamID)
+	}
+	user, pass, turnURLs, err := getGroupCreds()
+	for attempt := 1; errors.Is(err, errBindingBusy); attempt++ {
+		if attempt == 1 {
+			log.Printf("[ГРУППА #%d] Выдача TURN временно занята, ждём свободного слота", groupID)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(workerRetryDelay(attempt)):
+			user, pass, turnURLs, err = getGroupCreds()
+		}
+	}
 	var creds *Credentials
 	if err == nil {
 		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
@@ -134,16 +154,6 @@ func WorkerGroup(
 		return
 	}
 
-	if allowed := withinWorkerLimit(workerIDs); len(allowed) < len(workerIDs) {
-		log.Printf("[ГРУППА #%d] Сервер разрешает этому конфигу %d потоков: лишние не запускаются", groupID, bindingWorkerLimit.Load())
-		workerIDs = allowed
-		if len(workerIDs) == 0 {
-			if signalReady != nil {
-				close(signalReady)
-			}
-			return
-		}
-	}
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 	markDiagCredsReady()
 
@@ -160,7 +170,6 @@ func WorkerGroup(
 		now := time.Now().Unix()
 		last := lastCredRefresh.Load()
 		if last > 0 && now-last < 15 {
-			log.Printf("[TURN] Креды уже обновлялись %d сек назад, ждём следующий retry (%s)", now-last, reason)
 			return true
 		}
 
@@ -168,9 +177,18 @@ func WorkerGroup(
 		if getVkAuthMode() == "account" {
 			invalidateInjectedTurnCreds(hash)
 		}
-		u, p, urls, refreshErr := GetCreds(ctx, hash, credStreamID)
+		var u, p string
+		var urls []string
+		var refreshErr error
+		if activeTurnBinding != nil {
+			u, p, urls, refreshErr = activeTurnBinding.requestCallCredentials(ctx, true, groupID-1)
+		} else {
+			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
+		}
 		if refreshErr != nil {
-			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			if reason != "TURN quota" {
+				log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			}
 			return false
 		}
 
@@ -178,7 +196,9 @@ func WorkerGroup(
 		creds = &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: credStreamID}
 		credsMu.Unlock()
 		lastCredRefresh.Store(time.Now().Unix())
-		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		if reason != "TURN quota" {
+			log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		}
 		return true
 	}
 	if activeTurnBinding != nil && groupID == 1 {
@@ -219,8 +239,14 @@ func WorkerGroup(
 	// равно накладываются друг на друга и вместе выжигают VK-квоту (error
 	// 486) быстрее, чем должны. См. RunSession(allocateGate) в session.go и
 	// комментарий там про free-turn-proxy — тот же приём.
-	allocateTicker := time.NewTicker(allocateGateInterval)
-	defer allocateTicker.Stop()
+	var allocateGate <-chan time.Time
+	if activeTurnBinding != nil {
+		allocateGate = activeTurnBinding.allocateGate(ctx)
+	} else {
+		ticker := time.NewTicker(allocateGateInterval)
+		defer ticker.Stop()
+		allocateGate = ticker.C
+	}
 
 	for i, wid := range workerIDs {
 		wg.Add(1)
@@ -248,33 +274,57 @@ func WorkerGroup(
 				if ctx.Err() != nil {
 					return
 				}
+				sessionCtx, releaseWorker := ctx, func() {}
+				if activeTurnBinding != nil {
+					sessionCtx, releaseWorker = activeTurnBinding.workers.acquire(ctx, wid)
+				}
+				if ctx.Err() != nil {
+					releaseWorker()
+					return
+				}
 
 				getConf := false
 				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
 					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
 				}
 				var cc chan<- string
+				var onConfigDone func(bool)
 				if getConf {
 					cc = configCh
+					var done sync.Once
+					onConfigDone = func(delivered bool) {
+						done.Do(func() {
+							if delivered {
+								atomic.StoreInt32(&configSent, 1)
+							}
+							atomic.StoreInt32(&configRequestInFlight, 0)
+						})
+					}
 				}
 
 				credsMu.RLock()
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
+				if activeTurnBinding != nil {
+					if u, p, urls, leaseErr := activeTurnBinding.requestCallCredentials(sessionCtx, false, groupID-1); leaseErr == nil {
+						credsSnapshot.User, credsSnapshot.Pass, credsSnapshot.TurnURLs = u, p, urls
+					}
+				}
 
 				sessStarted := time.Now()
-				configDelivered, sessErr := RunSession(ctx, &workerTransport, peer, d, localPort,
-					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				configDelivered, sessErr := RunSession(sessionCtx, &workerTransport, peer, d, localPort,
+					getConf, cc, wid, turnAttempt, &credsSnapshot, deviceID, password, stats, allocateGate, onConfigDone)
+				resized := sessionCtx.Err() != nil && ctx.Err() == nil
+				releaseWorker()
 
 				quotaRetry := false
 				fastRetry := false
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
+				if onConfigDone != nil {
+					onConfigDone(configDelivered)
+				}
+				if resized {
+					continue
 				}
 
 				if sessErr != nil {
@@ -323,14 +373,18 @@ func WorkerGroup(
 					}
 					attempt++
 					if isTurnQuota {
+						if activeTurnBinding != nil {
+							activeTurnBinding.workers.quota.Store(true)
+						}
 						quotaStreak++
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (%d-й раз подряд), повтор через %v: %s", wid, quotaStreak, quotaRetryDelay(quotaStreak).Truncate(time.Second), errStr)
-						// Повторный отказ: на этих кредах слотов нет — берём
-						// свежие (у них своя квота). В режиме аккаунта VK креды
-						// выдаёт приложение через авторизацию — его не дёргаем.
-						if quotaStreak >= 2 && getVkAuthMode() != "account" {
+						stats.logWorkerLimit(true)
+						// A quota refusal alone doesn't invalidate a live binding.
+						if quotaStreak >= 2 && (activeTurnBinding == nil && getVkAuthMode() != "account" ||
+							activeTurnBinding != nil && stats.ActiveConnections.Load() == 0) {
 							refreshCreds("TURN quota")
 						}
+					} else if errors.Is(sessErr, errRawWorkerLimit) {
+						stats.logWorkerLimit(false)
 					} else if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN Allocate attribute-not-found")

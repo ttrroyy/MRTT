@@ -54,7 +54,7 @@ func TestRunSessionCancelsAnInFlightAllocation(t *testing.T) {
 	go func() {
 		_, err := RunSession(ctx, &TurnParams{}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000},
 			nil, "", false, nil, 1, 0, &Credentials{User: "test", Pass: "test", TurnURLs: []string{server.LocalAddr().String()}},
-			"test-device", "test-password", NewStats(), nil)
+			"test-device", "test-password", NewStats(), nil, nil)
 		done <- err
 	}()
 	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {

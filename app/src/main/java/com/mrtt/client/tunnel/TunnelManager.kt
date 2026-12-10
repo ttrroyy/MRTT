@@ -78,6 +78,10 @@ object TunnelManager {
     // Имя unix-сокета (без "@") для передачи TUN fd в go_client в режиме rawtun.
     // Генерируется заново на каждый запуск в start(), читается в startLogReader().
     @Volatile
+    internal var serviceHttpSocket: String? = null
+        private set
+
+    @Volatile
     private var rawTunSockName: String = ""
     private var lastContext: java.lang.ref.WeakReference<Context>? = null
     private var forceRegenerateUA = false // принудительная перегенерация UA при ошибках
@@ -96,8 +100,6 @@ object TunnelManager {
     /** Epoch ms когда текущий Go-процесс стал running; 0 если не подключён. */
     val connectedSinceMs = MutableStateFlow(0L)
     val logs = MutableStateFlow<List<LogEntry>>(emptyList())
-    // shortcut: переключатель «Активное логирование» живёт до перезапуска приложения; сохранять в SettingsStore, если попросят.
-    val loggingEnabled = MutableStateFlow(true)
     val unreadErrorCount = MutableStateFlow(0)
     /**
      * Последняя фатальная ошибка запуска, переживающая clearLogs(). Без этого
@@ -264,8 +266,6 @@ object TunnelManager {
     }
 
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
-        // Ошибки пишутся всегда: без них не понять, почему не подключилось.
-        if (!loggingEnabled.value && !isError) return
         if (isError) {
             val list = logs.value
             if (list.none { it.key == key }) {
@@ -418,17 +418,18 @@ object TunnelManager {
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
+                val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
                 val totalWorkers = binding?.workerCount(requestedWorkers)
                     ?: if (teamsMode) SettingsStore.teamsWorkers(requestedWorkers)
                     else requestedWorkers.coerceIn(1, if (personalMax) PersonalMax.MAX_WORKERS else SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-                updateLog("config_info", binding?.let { "${it.label}, потоков=$totalWorkers" }
+                updateLog("config_info", binding?.let { "${it.label}. Запрошено потоков $totalWorkers." }
                     ?: if (teamsMode) "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
                     else "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
                 if (binding?.hasDnsTunnel == true) {
                     updateLog("mdtt", "[MDTT] Получение TURN через MDTT", 1, false)
-                    connectionPipeline.update { it.copy(credsLabel = "MDTT") }
                 }
 
 
@@ -548,6 +549,9 @@ object TunnelManager {
                         rawTunSockName = TunFdBridge.newSocketName()
                         cmd.add("-tun-fd-sock")
                         cmd.add(TunFdBridge.goSockPath(rawTunSockName))
+                        val httpSocket = java.io.File(appContext.cacheDir, "${rawTunSockName.takeLast(16)}.http")
+                        serviceHttpSocket = httpSocket.absolutePath
+                        cmd.addAll(listOf("-http-socket", httpSocket.absolutePath))
                         updateLog("conn_mode", "[СЕТЬ] Режим: VPN", 1, false)
                     }
                     mode == SettingsStore.CONNECTION_MODE_VPN -> {
@@ -571,7 +575,7 @@ object TunnelManager {
                     }
                 }
 
-                if (binding == null) {
+                if (binding == null && !params.goDnsArg.startsWith("custom:")) {
                 setConnectionPipelineCurrent(ConnectionStep.DNS)
                 var dnsProbe = GoDnsProbe.check(params.goDnsArg, networkDns = networkDns)
                 if (isSwitching && !dnsProbe.reachable) {
@@ -705,7 +709,7 @@ object TunnelManager {
                 isConnecting.value = false
                 markRunning(true)
                 stats.value = "Ожидание данных..."
-                startLogReader(params.profileId, binding)
+                startLogReader(params.profileId, binding, providerLabel)
                 startWatchdog(appContext, params)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -790,7 +794,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?) {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
@@ -802,6 +806,8 @@ object TunnelManager {
 
             try {
                 var lastResetTime = System.currentTimeMillis()
+                var lastBindingAllocateLog = -20_000L
+                val turnStatusCode = Regex("""\berror\s+([345]\d{2})\b""", RegexOption.IGNORE_CASE)
 
                 reader.forEachLine { line ->
                     if (process !== observedProcess) return@forEachLine
@@ -836,6 +842,16 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    if (lineTrim.startsWith("[ПОТОКИ]")) {
+                        val key = when {
+                            lineTrim.startsWith("[ПОТОКИ] Лимит TURN.") -> "workers_turn_limit"
+                            lineTrim.startsWith("[ПОТОКИ] Достигнут лимит профиля.") -> "workers_profile_limit"
+                            else -> "workers_budget"
+                        }
+                        updateLog(key, lineTrim, 2)
+                        return@forEachLine
+                    }
+
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
 
                     // 0. FATAL AUTH — мгновенная остановка (пароль / срок / устройство)
@@ -847,6 +863,29 @@ object TunnelManager {
                             else -> "Ошибка авторизации"
                         }
                         handleCriticalError("\uD83D\uDD12 $reason. Воркеры остановлены.")
+                        return@forEachLine
+                    }
+
+                    if (binding != null && isError && lineTrim.startsWith("[ВОРКЕР") &&
+                        lineTrim.contains("TURN Allocate", ignoreCase = true)
+                    ) {
+                        val elapsed = android.os.SystemClock.elapsedRealtime()
+                        if (elapsed - lastBindingAllocateLog >= 20_000L) {
+                            lastBindingAllocateLog = elapsed
+                            val reason = turnStatusCode.find(lineTrim)?.groupValues?.get(1)?.let { "код $it" }
+                                ?: when {
+                                    lineTrim.contains("attribute not found", true) -> "неполный ответ"
+                                    lineTrim.contains("timeout", true) || lineTrim.contains("deadline", true) -> "нет ответа"
+                                    else -> "выделение потока не удалось"
+                                }
+                            val active = activeWorkers.value
+                            updateLog(
+                                "binding_turn_allocate",
+                                "[TURN] $reason. Активно $active. Повторяем.",
+                                2,
+                                isError = active == 0,
+                            )
+                        }
                         return@forEachLine
                     }
 
@@ -1097,13 +1136,13 @@ object TunnelManager {
                         }
 
                         lineTrim.contains("Старт") || lineTrim.contains("Ожидайте") -> {
-                            updateLog("creds_start", "[ВК] Получение учетных данных...", 2, false)
+                            updateLog("creds_start", "[$providerLabel] Получаем учётные данные…", 2, false)
                             setConnectionPipelineCurrent(ConnectionStep.VK)
                         }
                         lineTrim.contains("Креды получены") ->
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
-                            updateLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2, false)
+                            updateLog("creds_ok", "[$providerLabel] Учётные данные проверены ✓", 2, false)
                             advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
@@ -1612,6 +1651,9 @@ object TunnelManager {
     }
 
     private fun stopGoProcessGracefully() {
+        val httpSocket = serviceHttpSocket
+        serviceHttpSocket = null
+        if (httpSocket != null) java.io.File(httpSocket).delete()
         val proc = synchronized(goStdinLock) {
             val current = process ?: return
             process = null
@@ -1755,6 +1797,8 @@ object TunnelManager {
     }
 
     /** Режим работающего туннеля (vpn / rawtun / socks) или null, если туннеля нет. */
+    fun connectedProfileId(): String? = currentParams?.profileId
+
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 
@@ -2266,8 +2310,8 @@ data class TunnelParams(
     val captchaSolveMethod: String = "auto", // "manual" или "auto"
     val vkAuthMode: String = "anonymous", // "account" или "anonymous"
     val vkAnonPath: String = "vkcalls", // "vkcalls" или "legacy" (только anonymous)
-    val goDnsArg: String = "yandex", // yandex/cloudflare/google, doh-*, custom:IP, doh:URL
-    val obfsMode: String = "audio", // "audio" or "video"
+    val goDnsArg: String = "operator",
+    val obfsMode: String = "unified",
     val connectionMode: String = SettingsStore.CONNECTION_MODE_VPN, // vpn | socks | box
     val socksPort: Int = SettingsStore.DEFAULT_SOCKS_PORT,
     val socksAuthEnabled: Boolean = false,

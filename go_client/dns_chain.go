@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,6 +25,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,8 +42,8 @@ const (
 )
 
 type dnsUpstream struct {
-	kind    string // "udp" или "doh"
-	addr    string // host:port для udp, URL для doh
+	kind    string
+	addr    string // host:port или URL для DoH
 	network bool   // DNS текущей сети (оператор / роутер Wi-Fi)
 	backup  bool   // запасной: используется, только если основные не ответили
 }
@@ -197,6 +200,9 @@ func (c *dnsChain) exchange(ctx context.Context, u dnsUpstream, query []byte) ([
 		c.mu.Unlock()
 		return dohExchange(ctx, client, u.addr, query, dnsDoHTimeout)
 	}
+	if u.kind == "tcp" || u.kind == "tls" {
+		return streamDNSExchange(ctx, u.addr, query, u.kind == "tls")
+	}
 	resp, err := udpDNSExchange(ctx, u.addr, query)
 	if err == nil && len(resp) > 2 && resp[2]&0x02 != 0 {
 		if err := validateDNSReply(query, resp); err != nil {
@@ -209,7 +215,8 @@ func (c *dnsChain) exchange(ctx context.Context, u dnsUpstream, query []byte) ([
 }
 
 func udpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, error) {
-	d := net.Dialer{Timeout: dnsUDPTimeout}
+	d := newDoHBootstrapDialer()
+	d.Timeout = dnsUDPTimeout
 	conn, err := d.DialContext(ctx, "udp", addr)
 	if err != nil {
 		return nil, err
@@ -237,16 +244,26 @@ func udpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, err
 }
 
 func tcpDNSExchange(ctx context.Context, addr string, query []byte) ([]byte, error) {
-	d := net.Dialer{Timeout: dnsTCPTimeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	return streamDNSExchange(ctx, addr, query, false)
+}
+
+func streamDNSExchange(ctx context.Context, addr string, query []byte, encrypted bool) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, dnsTCPTimeout)
+	defer cancel()
+	dialer := newDoHBootstrapDialer()
+	var conn net.Conn
+	var err error
+	if encrypted {
+		d := tls.Dialer{NetDialer: dialer, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	deadline := time.Now().Add(dnsTCPTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
-	}
+	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write(frameDNSForTCP(query)); err != nil {
 		return nil, err
@@ -411,6 +428,8 @@ func buildDNSUpstreams(arg string, network []string) []dnsUpstream {
 		add("udp", network, true, false)
 		add("udp", goDNSServersForPreset("yandex"), false, len(network) > 0)
 		return ups
+	case strings.HasPrefix(strings.ToLower(arg), "custom:"):
+		ups = parseCustomDNS(arg[len("custom:"):])
 	case goDNSIsDoH(arg):
 		add("doh", goDoHEndpointsForArg(arg), false, false)
 	default:
@@ -418,6 +437,64 @@ func buildDNSUpstreams(arg string, network []string) []dnsUpstream {
 	}
 	add("udp", network, true, true)
 	return ups
+}
+
+func parseCustomDNS(raw string) []dnsUpstream {
+	var upstreams []dnsUpstream
+	seen := map[dnsUpstream]bool{}
+	for _, entry := range strings.Split(raw, ",") {
+		if len(upstreams) == 8 {
+			break
+		}
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if ip := net.ParseIP(strings.Trim(entry, "[]")); ip != nil {
+			entry = "udp://" + net.JoinHostPort(ip.String(), "53")
+		} else if !strings.Contains(entry, "://") {
+			host, _, err := net.SplitHostPort(entry)
+			if err != nil || net.ParseIP(host) == nil {
+				continue
+			}
+			entry = "udp://" + entry
+		}
+		u, err := url.Parse(entry)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			continue
+		}
+		kind := strings.ToLower(u.Scheme)
+		port := u.Port()
+		if port != "" {
+			if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+				continue
+			}
+		}
+		switch kind {
+		case "https":
+			kind = "doh"
+			entry = u.String()
+		case "udp", "tcp", "tls":
+			if u.Path != "" || u.RawQuery != "" {
+				continue
+			}
+			if port == "" {
+				port = "53"
+				if kind == "tls" {
+					port = "853"
+				}
+			}
+			entry = net.JoinHostPort(u.Hostname(), port)
+		default:
+			continue
+		}
+		upstream := dnsUpstream{kind: kind, addr: entry}
+		if !seen[upstream] {
+			seen[upstream] = true
+			upstreams = append(upstreams, upstream)
+		}
+	}
+	return upstreams
 }
 
 func setupGlobalResolver(arg string, networkDNS []string) {
@@ -436,11 +513,11 @@ func setupGlobalResolver(arg string, networkDNS []string) {
 	}
 	switch {
 	case strings.EqualFold(strings.TrimSpace(arg), "operator"):
-		log.Printf("[КЛИЕНТ] DNS для VK: операторский — DNS сети (%s), запасной — Яндекс", orNone(network))
+		log.Printf("[КЛИЕНТ] DNS: операторский — DNS сети (%s), запасной — Яндекс", orNone(network))
 	case len(fallback) > 0:
-		log.Printf("[КЛИЕНТ] DNS для VK: %s (%s), запасной — DNS сети (%s)", label, strings.Join(primary, ", "), strings.Join(fallback, ", "))
+		log.Printf("[КЛИЕНТ] DNS: %s (%s), запасной — DNS сети (%s)", label, strings.Join(primary, ", "), strings.Join(fallback, ", "))
 	default:
-		log.Printf("[КЛИЕНТ] DNS для VK: %s (%s)", label, strings.Join(primary, ", "))
+		log.Printf("[КЛИЕНТ] DNS: %s (%s)", label, strings.Join(primary, ", "))
 	}
 
 	chain := newDNSChain(label, ups)

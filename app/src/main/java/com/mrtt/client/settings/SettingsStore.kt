@@ -24,16 +24,14 @@ import kotlinx.coroutines.sync.withLock
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     companion object {
+        const val DEFAULT_HTTP_PROBE = "https://www.google.com/generate_204"
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 10
         const val MAX_VK_HASHES = 10
         const val VK_ACCOUNT_MAX_WORKERS = MAX_VK_HASHES * WORKERS_PER_VK_GROUP
         internal fun vkCallCount(workers: Int): Int = (workers.coerceIn(1, VK_ACCOUNT_MAX_WORKERS) - 1) / WORKERS_PER_VK_GROUP + 1
-        /**
-         * VK Teams: каждая группа потоков — это отдельный гость и звонок, поэтому
-         * потолок не зависит от аккаунта и держится небольшим (6 звонков).
-         */
-        const val TEAMS_MAX_WORKERS = 6 * WORKERS_PER_VK_GROUP
+        /** VK Teams создаёт отдельный звонок для каждой группы. */
+        const val TEAMS_MAX_WORKERS = 10 * WORKERS_PER_VK_GROUP
 
         /** Стоит вместо хеша звонка там, где он обязателен (go_client/creds_teams.go). */
         const val TEAMS_LINK_PLACEHOLDER = "vkteams"
@@ -215,7 +213,11 @@ class SettingsStore(context: Context) {
         }
 
         fun normalizeObfsMode(mode: String?): String {
-            return if (mode.equals("video", ignoreCase = true)) "video" else "audio"
+            return when {
+                mode.equals("video", ignoreCase = true) -> "video"
+                mode.equals("audio", ignoreCase = true) -> "audio"
+                else -> "unified"
+            }
         }
 
         fun normalizeConnectionMode(mode: String?): String {
@@ -231,15 +233,19 @@ class SettingsStore(context: Context) {
         fun socksListenAddress(port: Int): String = "127.0.0.1:${normalizeSocksPort(port)}"
 
         fun obfsModeDisplay(mode: String): String {
-            return if (normalizeObfsMode(mode) == "video") "Видеозвонок (H.264)" else "Аудиозвонок (OPUS)"
+            return when (normalizeObfsMode(mode)) {
+                "video" -> "Видеозвонок (H.264)"
+                "unified" -> "Аудио + видео (Opus + H.264)"
+                else -> "Аудиозвонок (Opus)"
+            }
         }
 
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */
         fun normalizeGoDnsPreset(preset: String?): String {
             return when (preset?.trim()?.lowercase()) {
-                "cloudflare", "google", "custom", "operator",
+                "yandex", "cloudflare", "google", "custom", "operator",
                 "doh-yandex", "doh-cloudflare", "doh-google", "doh-custom" -> preset.trim().lowercase()
-                else -> "yandex" // включая устаревший "auto"
+                else -> "operator"
             }
         }
 
@@ -251,14 +257,18 @@ class SettingsStore(context: Context) {
             "yandex" -> "77.88.8.8,77.88.8.1"
             "google" -> "8.8.8.8,8.8.4.4"
             "cloudflare" -> "1.1.1.1,1.0.0.1"
-            "custom" -> normalizeGoDnsServers(custom)
+            "custom" -> normalizeCustomDns(custom)
+            "doh-yandex" -> "https://common.dot.dns.yandex.net/dns-query"
+            "doh-cloudflare" -> "https://cloudflare-dns.com/dns-query"
+            "doh-google" -> "https://dns.google/dns-query"
             else -> ""
         }
 
         /** DNS MDTT из профиля: operator, yandex, google, cloudflare или custom:IP,IP. */
         fun profileMdttResolvers(code: String): String {
             val value = code.trim()
-            return if (value.startsWith("custom:", ignoreCase = true)) normalizeGoDnsServers(value.substringAfter(':'))
+            return if (value.startsWith("custom:", ignoreCase = true)) normalizeCustomDns(value.substringAfter(':'))
+            else if (value.startsWith("doh:", ignoreCase = true)) normalizeGoDnsDohUrls(value.substringAfter(':'))
             else mdttResolversFor(value.lowercase())
         }
 
@@ -268,7 +278,7 @@ class SettingsStore(context: Context) {
             return when {
                 value.isEmpty() -> null
                 value.startsWith("custom:", ignoreCase = true) ->
-                    normalizeGoDnsServers(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "custom:$it" }
+                    normalizeCustomDns(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "custom:$it" }
                 value.startsWith("doh:", ignoreCase = true) ->
                     normalizeGoDnsDohUrls(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "doh:$it" }
                 value.lowercase() in listOf("yandex", "cloudflare", "google", "operator", "doh-yandex", "doh-cloudflare", "doh-google") -> value.lowercase()
@@ -284,6 +294,24 @@ class SettingsStore(context: Context) {
                 .distinct()
                 .joinToString(",")
         }
+
+        fun normalizeCustomDns(raw: String): String = raw.split(Regex("[,;\\s]+")).mapNotNull { value ->
+            if (value.isBlank()) return@mapNotNull null
+            if (value.startsWith("https://", ignoreCase = true)) {
+                return@mapNotNull normalizeGoDnsDohUrls(value).takeIf(String::isNotBlank)
+            }
+            if (!value.contains("://") && value.count { it == ':' } > 1 && !value.startsWith("[")) {
+                return@mapNotNull value.takeIf { runCatching { java.net.URI("udp://[$it]").host != null }.getOrDefault(false) }
+            }
+            runCatching {
+                val explicit = value.contains("://")
+                val uri = java.net.URI(if (explicit) value else "udp://$value")
+                value.takeIf { uri.scheme.lowercase() in listOf("udp", "tcp", "tls") &&
+                    uri.host != null && uri.userInfo == null && uri.port in -1..65535 && uri.port != 0 &&
+                    (explicit || ':' in uri.host || normalizeGoDnsServers(uri.host).isNotBlank()) &&
+                    uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null }
+            }.getOrNull()
+        }.distinct().take(8).joinToString(",")
 
         fun normalizeGoDnsDohUrls(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -541,8 +569,8 @@ class SettingsStore(context: Context) {
 
     suspend fun saveMdttDns(preset: String, custom: String? = null) {
         dataStore.edit { prefs ->
-            prefs[MDTT_DNS] = preset.takeIf { it in listOf("operator", "yandex", "google", "cloudflare", "custom") } ?: "operator"
-            if (custom != null) prefs[MDTT_DNS_CUSTOM] = normalizeGoDnsServers(custom)
+            prefs[MDTT_DNS] = normalizeGoDnsPreset(preset)
+            if (custom != null) prefs[MDTT_DNS_CUSTOM] = normalizeCustomDns(custom)
         }
     }
 
@@ -637,7 +665,17 @@ class SettingsStore(context: Context) {
     /** Периодический перерезолв доменов обхода. По умолчанию включён. */
     val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
     /** Схема этапов подключения на вкладке «Логи». По умолчанию включена. */
-    val connectionPipelineEnabled: Flow<Boolean> = dataStore.data.map { it[CONNECTION_PIPELINE_ENABLED] ?: true }
+    val connectionPipelineEnabled: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
+    val httpProbeUrl: Flow<String> = dataStore.data.map { it[stringPreferencesKey("http_probe_url")] ?: DEFAULT_HTTP_PROBE }
+    suspend fun saveHttpProbeUrl(url: String) {
+        dataStore.edit { it[stringPreferencesKey("http_probe_url")] = url }
+    }
+
+    val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: false }
+
+    suspend fun saveHideProfileAddress(enabled: Boolean) {
+        dataStore.edit { it[booleanPreferencesKey("hide_profile_address")] = enabled }
+    }
     val sortProfilesByPing: Flow<Boolean> = dataStore.data.map { it[SORT_PROFILES_BY_PING] ?: false }
     val connectionMode: Flow<String> = dataStore.data.map { normalizeConnectionMode(it[CONNECTION_MODE]) }
     val socksPort: Flow<Int> = dataStore.data.map { normalizeSocksPort(it[SOCKS_PORT] ?: DEFAULT_SOCKS_PORT) }
@@ -1013,7 +1051,7 @@ class SettingsStore(context: Context) {
             val normalizedPreset = normalizeGoDnsPreset(preset)
             prefs[GO_DNS_PRESET] = normalizedPreset
             if (custom != null) {
-                prefs[GO_DNS_CUSTOM] = normalizeGoDnsServers(custom)
+                prefs[GO_DNS_CUSTOM] = normalizeCustomDns(custom)
             }
             if (dohCustom != null) {
                 prefs[GO_DNS_DOH_CUSTOM] = normalizeGoDnsDohUrls(dohCustom)
@@ -1043,8 +1081,8 @@ class SettingsStore(context: Context) {
     suspend fun globalGoDnsArg(): String {
         return when (val preset = normalizeGoDnsPreset(goDnsPreset.first())) {
             "custom" -> {
-                val servers = normalizeGoDnsServers(goDnsCustom.first())
-                if (servers.isNotEmpty()) "custom:$servers" else "yandex"
+                val servers = normalizeCustomDns(goDnsCustom.first())
+                if (servers.isNotEmpty()) "custom:$servers" else "operator"
             }
             "doh-custom" -> {
                 val urls = normalizeGoDnsDohUrls(goDnsDohCustom.first())
