@@ -86,6 +86,7 @@ class ProfilesStore(context: Context) {
     companion object {
         private val Context.dataStore by preferencesDataStore("profiles")
         private const val IDS_KEY = "profiles_ids"
+        private fun localInSubscriptionKey(id: String) = booleanPreferencesKey("profile_local_in_subscription_$id")
         private fun idsKey() = stringPreferencesKey(IDS_KEY)
 
         private fun nameKey(id: String) = stringPreferencesKey("profile_name_$id")
@@ -194,8 +195,15 @@ class ProfilesStore(context: Context) {
         dataStore.edit { prefs ->
             val groupId = prefs[subGroupIdKey(id)].orEmpty()
             if (groupId.isNotBlank()) {
-                removed += (prefs[idsKey()] ?: "").split(',').filter { prefs[groupIdKey(it)] == groupId }
-                removed.forEach { removeProfile(prefs, it) }
+                for (member in (prefs[idsKey()] ?: "").split(',').filter { prefs[groupIdKey(it)] == groupId }) {
+                    if (prefs[localInSubscriptionKey(member)] == true) {
+                        prefs[groupIdKey(member)] = ""
+                        prefs.remove(localInSubscriptionKey(member))
+                    } else {
+                        removed += member
+                        removeProfile(prefs, member)
+                    }
+                }
                 prefs[groupsIdsKey()] = (prefs[groupsIdsKey()] ?: "").split(',').filterNot { it == groupId }.joinToString(",")
                 prefs.remove(groupNameKey(groupId))
             }
@@ -256,6 +264,19 @@ class ProfilesStore(context: Context) {
         }
     }
 
+    suspend fun addEmbeddedSubscription(parsed: ParsedRemoteSubscription): ProfileSubscription = withContext(Dispatchers.IO) {
+        val subscription = ProfileSubscription(
+            id = UUID.randomUUID().toString(),
+            name = parsed.subscriptionName?.trim()?.takeIf(String::isNotEmpty) ?: "Подписка MRTT",
+            url = "",
+            description = parsed.description,
+            groupId = UUID.randomUUID().toString(),
+            lastSyncAt = System.currentTimeMillis(),
+        )
+        syncSubscriptionProfiles(subscription, parsed.profiles, expected = null)
+        subscription
+    }
+
     suspend fun refreshSubscription(id: String): Result<Int> = withContext(Dispatchers.IO) {
         val sub = getSubscriptionOnce(id) ?: return@withContext Result.failure(IllegalStateException("Подписка не найдена"))
         if (sub.url.isBlank()) return@withContext Result.failure(IllegalStateException("Адрес подписки пуст"))
@@ -299,14 +320,15 @@ class ProfilesStore(context: Context) {
         dataStore.edit { prefs ->
             if (expected == null) {
                 val ids = (prefs[subscriptionsIdsKey()] ?: "").split(',')
-                check(ids.none { prefs[subUrlKey(it)] == sub.url }) { "Подписка уже добавлена" }
+                check(sub.url.isEmpty() || ids.none { prefs[subUrlKey(it)] == sub.url }) { "Подписка уже добавлена" }
             } else {
                 check(prefs[subUrlKey(sub.id)] == expected.url &&
                     prefs[subGroupIdKey(sub.id)].orEmpty() == expected.groupId &&
                     (prefs[subLastSyncKey(sub.id)] ?: 0L) == expected.lastSyncAt) { "Подписка изменилась во время обновления" }
             }
             val stored = (prefs[idsKey()] ?: "").split(',')
-                .filter { prefs[groupIdKey(it)] == sub.groupId }.mapNotNull { readProfile(prefs, it) }
+                .filter { prefs[groupIdKey(it)] == sub.groupId && prefs[localInSubscriptionKey(it)] != true }
+                .mapNotNull { readProfile(prefs, it) }
             val remaining = stored.mapTo(mutableSetOf()) { it.id }
             val savedIdentities = stored.associate { it.id to secureStore.decrypt(prefs[subItemIdentityKey(it.id)].orEmpty()) }
             val previousByIdentity = stored.associateBy {
@@ -363,7 +385,7 @@ class ProfilesStore(context: Context) {
             if (intervalHours == SettingsStore.SUB_AUTO_REFRESH_NEVER) {
                 return@withContext SubscriptionAutoRefreshResult(0, 0, 0)
             }
-            val all = subscriptions.first()
+            val all = subscriptions.first().filter { it.url.isNotBlank() }
             if (all.isEmpty()) return@withContext SubscriptionAutoRefreshResult(0, 0, 0)
 
             val now = System.currentTimeMillis()
@@ -538,6 +560,7 @@ class ProfilesStore(context: Context) {
         prefs.remove(useGlobalHashesKey(id))
         prefs.remove(trafficKey(id))
         prefs.remove(groupIdKey(id))
+        prefs.remove(localInSubscriptionKey(id))
         prefs.remove(diagKeyKey(id))
         prefs.remove(serverAccessKey(id))
         prefs.remove(goDnsKey(id))
@@ -580,6 +603,37 @@ class ProfilesStore(context: Context) {
         for (p in profiles) {
             saveProfile(p.copy(id = UUID.randomUUID().toString(), groupId = groupId), fromSubscriptionSync = fromSubscription)
         }
+    }
+
+    suspend fun removeLocalGroup(id: String) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            if (id.isBlank() || (prefs[subscriptionsIdsKey()] ?: "").split(',').any { prefs[subGroupIdKey(it)] == id }) {
+                return@edit
+            }
+            for (member in (prefs[idsKey()] ?: "").split(',').filter { prefs[groupIdKey(it)] == id }) {
+                prefs[groupIdKey(member)] = ""
+            }
+            prefs[groupsIdsKey()] = (prefs[groupsIdsKey()] ?: "").split(',').filterNot { it == id }.joinToString(",")
+            prefs.remove(groupNameKey(id))
+        }
+    }
+
+    suspend fun moveLocalProfile(id: String, destination: String): Boolean {
+        var moved = false
+        dataStore.edit { prefs ->
+            val current = prefs[groupIdKey(id)] ?: return@edit
+            if (current == destination || (destination.isNotBlank() && prefs[groupNameKey(destination)] == null)) return@edit
+            val subscriptionIds = (prefs[subscriptionsIdsKey()] ?: "").split(',')
+            val subscriptionGroups = subscriptionIds.associateBy { prefs[subGroupIdKey(it)].orEmpty() }
+            val sourceSubscription = subscriptionGroups[current]
+            if (sourceSubscription != null && !prefs[subUrlKey(sourceSubscription)].isNullOrBlank() &&
+                prefs[localInSubscriptionKey(id)] != true) return@edit
+            prefs[groupIdKey(id)] = destination
+            if (destination.isNotBlank() && destination in subscriptionGroups) prefs[localInSubscriptionKey(id)] = true
+            else prefs.remove(localInSubscriptionKey(id))
+            moved = true
+        }
+        return moved
     }
 
     suspend fun deleteGroup(id: String) = withContext(Dispatchers.IO) {

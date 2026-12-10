@@ -29,7 +29,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -58,7 +57,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -71,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import com.mrtt.client.ui.AppUpdateDialog
@@ -80,8 +81,6 @@ import com.mrtt.client.ui.SettingsTab
 import com.mrtt.client.ui.MrttQuickSettings
 import com.mrtt.client.ui.ServersTab
 import com.mrtt.client.ui.ExceptionsTab
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
 
 class MainActivity : ComponentActivity() {
@@ -404,55 +403,23 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(updateCheckIntervalHours, includeBetaUpdates) {
-        if (BuildConfig.DEBUG || updateCheckIntervalHours == UPDATE_CHECK_NEVER) {
-            return@LaunchedEffect
-        }
-
-        val intervalMillis = updateIntervalHoursToMillis(updateCheckIntervalHours)
-            ?: updateIntervalHoursToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
-            ?: 12L * 60L * 60L * 1000L
-
-        suspend fun runUpdateCheck(reason: String) {
-            val checkedAt = System.currentTimeMillis()
-            val includeBeta = settingsStore.includeBetaUpdates.first()
-            val release = fetchLatestReleaseInfo(currentVersion, includeBeta)
-            settingsStore.saveUpdateState(
-                lastCheckAt = checkedAt,
-                latestVersion = release?.versionTag ?: "",
-                error = if (release == null) "Не удалось проверить" else ""
-            )
-
-            if (release == null) {
-                Log.w("MRTT", "[WARN] Update check: no release info, local=$currentVersion reason=$reason")
-                return
-            }
-
-            val hasUpdate = isNewerVersion(currentVersion, release.versionTag, includeBeta)
-            val postponeVer = settingsStore.updatePostponeVersion.first()
-            val postponeUntil = settingsStore.updatePostponeUntil.first()
-            val isPostponed = postponeVer == release.versionTag && checkedAt < postponeUntil
-            Log.i(
-                "MRTT",
-                "Update check: local=$currentVersion remote=${release.versionTag} newer=$hasUpdate postponed=$isPostponed reason=$reason"
-            )
-
-            if (hasUpdate && !isPostponed) {
-                pendingRelease = release
-            }
-        }
-
-        runUpdateCheck("startup")
-
-        while (isActive) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val cachedVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
+    val updateAvailable = cachedVersion.isNotBlank() && isNewerVersion(currentVersion, cachedVersion, includeBetaUpdates)
+    LaunchedEffect(lifecycle, updateCheckIntervalHours, includeBetaUpdates) {
+        if (BuildConfig.DEBUG || updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
+        val cooldown = updateIntervalHoursToMillis(updateCheckIntervalHours) ?: 12L * 60L * 60L * 1000L
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val now = System.currentTimeMillis()
-            val lastCheck = settingsStore.updateLastCheckAt.first()
-            val nextCheckAt = lastCheck + intervalMillis
-            val waitMs = (nextCheckAt - now).coerceAtLeast(intervalMillis)
-            delay(waitMs)
-            if (isActive) {
-                runUpdateCheck("periodic")
+            if (checkingUpdate || now - settingsStore.updateLastCheckAt.first() in 0 until cooldown) {
+                return@repeatOnLifecycle
             }
+            settingsStore.saveUpdateState(now, settingsStore.updateLatestVersion.first(), "")
+            val release = fetchLatestReleaseInfo(currentVersion, includeBetaUpdates)
+            settingsStore.saveUpdateState(
+                now, release?.versionTag ?: settingsStore.updateLatestVersion.first(),
+                if (release == null) "Не удалось проверить" else "",
+            )
         }
     }
 
@@ -478,6 +445,9 @@ fun MainScreen(
                         scope.launch {
                             try {
                                 val release = checkPublishedMRTTRelease(includeBetaUpdates)
+                                val cached = settingsStore.updateLatestVersion.first()
+                                settingsStore.saveUpdateState(System.currentTimeMillis(), release?.versionTag ?: cached,
+                                    if (release == null) "Не удалось проверить" else "")
                                 if (release != null && isNewerVersion(currentVersion, release.versionTag, includeBetaUpdates)) {
                                     pendingRelease = release
                                 } else {
@@ -487,7 +457,14 @@ fun MainScreen(
                             } finally { checkingUpdate = false }
                         }
                     }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Проверить обновления", tint = MaterialTheme.colorScheme.onSurface)
+                        Box {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Проверить обновления",
+                                tint = MaterialTheme.colorScheme.onSurface)
+                            if (updateAvailable) Badge(
+                                Modifier.align(Alignment.TopEnd).offset(x = 3.dp, y = (-3).dp),
+                                containerColor = Color.White,
+                            )
+                        }
                     }
                     IconButton(modifier = Modifier.size(38.dp), onClick = {
                         selectedTab = 2
@@ -511,10 +488,8 @@ fun MainScreen(
                     .consumeWindowInsets(padding)
             ) {
                 Box(Modifier.fillMaxSize().padding(bottom = navOverlayReserve)) {
-                    // Короткое перекрытие прячет первый кадр вкладки, пока подгружаются её данные.
-                    Crossfade(targetState = selectedTab, animationSpec = tween(160), label = "tab") { tab ->
-                    tabStateHolder.SaveableStateProvider(tab) {
-                    when (tab) {
+                    tabStateHolder.SaveableStateProvider(selectedTab) {
+                    when (selectedTab) {
                         0 -> ConnectionHome(
                             settingsStore = settingsStore,
                             openProfiles = { selectedTab = 2 },
@@ -523,8 +498,6 @@ fun MainScreen(
                         5 -> SettingsTab(settingsStore, transportState.value)
                         1 -> ServersTab()
                         2 -> MrttProfiles(
-                            onOpened = { selectedTab = 0 },
-                            onTransport = { selectedTab = 5 },
                             scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,
                             onFileHandled = { MainActivity.pendingFileUri.value = null },
@@ -538,7 +511,6 @@ fun MainScreen(
                         )
                         3 -> ExceptionsTab()
                         4 -> LogsTab()
-                    }
                     }
                     }
                 }
@@ -647,7 +619,6 @@ private fun ProxyNavigationBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .clip(tabShape)
                                 .selectable(selected, role = Role.Tab, onClick = { onTabSelected(index) }),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -665,9 +636,9 @@ private fun ProxyNavigationBar(
                                     Badge(
                                         containerColor = if (tunnelRunning) colors.primary else MRTTColors.warning,
                                         contentColor = colors.onPrimary,
-                                        modifier = Modifier.offset(x = 12.dp, y = (-8).dp)
+                                        modifier = Modifier.offset(x = 8.dp, y = (-5).dp)
                                     ) {
-                                        Text("$unreadErrors")
+                                        Text(if (unreadErrors > 99) "99+" else "$unreadErrors")
                                     }
                                 }
                             }

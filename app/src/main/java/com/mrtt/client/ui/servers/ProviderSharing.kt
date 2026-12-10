@@ -7,7 +7,7 @@ import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -140,7 +140,7 @@ internal fun ProviderAccountFields(
                     Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
                     Text(id, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.titleSmall, maxLines = 2)
                     IconButton(enabled = enabled && !busy && !removing, onClick = { pendingRemove = id }) {
-                        Icon(Icons.Filled.Delete, "Удалить аккаунт", tint = MaterialTheme.colorScheme.error)
+                        Icon(Icons.Filled.DeleteOutline, "Удалить аккаунт")
                     }
                 }
                 OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = enabled && !busy && !removing,

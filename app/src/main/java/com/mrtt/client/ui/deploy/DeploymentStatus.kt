@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,55 +23,95 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 
 internal object DeploymentQueue {
     data class Entry(val id: String, val name: String, val outcome: DeployOutcome? = null)
     val entries = MutableStateFlow<List<Entry>>(emptyList())
     val activeId = MutableStateFlow<String?>(null)
     val showStatus = MutableStateFlow(false)
-    val stopping = MutableStateFlow(false)
-    private var job: Job? = null
-    val running get() = entries.value.any { it.outcome == null || it.outcome == DeployOutcome.InProgress }
+    private val targets = mutableMapOf<String, ManagedServer>()
+    private var queueJob: Job? = null
+    private var activeJob: Job? = null
+    val running get() = queueJob?.isActive == true
+
+    private fun update(id: String, outcome: DeployOutcome) {
+        entries.value = entries.value.map { if (it.id == id) it.copy(outcome = outcome) else it }
+    }
 
     fun start(context: Context, servers: List<ManagedServer>): Boolean {
         if (servers.isEmpty() || running || DeployManager.isDeploying.value) return false
         val app = context.applicationContext
-        entries.value = servers.map { Entry(it.id, it.name.ifBlank { it.ip }) }
+        servers.forEach { targets[it.id] = it }
+        val ids = servers.mapTo(hashSetOf()) { it.id }
+        entries.value = entries.value.filterNot { it.id in ids } +
+            servers.map { Entry(it.id, it.name.ifBlank { it.ip }) }
         showStatus.value = true
-        fun update(id: String, outcome: DeployOutcome) {
-            entries.value = entries.value.map { if (it.id == id) it.copy(outcome = outcome) else it }
-        }
-        job = DeployManager.scope.launch(Dispatchers.Main.immediate) {
+        queueJob = DeployManager.scope.launch(Dispatchers.Main.immediate) {
             try {
                 DeployManager.init(app)
                 app.startForegroundService(Intent(app, TunnelService::class.java).apply { action = "DEPLOY_START" })
-                performMultiDeploy(app, servers, { id ->
-                    activeId.value = id
-                    update(id, DeployOutcome.InProgress)
-                }, ::update)
+                supervisorScope {
+                    for (server in servers) {
+                        if (entries.value.none { it.id == server.id && it.outcome == null }) continue
+                        activeId.value = server.id
+                        update(server.id, DeployOutcome.InProgress)
+                        val deployment = launch {
+                            performMultiDeploy(app, listOf(server), {}, ::update)
+                        }
+                        activeJob = deployment
+                        deployment.join()
+                        if (deployment.isCancelled && entries.value.any {
+                                it.id == server.id && it.outcome == DeployOutcome.InProgress
+                            }) update(server.id, DeployOutcome.Cancelled)
+                        activeJob = null
+                        activeId.value = null
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 DeployManager.writeError("Не удалось запустить установку")
             } finally {
+                activeJob = null
                 activeId.value = null
                 entries.value = entries.value.map {
-                    if (it.outcome == null || it.outcome == DeployOutcome.InProgress) {
-                        it.copy(outcome = if (stopping.value) DeployOutcome.Cancelled else DeployOutcome.Failed("Установка не завершена"))
+                    if (it.id in ids && (it.outcome == null || it.outcome == DeployOutcome.InProgress)) {
+                        it.copy(outcome = DeployOutcome.Failed("Установка не завершена"))
                     } else it
                 }
-                stopping.value = false
                 runCatching { app.startService(Intent(app, TunnelService::class.java).apply { action = "DEPLOY_STOP" }) }
             }
         }
         return true
     }
 
-    fun stop() {
-        val activeJob = job?.takeIf { it.isActive } ?: return
-        stopping.value = true
-        activeJob.cancel()
+    fun stop(id: String) {
+        val entry = entries.value.firstOrNull { it.id == id } ?: return
+        if (entry.outcome == null) update(id, DeployOutcome.Cancelled)
+        else if (activeId.value == id && entry.outcome == DeployOutcome.InProgress) activeJob?.cancel()
     }
+
+    fun stopActive(): Boolean {
+        val id = activeId.value ?: return false
+        stop(id)
+        return true
+    }
+
+    fun retry(context: Context, id: String) {
+        targets[id]?.let { start(context, listOf(it)) }
+    }
+
+    fun remove(id: String) {
+        if (entries.value.none { it.id == id && it.outcome != null && it.outcome != DeployOutcome.InProgress }) return
+        entries.value = entries.value.filterNot { it.id == id }
+        targets.remove(id)
+    }
+
+    fun clearHistory() {
+        entries.value.filter { it.outcome != null && it.outcome != DeployOutcome.InProgress }.forEach { remove(it.id) }
+    }
+
 }
 
 @Composable
@@ -77,36 +119,52 @@ internal fun DeploymentStatusButton() {
     val entries by DeploymentQueue.entries.collectAsStateWithLifecycle()
     val active by DeploymentQueue.activeId.collectAsStateWithLifecycle()
     val show by DeploymentQueue.showStatus.collectAsStateWithLifecycle()
-    val stopping by DeploymentQueue.stopping.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val running = entries.any { it.outcome == null || it.outcome == DeployOutcome.InProgress }
     val close = { DeploymentQueue.showStatus.value = false }
-    if (entries.isNotEmpty()) {
-        IconButton(onClick = { DeploymentQueue.showStatus.value = true }, modifier = Modifier.size(38.dp)) {
-            Box(contentAlignment = Alignment.Center) {
-                if (running) CircularProgressIndicator(Modifier.size(28.dp), color = MaterialTheme.colorScheme.onSurface, strokeWidth = 1.5.dp)
-                Icon(Icons.Filled.CloudUpload, "Состояние установки", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurface)
-            }
+    IconButton(onClick = { DeploymentQueue.showStatus.value = true }, modifier = Modifier.size(38.dp)) {
+        Box(contentAlignment = Alignment.Center) {
+            if (running) CircularProgressIndicator(Modifier.size(28.dp), color = MaterialTheme.colorScheme.onSurface, strokeWidth = 1.5.dp)
+            Icon(Icons.Filled.CloudUpload, "Деплои MRTT", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurface)
         }
     }
     if (show) MrttDialog(onDismissRequest = close, title = {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Установка MRTT", Modifier.weight(1f))
-            IconButton(onClick = close) {
-                Icon(Icons.Filled.Close, "Закрыть окно установки")
-            }
+            Text("Деплои MRTT", Modifier.weight(1f))
+            IconButton(onClick = close) { Icon(Icons.Filled.Close, "Закрыть") }
         }
     }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (entries.isEmpty()) Text("История деплоев пуста")
             entries.forEach { entry ->
-                if (entry.outcome == null) Text("${entry.name} · В очереди")
-                else MultiDeployStatusRow(entry.name, entry.outcome, showLiveProgress = active == entry.id)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        if (entry.outcome == null) Text("${entry.name} · В очереди")
+                        else MultiDeployStatusRow(entry.name, entry.outcome, showLiveProgress = active == entry.id)
+                    }
+                    if (entry.outcome == null || entry.outcome == DeployOutcome.InProgress) {
+                        IconButton(onClick = { DeploymentQueue.stop(entry.id) }) {
+                            Icon(Icons.Filled.Close, "Остановить деплой ${entry.name}")
+                        }
+                    } else {
+                        if (entry.outcome is DeployOutcome.Failed || entry.outcome == DeployOutcome.Cancelled) {
+                            IconButton(enabled = !running, onClick = { DeploymentQueue.retry(context, entry.id) }) {
+                                Icon(Icons.Filled.Refresh, "Повторить деплой ${entry.name}")
+                            }
+                        }
+                        IconButton(onClick = { DeploymentQueue.remove(entry.id) }) {
+                            Icon(Icons.Filled.DeleteOutline, "Убрать деплой ${entry.name}")
+                        }
+                    }
+                }
             }
         }
     }, confirmButton = {
-        if (running) OutlinedButton(onClick = DeploymentQueue::stop, enabled = !stopping) {
-            Text(if (stopping) "Останавливаем…" else "Остановить")
+        if (entries.any { it.outcome != null && it.outcome != DeployOutcome.InProgress }) {
+            TextButton(onClick = DeploymentQueue::clearHistory) { Text("Очистить историю") }
         }
     })
+
 }
 
 @Composable

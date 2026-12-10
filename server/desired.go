@@ -129,6 +129,13 @@ func (d *desiredFile) reload() error {
 		if old == nil {
 			continue
 		}
+		if old.SubscriptionID != "" {
+			if _, duplicate := passwords[password]; duplicate {
+				return errors.New("пароль подписки нельзя задавать через --desired")
+			}
+			passwords[password] = old
+			continue
+		}
 		if desired := passwords[password]; desired != nil {
 			updated := *old
 			updated.Label = desired.Label

@@ -413,7 +413,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     val wifi by store.stopOnWifi.collectAsStateWithLifecycle(initialValue = false)
     val logs by store.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
     val switchLogs by store.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
-    val pipeline by store.connectionPipelineEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
     val palette by store.themePalette.collectAsStateWithLifecycle(initialValue = "mrtt")
     val dynamic by store.isDynamicColor.collectAsStateWithLifecycle(initialValue = false)
     val role by store.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
@@ -432,7 +432,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             MrttToggle("Автопауза при Wi-Fi", wifi) { scope.launch { store.saveStopOnWifi(it) } }
             MrttToggle("Подробные логи", logs) { scope.launch { store.saveDetailedLogs(it) } }
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
-            MrttToggle("Этапы подключения", pipeline) { scope.launch { store.saveConnectionPipelineEnabled(it) } }
+            MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
             MrttChoice("Интерфейс", role, listOf("admin" to "Владелец", "user" to "Участник")) {
                 scope.launch { store.saveInterfaceRole(it) }
             }

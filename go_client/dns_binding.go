@@ -205,7 +205,7 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 					}
 				}
 			} else if line != "" {
-				log.Printf("[MDTT] %s", line)
+				log.Printf("[MDTT] %s", strings.ReplaceAll(line, "MasterDnsVPN Client", "MDTT Client"))
 			}
 		}
 		_, _ = io.Copy(io.Discard, output)

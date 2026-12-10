@@ -34,18 +34,20 @@ type ClientDevice struct {
 }
 
 type PasswordEntry struct {
-	AppRouting    *appRouting `json:"app_routing,omitempty"`
-	Label         string      `json:"label,omitempty"` // понятное имя в боте
-	DeviceID      string      `json:"device_id"`       // Для обратной совместимости, если нужно
-	DeviceIDs     []string    `json:"device_ids"`      // Список привязанных deviceID
-	MaxDevices    int         `json:"max_devices"`     // -1: без лимита; 0: старый лимит в одно устройство
-	ExpiresAt     int64       `json:"expires_at"`      // unix timestamp
-	DownBytes     int64       `json:"down_bytes"`      // скачано клиентом
-	UpBytes       int64       `json:"up_bytes"`        // отдано клиентом
-	VkHash        string      `json:"vk_hash,omitempty"`
-	Ports         string      `json:"ports,omitempty"` // "dtls,wg,tun"
-	IsDeactivated bool        `json:"is_deactivated,omitempty"`
-	GroupID       string      `json:"group_id,omitempty"`
+	SubscriptionID     string      `json:"subscription_id,omitempty"`
+	SubscriptionSource string      `json:"subscription_source,omitempty"`
+	AppRouting         *appRouting `json:"app_routing,omitempty"`
+	Label              string      `json:"label,omitempty"` // понятное имя в боте
+	DeviceID           string      `json:"device_id"`       // Для обратной совместимости, если нужно
+	DeviceIDs          []string    `json:"device_ids"`      // Список привязанных deviceID
+	MaxDevices         int         `json:"max_devices"`     // -1: без лимита; 0: старый лимит в одно устройство
+	ExpiresAt          int64       `json:"expires_at"`      // unix timestamp
+	DownBytes          int64       `json:"down_bytes"`      // скачано клиентом
+	UpBytes            int64       `json:"up_bytes"`        // отдано клиентом
+	VkHash             string      `json:"vk_hash,omitempty"`
+	Ports              string      `json:"ports,omitempty"` // "dtls,wg,tun"
+	IsDeactivated      bool        `json:"is_deactivated,omitempty"`
+	GroupID            string      `json:"group_id,omitempty"`
 }
 
 func passwordEntryHasDevice(entry *PasswordEntry, deviceID string) bool {
@@ -275,14 +277,15 @@ var (
 )
 
 type Database struct {
-	profileKeys     map[string]string         // derived index protected by dbMutex
-	OwnerAppRouting *appRouting               `json:"-"`
-	MainPassword    string                    `json:"-"`
-	Passwords       map[string]*PasswordEntry `json:"passwords"`
-	Devices         map[string]*ClientDevice  `json:"devices"`
-	Groups          []clientGroup             `json:"groups,omitempty"`
-	RoutingRules    []routingRule             `json:"routing_rules,omitempty"`
-	LocalProxy      *localProxyState          `json:"local_proxy,omitempty"`
+	Subscriptions   map[string]managedSubscription `json:"subscriptions,omitempty"`
+	profileKeys     map[string]string              // derived index protected by dbMutex
+	OwnerAppRouting *appRouting                    `json:"-"`
+	MainPassword    string                         `json:"-"`
+	Passwords       map[string]*PasswordEntry      `json:"passwords"`
+	Devices         map[string]*ClientDevice       `json:"devices"`
+	Groups          []clientGroup                  `json:"groups,omitempty"`
+	RoutingRules    []routingRule                  `json:"routing_rules,omitempty"`
+	LocalProxy      *localProxyState               `json:"local_proxy,omitempty"`
 }
 
 var (

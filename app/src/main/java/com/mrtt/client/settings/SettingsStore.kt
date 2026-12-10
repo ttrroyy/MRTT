@@ -664,7 +664,12 @@ class SettingsStore(context: Context) {
     /** Периодический перерезолв доменов обхода. По умолчанию включён. */
     val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
     /** Схема этапов подключения на вкладке «Логи». По умолчанию включена. */
-    val connectionPipelineEnabled: Flow<Boolean> = dataStore.data.map { it[CONNECTION_PIPELINE_ENABLED] ?: true }
+    val connectionPipelineEnabled: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
+    val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: true }
+
+    suspend fun saveHideProfileAddress(enabled: Boolean) {
+        dataStore.edit { it[booleanPreferencesKey("hide_profile_address")] = enabled }
+    }
     val sortProfilesByPing: Flow<Boolean> = dataStore.data.map { it[SORT_PROFILES_BY_PING] ?: false }
     val connectionMode: Flow<String> = dataStore.data.map { normalizeConnectionMode(it[CONNECTION_MODE]) }
     val socksPort: Flow<Int> = dataStore.data.map { normalizeSocksPort(it[SOCKS_PORT] ?: DEFAULT_SOCKS_PORT) }

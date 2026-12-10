@@ -30,7 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PauseCircle
@@ -326,7 +326,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (subscriptionsShown) {
-                    AccessSubscriptions(server, passwords, workerLimits, exitState, createSubscriptionOnEntry,
+                    AccessSubscriptions(server, passwords, exitState, createSubscriptionOnEntry,
                         { createSubscriptionOnEntry = false }, { refresh() }, Modifier.weight(1f))
                 } else if (isLoading && passwords.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -600,7 +600,7 @@ private fun AdminPasswordCard(
                 Icon(Icons.Filled.Edit, "Редактировать конфиг", modifier = Modifier.size(20.dp))
             }
             IconButton(onClick = onDelete, enabled = !isBusy) {
-                Icon(Icons.Filled.Delete, "Удалить", modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
+                Icon(Icons.Filled.DeleteOutline, "Удалить", modifier = Modifier.size(20.dp))
             }
         }
 
@@ -1006,8 +1006,7 @@ private fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
 /** Через что выходит конфиг с учётом приоритета, как это решает сервер. */
 internal fun exitLabel(state: ExitState, password: String): String {
     val own = state.configs[password].orEmpty()
-    val chosen = if (state.priority == EXIT_PRIORITY_CONFIG) own.ifEmpty { state.defaultExit }
-        else state.defaultExit.ifEmpty { own }
+    val chosen = own.ifEmpty { state.defaultExit }
     val exit = state.exits.firstOrNull { it.id == chosen } ?: return "Этот сервер"
     return "Через ${exit.name}"
 }

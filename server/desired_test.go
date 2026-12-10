@@ -17,8 +17,9 @@ func TestDesiredReloadKeepsLocalBindingsAndRejectsUnsupportedRouting(t *testing.
 	serverWrapKeys = newWrapKeyStore()
 	db = &Database{
 		Passwords: map[string]*PasswordEntry{
-			"existing": {DeviceID: "device1", UpBytes: 123},
-			"obsolete": {DeviceID: "device2"},
+			"existing":     {DeviceID: "device1", UpBytes: 123},
+			"obsolete":     {DeviceID: "device2"},
+			"subscription": {SubscriptionID: "sub", IsDeactivated: true},
 		},
 		Devices: map[string]*ClientDevice{
 			"device1": {OwnerID: wrapKeyID("existing")},
@@ -40,8 +41,11 @@ func TestDesiredReloadKeepsLocalBindingsAndRejectsUnsupportedRouting(t *testing.
 	if entry.Label != "new label" || entry.DeviceID != "device1" || entry.UpBytes != 123 {
 		t.Fatalf("unexpected entry: %+v", entry)
 	}
-	if len(db.Passwords) != 1 || len(db.Devices) != 1 || db.Devices["device1"] == nil {
+	if len(db.Passwords) != 2 || len(db.Devices) != 1 || db.Devices["device1"] == nil {
 		t.Fatal("removed password or its old device is still present")
+	}
+	if sub := db.Passwords["subscription"]; sub == nil || !sub.IsDeactivated {
+		t.Fatal("panel reload dropped or activated the subscription")
 	}
 	write(`{"passwords":[],"app_routing":{"apps_mode":"only","packages":[]}}`)
 	if err := file.reload(); err == nil || db.Passwords["existing"] != entry {

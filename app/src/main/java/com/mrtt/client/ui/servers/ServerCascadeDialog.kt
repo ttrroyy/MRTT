@@ -169,7 +169,6 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     var loaded by remember(entry.id) { mutableStateOf<ExitState?>(null) }
     var statuses by remember(entry.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var defaultExit by remember(entry.id) { mutableStateOf("") }
-    var priority by remember(entry.id) { mutableStateOf("") }
     var message by remember(entry.id) { mutableStateOf("") }
     var busy by remember(entry.id) { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
@@ -181,7 +180,6 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             val state = loadExits(context, entry, emptyList())
             loaded = state
             defaultExit = state.defaultExit
-            priority = state.priority
             statuses = exitStatuses(context, entry, state.exits)
         } catch (e: CancellationException) {
             throw e
@@ -220,14 +218,11 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             }
             MrttChoice("Маршрут", defaultExit.takeIf { id -> state.exits.any { it.id == id } }.orEmpty(),
                 listOf("" to "Напрямую") + state.exits.map { it.id to it.name }, !busy) { defaultExit = it }
-            MrttChoice("Приоритет", priority,
-                listOf("" to "Выход сервера", EXIT_PRIORITY_CONFIG to "Выход конфига"), !busy) { priority = it }
-            Text(if (priority == EXIT_PRIORITY_CONFIG) "Конфиг или подписка могут выбрать свой выход."
-                else "Выбранный каскад сервера имеет приоритет над выходом конфига.",
+            Text("Этот маршрут используется, если у конфига нет своего выхода.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Button(
-                onClick = { act("Настройки выхода сохранены") { saveExitSettings(context, entry, it.exits, defaultExit, priority) } },
-                enabled = !busy && (defaultExit != state.defaultExit || priority != state.priority),
+                onClick = { act("Настройки выхода сохранены") { saveExitSettings(context, entry, it.exits, defaultExit, EXIT_PRIORITY_CONFIG) } },
+                enabled = !busy && defaultExit != state.defaultExit,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить маршрут") }
         }

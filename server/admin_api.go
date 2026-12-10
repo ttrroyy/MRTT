@@ -174,7 +174,7 @@ func handleAdminListPasswords(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]adminPasswordView, 0, len(db.Passwords))
 	for pass, entry := range db.Passwords {
-		if entry == nil {
+		if entry == nil || entry.SubscriptionID != "" {
 			continue
 		}
 		views = append(views, toAdminPasswordView(pass, entry))
@@ -228,7 +228,7 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	if cleanupExpiredPasswordsLocked() > 0 {
 		saveDB()
 	}
-	if len(db.Passwords) >= maxGeneratedPasswords {
+	if countStandalonePasswordsLocked() >= maxGeneratedPasswords {
 		dbMutex.Unlock()
 		writeAdminError(w, http.StatusConflict, fmt.Sprintf("password limit reached (max %d)", maxGeneratedPasswords))
 		return

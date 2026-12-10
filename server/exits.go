@@ -61,17 +61,10 @@ func (s exitSettings) table(id string) int {
 // exitFor picks the exit of one config: the priority decides whether the
 // server default or the config's own choice wins when both are set.
 func (s exitSettings) exitFor(passwordID string) string {
-	own := s.Configs[passwordID]
-	if s.Priority == exitPriorityConfig {
-		if own != "" {
-			return own
-		}
-		return s.Default
+	if own := s.Configs[passwordID]; own != "" {
+		return own
 	}
-	if s.Default != "" {
-		return s.Default
-	}
-	return own
+	return s.Default
 }
 
 func (s exitSettings) validate() error {
@@ -225,9 +218,6 @@ func manageExits(path string, input io.Reader) (any, error) {
 		}
 		if len(passwords) == 0 {
 			return nil, errors.New("no configs selected")
-		}
-		if request.Op == "configs" && settings.Default != "" && settings.Priority != exitPriorityConfig {
-			return nil, errors.New("server default exit overrides config selection")
 		}
 		for _, password := range passwords {
 			if password == "" || len(password) > 256 {
