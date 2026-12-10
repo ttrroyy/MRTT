@@ -431,6 +431,10 @@ class ProfilesStore(context: Context) {
 
     internal suspend fun encryptedBinding(id: String): String? = dataStore.data.first()[bindingKey(id)]
 
+    internal fun transportBindingChanges(id: String) = dataStore.data
+        .map { it[bindingKey(id)] to it[serverAccessKey(id)] }
+        .distinctUntilChanged()
+
     internal suspend fun updateBinding(id: String, encrypted: String?) {
         dataStore.edit { prefs ->
             check(prefs[nameKey(id)] != null) { "Профиль не найден" }

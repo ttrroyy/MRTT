@@ -6,6 +6,7 @@ import com.mrtt.client.ui.SshHostConfirmation
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
 import com.mrtt.client.ui.mrttGlass
@@ -78,6 +79,7 @@ import com.mrtt.client.ui.AppUpdateDialog
 import com.mrtt.client.ui.MrttProfiles
 import com.mrtt.client.ui.LogsTab
 import com.mrtt.client.ui.SettingsTab
+import com.mrtt.client.ui.rememberTransportDetails
 import com.mrtt.client.ui.MrttQuickSettings
 import com.mrtt.client.ui.ServersTab
 import com.mrtt.client.ui.ExceptionsTab
@@ -301,7 +303,16 @@ fun MainScreen(
     var showQuickSettings by rememberSaveable { mutableStateOf(false) }
     var handledSettingsRequest by rememberSaveable { mutableLongStateOf(0L) }
     val tabStateHolder = rememberSaveableStateHolder()
-    val transportState = settingsStore.transportScreenState.collectAsStateWithLifecycle(SettingsStore.TransportScreenState())
+    val transportState by settingsStore.transportScreenState.collectAsStateWithLifecycle<SettingsStore.TransportScreenState?>(null)
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
+    val serversStore = remember(context) { ServersStore(context) }
+    val servers by serversStore.servers.collectAsStateWithLifecycle<List<ManagedServer>?>(null)
+    LaunchedEffect(serversStore) { serversStore.migrateLegacyServerIfNeeded() }
+    val currentTransport = transportState
+    val transportDetails = if (currentTransport != null) {
+        val (profileId, endpoint) = currentTransport
+        rememberTransportDetails(profileId, endpoint)
+    } else null
     val updateCheckIntervalHours by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
         initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     )
@@ -498,8 +509,10 @@ fun MainScreen(
                             openProfiles = { selectedTab = 2 },
                             onConnectRequested = { pendingSwitchToLogs = true },
                         )
-                        5 -> SettingsTab(settingsStore, transportState.value)
-                        1 -> ServersTab()
+                        5 -> if (currentTransport != null && transportDetails != null) {
+                            SettingsTab(settingsStore, currentTransport, transportDetails, vkTeamsCreds)
+                        }
+                        1 -> ServersTab(serversStore, servers)
                         2 -> MrttProfiles(
                             scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,
@@ -622,6 +635,7 @@ private fun ProxyNavigationBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
+                                .clip(tabShape)
                                 .selectable(selected, role = Role.Tab, onClick = { onTabSelected(index) }),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -639,7 +653,7 @@ private fun ProxyNavigationBar(
                                     Badge(
                                         containerColor = if (tunnelRunning) colors.primary else MRTTColors.warning,
                                         contentColor = colors.onPrimary,
-                                        modifier = Modifier.offset(x = 8.dp, y = (-5).dp)
+                                        modifier = Modifier.offset(x = 5.dp, y = (-5).dp)
                                     ) {
                                         Text(if (unreadErrors > 99) "99+" else "$unreadErrors")
                                     }

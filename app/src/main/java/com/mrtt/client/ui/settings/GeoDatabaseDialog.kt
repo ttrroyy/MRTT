@@ -1,12 +1,21 @@
 package com.mrtt.client.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.GeoDatabases
@@ -103,7 +112,35 @@ internal fun GeoRuleSuggestions(input: String, onSelect: (String) -> Unit) {
     val suggestions by produceState<List<String>>(emptyList(), prefix, context) {
         value = withContext(Dispatchers.IO) { GeoDatabases(context).suggestions(prefix) }
     }
-    for (selector in suggestions) {
-        TextButton(onClick = { onSelect(selector) }) { Text(selector) }
+    if (suggestions.isEmpty()) return
+    key(prefix) {
+        val state = rememberLazyListState()
+        val rowHeight = 48.dp
+        val track = MaterialTheme.colorScheme.outlineVariant
+        val thumb = MaterialTheme.colorScheme.outline
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        LazyColumn(
+            state = state,
+            contentPadding = PaddingValues(end = 14.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = rowHeight * 4).drawBehind {
+                val contentHeight = rowHeight.toPx() * suggestions.size
+                val viewport = size.height
+                if (contentHeight <= viewport) return@drawBehind
+                val position = state.firstVisibleItemIndex * rowHeight.toPx() + state.firstVisibleItemScrollOffset
+                val inset = 3.dp.toPx()
+                val trackHeight = (viewport - 2 * inset).coerceAtLeast(0f)
+                val thumbHeight = (trackHeight * viewport / contentHeight).coerceIn(minOf(18.dp.toPx(), trackHeight), trackHeight)
+                val top = inset + (trackHeight - thumbHeight) * (position / (contentHeight - viewport)).coerceIn(0f, 1f)
+                val x = if (rtl) inset else size.width - inset
+                drawLine(track, Offset(x, inset), Offset(x, inset + trackHeight), 2.dp.toPx(), StrokeCap.Round)
+                drawLine(thumb, Offset(x, top), Offset(x, top + thumbHeight), 3.dp.toPx(), StrokeCap.Round)
+            },
+        ) {
+            items(suggestions, key = { it }) { selector ->
+                TextButton(onClick = { onSelect(selector) }, modifier = Modifier.height(rowHeight)) {
+                    Text(selector, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }

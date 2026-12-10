@@ -84,10 +84,7 @@ private sealed class ServersTabScreen {
 }
 
 @Composable
-fun ServersTab() {
-    val context = LocalContext.current
-    val serversStore = remember { ServersStore(context) }
-
+internal fun ServersTab(serversStore: ServersStore, servers: List<ManagedServer>?) {
     var screen by rememberSaveable(stateSaver = ServersTabScreenSaver) {
         mutableStateOf<ServersTabScreen>(ServersTabScreen.ServerList)
     }
@@ -112,19 +109,20 @@ fun ServersTab() {
     screenStateHolder.SaveableStateProvider(screenKey) {
         when (val s = screen) {
             is ServersTabScreen.ServerList -> ServerListScreen(
-                serversStore = serversStore,
+                loadedServers = servers,
                 onOpenServer = { id -> screen = ServersTabScreen.ServerOverview(id) },
                 onAddServer = { editing = "" },
             )
             is ServersTabScreen.ServerOverview -> ServerOverviewHost(
                 serversStore = serversStore,
+                servers = servers,
                 serverId = s.serverId,
                 onOpenAccess = { screen = ServersTabScreen.AccessList(s.serverId) },
                 onOpenDeploy = { editing = s.serverId },
                 onBack = { screen = ServersTabScreen.ServerList },
             )
             is ServersTabScreen.AccessList -> AccessListHost(
-                serversStore = serversStore,
+                servers = servers,
                 serverId = s.serverId,
                 onBack = { screen = ServersTabScreen.ServerOverview(s.serverId) },
             )
@@ -170,20 +168,19 @@ private val ServersTabScreenSaver = androidx.compose.runtime.saveable.Saver<Serv
  */
 @Composable
 private fun AccessListHost(
-    serversStore: ServersStore,
+    servers: List<ManagedServer>?,
     serverId: String,
     onBack: () -> Unit,
 ) {
-    val servers by serversStore.servers.collectAsStateWithLifecycle(initialValue = emptyList())
-    val server = servers.find { it.id == serverId }
+    val server = servers?.find { it.id == serverId }
     LaunchedEffect(servers, serverId) {
-        if (servers.isNotEmpty() && server == null) {
+        if (servers != null && server == null) {
             onBack()
         }
     }
 
     if (server != null) {
-        AccessListScreen(server = server, servers = servers, onBack = onBack)
+        AccessListScreen(server = server, servers = servers.orEmpty(), onBack = onBack)
     } else {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
@@ -194,13 +191,13 @@ private fun AccessListHost(
 @Composable
 private fun ServerOverviewHost(
     serversStore: ServersStore,
+    servers: List<ManagedServer>?,
     serverId: String,
     onOpenAccess: () -> Unit,
     onOpenDeploy: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val servers by serversStore.servers.collectAsStateWithLifecycle(initialValue = emptyList())
-    val server = servers.find { it.id == serverId }
+    val server = servers?.find { it.id == serverId }
     val scope = rememberCoroutineScope()
     var showActions by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -209,7 +206,7 @@ private fun ServerOverviewHost(
     var showUninstall by remember { mutableStateOf(false) }
 
     LaunchedEffect(servers, serverId) {
-        if (servers.isNotEmpty() && server == null) onBack()
+        if (servers != null && server == null) onBack()
     }
 
     if (server == null) {
@@ -219,7 +216,7 @@ private fun ServerOverviewHost(
     } else {
         ServerOverviewScreen(
             server = server,
-            servers = servers,
+            servers = servers.orEmpty(),
             onOpenAccess = onOpenAccess,
             onOpenDeploy = onOpenDeploy,
             onInstall = { showInstall = true },
@@ -437,15 +434,13 @@ private fun ServerActionCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ServerListScreen(
-    serversStore: ServersStore,
+    loadedServers: List<ManagedServer>?,
     onOpenServer: (String) -> Unit,
     onAddServer: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) { serversStore.migrateLegacyServerIfNeeded() }
-    val loadedServers by serversStore.servers.collectAsStateWithLifecycle<List<ManagedServer>?>(null)
     val servers = loadedServers.orEmpty()
 
     var multiSelectMode by rememberSaveable { mutableStateOf(false) }

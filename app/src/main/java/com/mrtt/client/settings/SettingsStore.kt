@@ -671,7 +671,7 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[stringPreferencesKey("http_probe_url")] = url }
     }
 
-    val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: true }
+    val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: false }
 
     suspend fun saveHideProfileAddress(enabled: Boolean) {
         dataStore.edit { it[booleanPreferencesKey("hide_profile_address")] = enabled }

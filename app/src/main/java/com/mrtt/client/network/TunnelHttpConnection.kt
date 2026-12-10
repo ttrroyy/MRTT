@@ -25,7 +25,7 @@ internal class TunnelHttpConnection(url: URL, private val probe: Boolean = false
         socket = channel
         try {
             channel.connect(LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM))
-            channel.soTimeout = 48_000
+            channel.soTimeout = if (probe) 5_000 else 48_000
             val request = JSONObject().put("url", url.toExternalForm()).put("probe", probe).put("limit", limit)
                 .put("accept", getRequestProperty("Accept").orEmpty()).put("agent", getRequestProperty("User-Agent").orEmpty())
             channel.outputStream.write((request.toString() + "\n").toByteArray(Charsets.UTF_8))

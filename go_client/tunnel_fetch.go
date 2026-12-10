@@ -171,21 +171,33 @@ func serveTunnelFetch(ctx context.Context, client *http.Client, conn net.Conn) {
 	}
 	req.Header.Set("Accept", input.Accept)
 	req.Header.Set("User-Agent", input.Agent)
-	start := time.Now()
+	if input.Probe {
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok {
+			_ = enc.Encode(tunnelFetchHeader{Error: "HTTP probe requires the tunnel transport"})
+			return
+		}
+		result, err := measureHTTPProbe(req, transport)
+		if err != nil {
+			result.Error = "HTTP probe through MRTT failed"
+		}
+		_ = enc.Encode(result)
+		return
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		_ = enc.Encode(tunnelFetchHeader{Error: "HTTP request through MRTT failed"})
 		return
 	}
 	defer response.Body.Close()
-	header := tunnelFetchHeader{Code: response.StatusCode, Millis: max(1, time.Since(start).Milliseconds())}
+	header := tunnelFetchHeader{Code: response.StatusCode}
 	header.Headers = make(http.Header)
 	for _, name := range []string{"Location", "Profile-Title", "Content-Length"} {
 		if value := response.Header.Get(name); value != "" && len(value) < 4096 {
 			header.Headers.Set(name, value)
 		}
 	}
-	if input.Probe || response.StatusCode < 200 || response.StatusCode >= 300 {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_ = enc.Encode(header)
 		return
 	}

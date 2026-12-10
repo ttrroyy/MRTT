@@ -3,6 +3,8 @@ package com.mrtt.client.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -17,6 +19,12 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.zIndex
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -57,6 +65,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
     val subscriptions by store.subscriptions.collectAsStateWithLifecycle(emptyList())
     val refreshableSubscriptions = subscriptions.filter { it.url.isNotBlank() }
     val active by settings.currentProfileId.collectAsStateWithLifecycle("")
+    val hideAddress by settings.hideProfileAddress.collectAsStateWithLifecycle(true)
     val servers by remember(context) { ServersStore(context).servers }.collectAsStateWithLifecycle(emptyList())
     // Главный профиль — подключение с паролем владельца своего сервера.
     val ownerProfiles = remember(profiles, servers) {
@@ -316,7 +325,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                     }
                 }
                 items(entries, key = { "profile:${it.id}" }) { profile ->
-                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, pings[profile.id], profile.id in pinging, Modifier
+                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, hideAddress, pings[profile.id], profile.id in pinging, listFill, Modifier
                             .zIndex(if (draggedId == profile.id) 1f else 0f)
                             .graphicsLayer { translationY = if (draggedId == profile.id) dragDistance else 0f }
                             .background(listFill)
@@ -432,42 +441,108 @@ internal fun MrttProfiles(scanQr: () -> Unit,
 }
 
 @Composable
-private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, ping: Long?, pinging: Boolean, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
+private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, hideAddress: Boolean, ping: Long?, pinging: Boolean, fill: androidx.compose.ui.graphics.Color, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
     onShare: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-    var revealed by remember { mutableIntStateOf(0) }
     val colors = MaterialTheme.colorScheme
-    Row(modifier.fillMaxWidth().pointerInput(profile.id) {
-        var distance = 0f
-        detectHorizontalDragGestures(
-            onDragStart = { distance = 0f },
-            onHorizontalDrag = { _, amount -> distance += amount },
-            onDragEnd = {
-                if (distance > 38.dp.toPx()) revealed = if (revealed < 0) 0 else 1
-                if (distance < -38.dp.toPx()) revealed = if (revealed > 0) 0 else -1
-            },
-        )
-    }.clickable { if (revealed == 0) onSelect() else revealed = 0 }.padding(start = 18.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Icon(if (active) Icons.Filled.CheckCircle else Icons.Outlined.Circle,
-            contentDescription = if (active) "Активный профиль" else null,
-            tint = if (active) colors.primary else colors.onSurfaceVariant, modifier = Modifier.size(22.dp))
-        Column(Modifier.weight(1f).padding(start = 10.dp)) {
-            Text(profile.name, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(if (owner) "Главный профиль · ${profile.peer}" else profile.peer, style = MaterialTheme.typography.bodySmall,
-                color = if (owner) colors.primary else colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val shareWidth = with(density) { 96.dp.toPx() }
+    val deleteWidth = with(density) { 56.dp.toPx() }
+    val offset = remember(profile.id) { Animatable(0f) }
+    var dragOffset by remember(profile.id) { mutableStateOf<Float?>(null) }
+    var animation by remember(profile.id) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var openSide by remember(profile.id) { mutableIntStateOf(0) }
+
+    fun settle(side: Int) {
+        animation?.cancel()
+        openSide = side
+        val from = dragOffset ?: offset.value
+        val target = when (side) {
+            1 -> shareWidth
+            -1 -> -deleteWidth
+            else -> 0f
         }
-        if (!pinging && ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
-            color = if (ping < 0) colors.error else colors.onSurfaceVariant)
-        when {
-            revealed < 0 -> IconButton(onClick = { revealed = 0; onDelete() }) {
+        animation = scope.launch {
+            offset.snapTo(from)
+            dragOffset = null
+            offset.animateTo(target, spring(stiffness = 700f, dampingRatio = 1f))
+        }
+    }
+
+    val visibleOffset = dragOffset ?: offset.value
+    Box(modifier.fillMaxWidth().clipToBounds()) {
+        if (visibleOffset > 0) Row(
+            Modifier.align(androidx.compose.ui.AbsoluteAlignment.CenterLeft).width(96.dp)
+                .background(colors.surfaceContainerHigh, RoundedCornerShape(14.dp)),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(enabled = openSide == 1, onClick = { settle(0); onShare() }) {
+                Icon(Icons.Filled.Share, "Поделиться профилем")
+            }
+            IconButton(enabled = openSide == 1, onClick = { settle(0); onEdit() }) {
+                Icon(Icons.Filled.Edit, "Изменить профиль")
+            }
+        }
+        if (visibleOffset < 0) Box(
+            Modifier.align(androidx.compose.ui.AbsoluteAlignment.CenterRight).width(56.dp)
+                .background(colors.surfaceContainerHigh, RoundedCornerShape(14.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            IconButton(enabled = openSide == -1, onClick = { settle(0); onDelete() }) {
                 Icon(Icons.Filled.DeleteOutline, "Удалить профиль")
             }
-            revealed > 0 -> {
-                IconButton(onClick = { revealed = 0; onShare() }) { Icon(Icons.Filled.Share, "Поделиться профилем") }
-                IconButton(onClick = { revealed = 0; onEdit() }) { Icon(Icons.Filled.Edit, "Изменить профиль") }
+        }
+        Row(Modifier.fillMaxWidth().absoluteOffset { IntOffset((dragOffset ?: offset.value).roundToInt(), 0) }
+            .background(fill)
+            .pointerInput(profile.id, shareWidth, deleteWidth) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        animation?.cancel()
+                        dragOffset = dragOffset ?: offset.value
+                    },
+                    onHorizontalDrag = { change, amount ->
+                        change.consume()
+                        dragOffset = ((dragOffset ?: offset.value) + amount).coerceIn(-deleteWidth, shareWidth)
+                    },
+                    onDragEnd = {
+                        val value = dragOffset ?: offset.value
+                        settle(when {
+                            value >= shareWidth / 2f -> 1
+                            value <= -deleteWidth / 2f -> -1
+                            else -> 0
+                        })
+                    },
+                    onDragCancel = { settle(openSide) },
+                )
             }
-            else -> IconButton(enabled = !pinging, onClick = onPing) {
+            .clickable {
+                if (openSide == 0) onSelect() else settle(0)
+            }
+            .padding(start = 18.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(if (active) Icons.Filled.CheckCircle else Icons.Outlined.Circle,
+                contentDescription = if (active) "Активный профиль" else null,
+                tint = if (active) colors.primary else colors.onSurfaceVariant, modifier = Modifier.size(22.dp))
+            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                Text(profile.name, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row {
+                    if (owner) Text("Главный профиль · ", style = MaterialTheme.typography.bodySmall, color = colors.primary)
+                    Text(
+                        if (hideAddress && android.os.Build.VERSION.SDK_INT < 31) "••••••••" else profile.peer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = if (hideAddress) Modifier.blur(7.dp).clearAndSetSemantics {} else Modifier,
+                        color = if (owner) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!pinging && ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
+                color = if (ping < 0) colors.error else colors.onSurfaceVariant)
+            IconButton(enabled = !pinging && openSide == 0, onClick = onPing) {
                 if (pinging) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Filled.Bolt, "Проверить пинг профиля")
             }

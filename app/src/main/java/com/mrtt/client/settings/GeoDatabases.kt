@@ -150,10 +150,10 @@ internal class GeoDatabases(context: Context) {
         }
     }
 
-    fun suggestions(prefix: String, limit: Int = 6): List<String> = sources().asSequence().filter(::installed)
+    fun suggestions(prefix: String): List<String> = sources().asSequence().filter(::installed)
         .flatMap { source ->
             tags(source).asSequence().mapMany(source)
-        }.filter { it.startsWith(prefix, ignoreCase = true) }.distinct().take(limit).toList()
+        }.filter { it.startsWith(prefix, ignoreCase = true) }.distinct().sorted().toList()
 
     private fun Sequence<String>.mapMany(source: GeoSource) = flatMap { tag ->
         sequenceOf("${source.kind.prefix}:$tag", "${source.kind.prefix}:${source.id}:$tag")

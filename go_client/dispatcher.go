@@ -93,28 +93,30 @@ type packetDevice interface {
 }
 
 type Dispatcher struct {
-	localConn     net.PacketConn
-	httpProxy     atomic.Pointer[tunnelFetchProxy]
-	started       time.Time
-	tunFile       packetDevice // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
-	ready         chan struct{}
-	clientAddr    atomic.Pointer[net.Addr]
-	pinner        flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
-	mu            sync.Mutex
-	workers       []*WorkerSlot
-	rrIndex       int
-	rrCount       int   // сколько пакетов отправлено в текущий worker в рамках текущего chunk'а
-	lastPktTime   int64 // монотонное время последнего пакета, мс
-	chunkStartTs  int64 // монотонное время начала текущего chunk'а, мс
-	ReturnCh      chan []byte
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	stats         *Stats
-	firstPktUp    uint32
-	firstPktDown  uint32
-	firstReadErr  uint32
-	firstWriteErr uint32
+	localConn        net.PacketConn
+	httpProxy        atomic.Pointer[tunnelFetchProxy]
+	started          time.Time
+	tunFile          packetDevice // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
+	ready            chan struct{}
+	firstWorkerReady chan struct{}
+	firstWorkerAt    time.Time
+	clientAddr       atomic.Pointer[net.Addr]
+	pinner           flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
+	mu               sync.Mutex
+	workers          []*WorkerSlot
+	rrIndex          int
+	rrCount          int   // сколько пакетов отправлено в текущий worker в рамках текущего chunk'а
+	lastPktTime      int64 // монотонное время последнего пакета, мс
+	chunkStartTs     int64 // монотонное время начала текущего chunk'а, мс
+	ReturnCh         chan []byte
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	stats            *Stats
+	firstPktUp       uint32
+	firstPktDown     uint32
+	firstReadErr     uint32
+	firstWriteErr    uint32
 
 	// Диагностика TUN-пути (rawtun): сколько пакетов реально прочитано из TUN,
 	// сколько ушло в воркеры (SendCh/PrioCh) и сколько молча дропнуто из-за
@@ -132,13 +134,14 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 	ready := make(chan struct{})
 	close(ready) // localConn уже доступен — читаем/пишем сразу, как и раньше
 	d := &Dispatcher{
-		localConn: localConn,
-		ready:     ready,
-		ReturnCh:  make(chan []byte, returnChBuf),
-		ctx:       dctx,
-		cancel:    dcancel,
-		stats:     stats,
-		started:   time.Now(),
+		localConn:        localConn,
+		ready:            ready,
+		firstWorkerReady: make(chan struct{}),
+		ReturnCh:         make(chan []byte, returnChBuf),
+		ctx:              dctx,
+		cancel:           dcancel,
+		stats:            stats,
+		started:          time.Now(),
 	}
 
 	d.wg.Add(2)
@@ -155,11 +158,12 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 	dctx, dcancel := context.WithCancel(ctx)
 	d := &Dispatcher{
-		ready:    make(chan struct{}),
-		ReturnCh: make(chan []byte, returnChBuf),
-		ctx:      dctx,
-		cancel:   dcancel,
-		stats:    stats,
+		ready:            make(chan struct{}),
+		firstWorkerReady: make(chan struct{}),
+		ReturnCh:         make(chan []byte, returnChBuf),
+		ctx:              dctx,
+		cancel:           dcancel,
+		stats:            stats,
 	}
 
 	d.wg.Add(2)
@@ -205,6 +209,10 @@ func (d *Dispatcher) Register(w *WorkerSlot) {
 	d.mu.Lock()
 	d.workers = append(d.workers, w)
 	count := len(d.workers)
+	if d.firstWorkerReady != nil && d.firstWorkerAt.IsZero() {
+		d.firstWorkerAt = time.Now()
+		close(d.firstWorkerReady)
+	}
 	d.mu.Unlock()
 	log.Printf("[ДИСП] Воркер #%d зарегистрирован (всего: %d)", w.ID, count)
 }

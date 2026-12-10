@@ -4,12 +4,15 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -30,11 +33,52 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+internal class TransportDetails {
+    var bindingResult by mutableStateOf<Result<ProfileTurnBindings?>?>(null)
+    var hasMdtt by mutableStateOf(false)
+    var maxGroup by mutableStateOf<String?>(null)
+    var vkSignedIn by mutableStateOf(false)
+    var vkId by mutableStateOf<String?>(null)
+    var loaded by mutableStateOf(false)
+    var revision by mutableIntStateOf(0)
+}
+
 @Composable
-internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScreenState) {
+internal fun rememberTransportDetails(profileId: String, endpoint: String): TransportDetails {
+    val context = LocalContext.current
+    val details = remember(profileId, endpoint) { TransportDetails() }
+    LaunchedEffect(details, details.revision) {
+        val profiles = ProfilesStore(context)
+        val (maxGroup, signedIn, vkId) = withContext(Dispatchers.IO) {
+            val maxGroup = runCatching { PersonalMax(context).group() }.getOrNull()
+            Triple(maxGroup, VkAuthWebViewManager.hasVkSessionCookie(), VkAuthWebViewManager.accountId())
+        }
+        details.maxGroup = maxGroup
+        details.vkSignedIn = signedIn
+        details.vkId = vkId
+        profiles.transportBindingChanges(profileId).collectLatest {
+            val (bindings, hasMdtt) = withContext(Dispatchers.IO) {
+                val options = runCatching { TurnBindings(context).storedOptions(profileId, endpoint) }
+                val available = runCatching {
+                    org.json.JSONObject(profiles.getProfileOnce(profileId)?.serverAccess.orEmpty())
+                        .optString("dk").isNotBlank()
+                }.getOrDefault(false)
+                options to available
+            }
+            details.bindingResult = bindings
+            details.hasMdtt = hasMdtt
+            details.loaded = true
+        }
+    }
+    return details
+}
+
+@Composable
+internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScreenState, details: TransportDetails, vkTeamsCreds: Boolean) {
     val context = LocalContext.current
     val profiles = remember(context) { ProfilesStore(context) }
     val scope = rememberCoroutineScope()
@@ -44,12 +88,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     val reconnecting by TunnelManager.isReconnecting.collectAsStateWithLifecycle()
     val enabled = !running && !starting && !reconnecting
     val ready = profileId.isNotBlank() && endpoint.isNotBlank()
-    var revision by remember { mutableIntStateOf(0) }
-    val bindingResult by key(profileId, endpoint) {
-        produceState<Result<ProfileTurnBindings?>?>(null, revision) {
-            value = withContext(Dispatchers.IO) { runCatching { TurnBindings(context).storedOptions(profileId, endpoint) } }
-        }
-    }
+    val bindingResult = details.bindingResult
     val bindings = bindingResult?.getOrNull()
     val provider = state.preferredProvider ?: bindings?.selected ?: "vk"
     val serverSelected = bindings?.serverSelected == true
@@ -58,28 +97,15 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     var message by remember { mutableStateOf("") }
     var loginBusy by remember { mutableStateOf(false) }
     var checking by remember(profileId, endpoint) { mutableStateOf(false) }
-    var vkSignedIn by remember { mutableStateOf(false) }
-    var vkId by remember { mutableStateOf<String?>(null) }
+    var vkSignedIn by details::vkSignedIn
+    var vkId by details::vkId
     var showMaxAuth by remember { mutableStateOf(false) }
-    // VK Teams (основной способ) работает без ссылок и входа в VK.
-    val vkTeamsCreds by store.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
     val teams = provider == "vk" && !serverSelected && vkTeamsCreds
-    // Серверная привязка идёт только через MDTT: без него в ссылке конфига она недоступна.
-    val hasMdtt by produceState(false, profileId) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { org.json.JSONObject(profiles.getProfileOnce(profileId)?.serverAccess.orEmpty()).optString("dk").isNotBlank() }
-                .getOrDefault(false)
-        }
-    }
-    val maxGroup by produceState<String?>(null, revision) {
-        value = withContext(Dispatchers.IO) { runCatching { PersonalMax(context).group() }.getOrNull() }
-    }
-    LaunchedEffect(Unit) {
-        val (signedIn, id) = withContext(Dispatchers.IO) {
-            VkAuthWebViewManager.hasVkSessionCookie() to VkAuthWebViewManager.accountId()
-        }
-        vkSignedIn = signedIn
-        vkId = id
+    val hasMdtt = details.hasMdtt
+    val maxGroup = details.maxGroup
+    if (!details.loaded) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
     }
 
     Column(
@@ -119,7 +145,6 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                         }
                         if (changed) {
                             message = ""
-                            revision++
                         } else message = "Сервер конфига не ответил. Проверьте подключение к интернету и что MRTT на сервере обновлён."
                     }
                 },
@@ -222,7 +247,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     }
 
     if (showMaxAuth) {
-        MaxOwnerDialog(onSaved = { revision++ }, onClose = { showMaxAuth = false })
+        MaxOwnerDialog(onSaved = { details.revision++ }, onClose = { showMaxAuth = false })
     }
 
 }
@@ -413,7 +438,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     val wifi by store.stopOnWifi.collectAsStateWithLifecycle(initialValue = false)
     val logs by store.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
     val switchLogs by store.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
-    val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
+    val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = false)
     val probeUrl by store.httpProbeUrl.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_HTTP_PROBE)
     var showGeo by remember { mutableStateOf(false) }
     var editProbe by remember { mutableStateOf(false) }
@@ -436,14 +461,13 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             MrttToggle("Подробные логи", logs) { scope.launch { store.saveDetailedLogs(it) } }
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
-            TextButton(onClick = { showGeo = true }) { Text("Базы GeoIP и GeoSite") }
-            TextButton(onClick = { editProbe = true }) { Text("Адрес HTTP-пинга") }
+            SettingsAction("Базы GeoIP и GeoSite") { showGeo = true }
+            SettingsAction("Адрес HTTP-пинга", probeUrl) { editProbe = true }
             MrttChoice("Интерфейс", role, listOf("admin" to "Владелец", "user" to "Участник")) {
                 scope.launch { store.saveInterfaceRole(it) }
             }
             HorizontalDivider()
-            TextButton(onClick = { openMRTTPage(context, "https://github.com/ttrroyy/MRTT/releases") }) { Text("Обновления MRTT") }
-            TextButton(onClick = { openMRTTPage(context, "https://github.com/ttrroyy/MRTT") }) { Text("Проект на GitHub") }
+            SettingsAction("Проект на GitHub") { openMRTTPage(context, "https://github.com/ttrroyy/MRTT") }
         }
     }, confirmButton = {})
     if (showGeo) GeoDatabaseDialog(onClose = { showGeo = false })
@@ -462,6 +486,26 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             dismissButton = { TextButton(onClick = { address = SettingsStore.DEFAULT_HTTP_PROBE }) { Text("По умолчанию") } })
     }
 
+}
+
+@Composable
+private fun SettingsAction(label: String, value: String? = null, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            if (value != null) Text(
+                value, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable
