@@ -29,7 +29,26 @@ object PingHelper {
     suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile, provider: String? = null): Long =
         pingSlots.withPermit { runPing(context, profile, provider) }
 
-    private suspend fun runPing(context: android.content.Context, profile: ConnectionProfile, provider: String?): Long = withContext(Dispatchers.IO) {
+    suspend fun measureHttpPing(context: android.content.Context, profile: ConnectionProfile): Long =
+        pingSlots.withPermit {
+            val store = SettingsStore(context)
+            val url = store.httpProbeUrl.first()
+            if (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
+                val current = store.savedConnection()
+                if (TunnelManager.running.value && TunnelManager.connectedProfileId() == profile.id) {
+                    return@withPermit TunnelHttpConnection.measure(url)
+                }
+                if (!TunnelManager.running.value) return@withPermit -1L
+                // RAW replies are distributed between workers registered to the same IP.
+                if (PeerAddress.host(current.peer).equals(PeerAddress.host(profile.peer), ignoreCase = true)) {
+                    return@withPermit -1L
+                }
+            }
+            runPing(context, profile, null, url)
+        }
+
+    private suspend fun runPing(context: android.content.Context, profile: ConnectionProfile, provider: String?,
+        httpUrl: String? = null): Long = withContext(Dispatchers.IO) {
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         var process: Process? = null
         var credsFile: java.io.File? = null
@@ -54,7 +73,6 @@ object PingHelper {
             val goDnsArg = profile.goDns?.let(SettingsStore::profileGoDnsArg) ?: store.globalGoDnsArg()
             val cmd = mutableListOf(
                 binaryPath,
-                "-ping-only",
                 "-mode", "rawtun",
                 "-native-srtp", store.nativeSrtpMode.first(),
                 "-obfs", SettingsStore.normalizeObfsMode(store.obfsMode.first()),
@@ -63,6 +81,12 @@ object PingHelper {
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            if (httpUrl == null) cmd += "-ping-only"
+            else {
+                val androidId = android.provider.Settings.Secure.getString(
+                    context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: return@withContext -1L
+                cmd += listOf("-http-probe", httpUrl, "-device-id", androidId, "-listen", "127.0.0.1:0")
+            }
             if (binding == null) {
                 store.turnHosts.first().trim().takeIf(String::isNotEmpty)?.let { cmd += listOf("-turn", it) }
             }

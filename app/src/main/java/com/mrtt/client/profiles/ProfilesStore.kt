@@ -378,7 +378,7 @@ class ProfilesStore(context: Context) {
 
     /**
      * Тихое автообновление: только «устаревшие» по интервалу, либо все при [SettingsStore.SUB_AUTO_REFRESH_EVERY_OPEN].
-     * Не трогает свежие подписки. Вызывать когда туннель не запущен.
+     * Не трогает свежие подписки. При активном соединении запросы идут через MRTT.
      */
     suspend fun autoRefreshSubscriptionsIfDue(intervalHours: Int): SubscriptionAutoRefreshResult =
         withContext(Dispatchers.IO) {

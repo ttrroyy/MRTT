@@ -171,6 +171,8 @@ func main() {
 	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
 	numW := flag.Int("n", 9, "количество воркеров")
+	httpSocket := flag.String("http-socket", "", "закрытый служебный сокет HTTP поверх RAW")
+	httpProbe := flag.String("http-probe", "", "запрос HTTP через временное MRTT-подключение")
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
 
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
@@ -201,6 +203,9 @@ func main() {
 	diagTrigger := flag.String("diag-trigger", "", "файл-триггер: появился — запустить проверку (для приложения)")
 
 	flag.Parse()
+	if *httpProbe != "" {
+		*numW = 1
+	}
 	if *cascadeTun != "" {
 		if err := runCascade(ctx, *cascadeTun, *cascadeHook, *peerAddr, *deviceID, *cascadePasswordFile, *obfsMode); err != nil {
 			log.Fatal(err)
@@ -491,6 +496,13 @@ func main() {
 				}
 				fmt.Println("╚══════════════════════════════════════╝")
 
+				if *httpProbe != "" {
+					defer cancel()
+					if err := runHTTPProbe(ctx, disp, ip, dnsCSV, mtuStr, *httpProbe); err != nil {
+						fmt.Printf("PING_ERROR|%v\n", err)
+					}
+					return
+				}
 				if *tunFdSock == "" {
 					log.Println("[RAW] Ошибка: -tun-fd-sock не указан")
 					return
@@ -516,6 +528,11 @@ func main() {
 				}
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
 				disp.AttachTUN(tunFile)
+				if *httpSocket != "" {
+					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {
+						log.Printf("[HTTP] %v", err)
+					}
+				}
 				log.Println("[RAW] TUN подключён, трафик пошёл")
 				return
 			}

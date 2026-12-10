@@ -419,6 +419,7 @@ fun ExceptionsTab() {
                                 .fillMaxWidth()
                                 .padding(horizontal = 14.dp, vertical = 4.dp)
                         )
+                        GeoRuleSuggestions(newRule) { newRule = it; addBypassRule() }
 
                         bypassHint?.let {
                             Text(

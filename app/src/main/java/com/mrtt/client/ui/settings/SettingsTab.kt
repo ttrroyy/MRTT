@@ -414,6 +414,9 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     val logs by store.detailedLogs.collectAsStateWithLifecycle(initialValue = false)
     val switchLogs by store.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
     val hideAddress by store.hideProfileAddress.collectAsStateWithLifecycle(initialValue = true)
+    val probeUrl by store.httpProbeUrl.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_HTTP_PROBE)
+    var showGeo by remember { mutableStateOf(false) }
+    var editProbe by remember { mutableStateOf(false) }
     val palette by store.themePalette.collectAsStateWithLifecycle(initialValue = "mrtt")
     val dynamic by store.isDynamicColor.collectAsStateWithLifecycle(initialValue = false)
     val role by store.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
@@ -433,6 +436,8 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             MrttToggle("Подробные логи", logs) { scope.launch { store.saveDetailedLogs(it) } }
             MrttToggle("Открывать логи при подключении", switchLogs) { scope.launch { store.saveAutoSwitchToLogs(it) } }
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
+            TextButton(onClick = { showGeo = true }) { Text("Базы GeoIP и GeoSite") }
+            TextButton(onClick = { editProbe = true }) { Text("Адрес HTTP-пинга") }
             MrttChoice("Интерфейс", role, listOf("admin" to "Владелец", "user" to "Участник")) {
                 scope.launch { store.saveInterfaceRole(it) }
             }
@@ -441,6 +446,22 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             TextButton(onClick = { openMRTTPage(context, "https://github.com/ttrroyy/MRTT") }) { Text("Проект на GitHub") }
         }
     }, confirmButton = {})
+    if (showGeo) GeoDatabaseDialog(onClose = { showGeo = false })
+    if (editProbe) {
+        var address by remember { mutableStateOf(probeUrl) }
+        val url = address.trim()
+        val valid = runCatching {
+            val uri = java.net.URI(url)
+            uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() && uri.userInfo == null
+        }.getOrDefault(false)
+        MrttDialog(onDismissRequest = { editProbe = false }, title = { Text("Адрес HTTP-пинга") },
+            text = { OutlinedTextField(address, { address = it.take(2048) }, Modifier.fillMaxWidth(), singleLine = true) },
+            confirmButton = { Button(enabled = valid, onClick = {
+                scope.launch { store.saveHttpProbeUrl(url); editProbe = false }
+            }) { Text("Сохранить") } },
+            dismissButton = { TextButton(onClick = { address = SettingsStore.DEFAULT_HTTP_PROBE }) { Text("По умолчанию") } })
+    }
+
 }
 
 @Composable

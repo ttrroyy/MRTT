@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     companion object {
+        const val DEFAULT_HTTP_PROBE = "https://www.google.com/generate_204"
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 10
         const val MAX_VK_HASHES = 10
@@ -665,6 +666,11 @@ class SettingsStore(context: Context) {
     val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
     /** Схема этапов подключения на вкладке «Логи». По умолчанию включена. */
     val connectionPipelineEnabled: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
+    val httpProbeUrl: Flow<String> = dataStore.data.map { it[stringPreferencesKey("http_probe_url")] ?: DEFAULT_HTTP_PROBE }
+    suspend fun saveHttpProbeUrl(url: String) {
+        dataStore.edit { it[stringPreferencesKey("http_probe_url")] = url }
+    }
+
     val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: true }
 
     suspend fun saveHideProfileAddress(enabled: Boolean) {

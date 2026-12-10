@@ -86,9 +86,17 @@ type WorkerSlot struct {
 	PrioCh chan []byte
 }
 
+type packetDevice interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	Close() error
+}
+
 type Dispatcher struct {
 	localConn     net.PacketConn
-	tunFile       *os.File // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
+	httpProxy     atomic.Pointer[tunnelFetchProxy]
+	started       time.Time
+	tunFile       packetDevice // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
 	ready         chan struct{}
 	clientAddr    atomic.Pointer[net.Addr]
 	pinner        flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
@@ -130,6 +138,7 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 		ctx:       dctx,
 		cancel:    dcancel,
 		stats:     stats,
+		started:   time.Now(),
 	}
 
 	d.wg.Add(2)
@@ -161,7 +170,7 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 
 // AttachTUN подключает полученный от Android TUN-fd к уже запущенному
 // диспетчеру и снимает блокировку с readLoop/writeLoop.
-func (d *Dispatcher) AttachTUN(f *os.File) {
+func (d *Dispatcher) AttachTUN(f packetDevice) {
 	d.mu.Lock()
 	if d.ctx.Err() != nil {
 		d.mu.Unlock()
@@ -181,7 +190,9 @@ func (d *Dispatcher) Shutdown() {
 	tunFile := d.tunFile
 	d.mu.Unlock()
 	if tunFile != nil {
-		_ = tunFile.SetReadDeadline(time.Now())
+		if file, ok := tunFile.(*os.File); ok {
+			_ = file.SetReadDeadline(time.Now())
+		}
 		_ = tunFile.Close()
 	}
 	if d.localConn != nil {
@@ -231,7 +242,6 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 //   - ACK не застревают за большими chunk'ами данных на медленном relay
 //   - Нет блокировки, нет буферизации сверх необходимого
 func (d *Dispatcher) readLoop() {
-	started := time.Now()
 	defer d.wg.Done()
 
 	select {
@@ -240,7 +250,7 @@ func (d *Dispatcher) readLoop() {
 	case <-d.ready:
 	}
 	if d.tunFile != nil {
-		rawDiagf("readLoop: разблокирован, начинаю читать из tunFile (fd=%v)", d.tunFile.Fd())
+		rawDiagf("readLoop: разблокирован, начинаю читать из TUN")
 	}
 
 	buf := make([]byte, readBufSize)
@@ -293,135 +303,140 @@ func (d *Dispatcher) readLoop() {
 			}
 		}
 
-		pkt := getPktBuf(n)
-		copy(pkt, buf[:n])
-		pktSize := n
+		d.dispatchPacket(buf[:n])
+	}
+}
 
-		d.mu.Lock()
-		nw := len(d.workers)
-		if nw == 0 {
+func (d *Dispatcher) dispatchPacket(buf []byte) {
+	n := len(buf)
+	pkt := getPktBuf(n)
+	copy(pkt, buf[:n])
+	pktSize := n
+
+	d.mu.Lock()
+	nw := len(d.workers)
+	if nw == 0 {
+		d.mu.Unlock()
+		putPktBuf(pkt)
+		return
+	}
+
+	now := time.Since(d.started).Milliseconds() + 1
+	lastTime := d.lastPktTime
+	d.lastPktTime = now
+	if lastTime > 0 && now-lastTime > 10 {
+		// Была пауза >10мс — предыдущий chunk уже не даёт выгоды от
+		// affinity, начинаем новый со следующего worker'а.
+		d.rrIndex = (d.rrIndex + 1) % nw
+		d.rrCount = 0
+		d.chunkStartTs = now
+	}
+
+	// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
+	// чтобы пакеты одного потока не перемешивались между relay.
+	dispatch := udpUndecided
+	if d.tunFile != nil {
+		dispatch = d.pinner.send(d.workers, pkt, now)
+		if dispatch == udpPinned {
+			atomic.AddUint64(&d.tunSentCount, 1)
 			d.mu.Unlock()
-			putPktBuf(pkt)
-			continue
+			return
 		}
+	}
 
-		now := time.Since(started).Milliseconds() + 1
-		lastTime := d.lastPktTime
-		d.lastPktTime = now
-		if lastTime > 0 && now-lastTime > 10 {
-			// Была пауза >10мс — предыдущий chunk уже не даёт выгоды от
-			// affinity, начинаем новый со следующего worker'а.
-			d.rrIndex = (d.rrIndex + 1) % nw
-			d.rrCount = 0
-			d.chunkStartTs = now
-		}
-
-		// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
-		// чтобы пакеты одного потока не перемешивались между relay.
-		dispatch := udpUndecided
-		if d.tunFile != nil {
-			dispatch = d.pinner.send(d.workers, pkt, now)
-			if dispatch == udpPinned {
-				atomic.AddUint64(&d.tunSentCount, 1)
-				d.mu.Unlock()
-				continue
-			}
-		}
-
-		// Маленькие пакеты (вероятно ACK) — отдельный приоритетный канал с
-		// фолбэком на любой другой worker, чтобы не застревать за большим
-		// chunk'ом данных на текущем relay.
-		if pktSize <= prioThreshold && dispatch != udpBulk {
-			idx := d.rrIndex % nw
-			sentPrio := false
-			select {
-			case d.workers[idx].PrioCh <- pkt:
-				sentPrio = true
-			default:
-				for i := 1; i < nw; i++ {
-					alt := (idx + i) % nw
-					select {
-					case d.workers[alt].PrioCh <- pkt:
-						sentPrio = true
-					default:
-					}
-					if sentPrio {
-						break
-					}
-				}
-			}
-			if sentPrio {
-				if d.tunFile != nil {
-					atomic.AddUint64(&d.tunSentCount, 1)
-				}
-				d.mu.Unlock()
-				continue
-			}
-			// Все приоритетные каналы заняты — падаем в обычную очередь ниже.
-		}
-
-		chunk := chunkSizeFor(pktSize)
-
-		if d.chunkStartTs == 0 {
-			d.chunkStartTs = now
-		} else if now-d.chunkStartTs >= maxDwellMS {
-			// Текущий relay слишком долго держит chunk — переключаемся,
-			// не дожидаясь конца chunk'а по счётчику.
-			d.rrIndex = (d.rrIndex + 1) % nw
-			d.rrCount = 0
-			d.chunkStartTs = now
-		}
-
-		sent := false
+	// Маленькие пакеты (вероятно ACK) — отдельный приоритетный канал с
+	// фолбэком на любой другой worker, чтобы не застревать за большим
+	// chunk'ом данных на текущем relay.
+	if pktSize <= prioThreshold && dispatch != udpBulk {
 		idx := d.rrIndex % nw
-
-		// Пробуем текущий worker (chunk affinity)
-		w := d.workers[idx]
+		sentPrio := false
 		select {
-		case w.SendCh <- pkt:
-			sent = true
-			d.rrCount++
-			if d.rrCount >= chunk {
-				d.rrIndex = (idx + 1) % nw
-				d.rrCount = 0
-				d.chunkStartTs = now
-			}
+		case d.workers[idx].PrioCh <- pkt:
+			sentPrio = true
 		default:
-			// Текущий worker перегружен — ищем свободный, начинаем новый chunk
 			for i := 1; i < nw; i++ {
-				altIdx := (idx + i) % nw
+				alt := (idx + i) % nw
 				select {
-				case d.workers[altIdx].SendCh <- pkt:
-					sent = true
-					d.rrIndex = altIdx
-					d.rrCount = 1 // первый пакет нового chunk'а уже отправлен
-					d.chunkStartTs = now
+				case d.workers[alt].PrioCh <- pkt:
+					sentPrio = true
 				default:
 				}
-				if sent {
+				if sentPrio {
 					break
 				}
 			}
 		}
-
-		if sent {
+		if sentPrio {
 			if d.tunFile != nil {
 				atomic.AddUint64(&d.tunSentCount, 1)
 			}
-		} else {
-			// Все workers перегружены — сдвигаем указатель, пакет дропается
+			d.mu.Unlock()
+			return
+		}
+		// Все приоритетные каналы заняты — падаем в обычную очередь ниже.
+	}
+
+	chunk := chunkSizeFor(pktSize)
+
+	if d.chunkStartTs == 0 {
+		d.chunkStartTs = now
+	} else if now-d.chunkStartTs >= maxDwellMS {
+		// Текущий relay слишком долго держит chunk — переключаемся,
+		// не дожидаясь конца chunk'а по счётчику.
+		d.rrIndex = (d.rrIndex + 1) % nw
+		d.rrCount = 0
+		d.chunkStartTs = now
+	}
+
+	sent := false
+	idx := d.rrIndex % nw
+
+	// Пробуем текущий worker (chunk affinity)
+	w := d.workers[idx]
+	select {
+	case w.SendCh <- pkt:
+		sent = true
+		d.rrCount++
+		if d.rrCount >= chunk {
 			d.rrIndex = (idx + 1) % nw
 			d.rrCount = 0
-			putPktBuf(pkt)
-			if d.tunFile != nil {
-				c := atomic.AddUint64(&d.tunDroppedCount, 1)
-				if c == 1 || c%50 == 0 {
-					rawDiagf("readLoop: пакет из TUN ДРОПНУТ — все воркеры перегружены (дропнуто всего=%d)", c)
-				}
+			d.chunkStartTs = now
+		}
+	default:
+		// Текущий worker перегружен — ищем свободный, начинаем новый chunk
+		for i := 1; i < nw; i++ {
+			altIdx := (idx + i) % nw
+			select {
+			case d.workers[altIdx].SendCh <- pkt:
+				sent = true
+				d.rrIndex = altIdx
+				d.rrCount = 1 // первый пакет нового chunk'а уже отправлен
+				d.chunkStartTs = now
+			default:
+			}
+			if sent {
+				break
 			}
 		}
-		d.mu.Unlock()
 	}
+
+	if sent {
+		if d.tunFile != nil {
+			atomic.AddUint64(&d.tunSentCount, 1)
+		}
+	} else {
+		// Все workers перегружены — сдвигаем указатель, пакет дропается
+		d.rrIndex = (idx + 1) % nw
+		d.rrCount = 0
+		putPktBuf(pkt)
+		if d.tunFile != nil {
+			c := atomic.AddUint64(&d.tunDroppedCount, 1)
+			if c == 1 || c%50 == 0 {
+				rawDiagf("readLoop: пакет из TUN ДРОПНУТ — все воркеры перегружены (дропнуто всего=%d)", c)
+			}
+		}
+	}
+	d.mu.Unlock()
 }
 
 func (d *Dispatcher) writeLoop() {
@@ -438,6 +453,11 @@ func (d *Dispatcher) writeLoop() {
 		case <-d.ctx.Done():
 			return
 		case pkt := <-d.ReturnCh:
+			if proxy := d.httpProxy.Load(); proxy != nil && proxy.receive(pkt) {
+				d.stats.TotalBytesDown.Add(int64(len(pkt)))
+				putPktBuf(pkt)
+				continue
+			}
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
 					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))

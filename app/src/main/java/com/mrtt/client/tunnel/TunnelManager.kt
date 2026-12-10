@@ -78,6 +78,10 @@ object TunnelManager {
     // Имя unix-сокета (без "@") для передачи TUN fd в go_client в режиме rawtun.
     // Генерируется заново на каждый запуск в start(), читается в startLogReader().
     @Volatile
+    internal var serviceHttpSocket: String? = null
+        private set
+
+    @Volatile
     private var rawTunSockName: String = ""
     private var lastContext: java.lang.ref.WeakReference<Context>? = null
     private var forceRegenerateUA = false // принудительная перегенерация UA при ошибках
@@ -545,6 +549,9 @@ object TunnelManager {
                         rawTunSockName = TunFdBridge.newSocketName()
                         cmd.add("-tun-fd-sock")
                         cmd.add(TunFdBridge.goSockPath(rawTunSockName))
+                        val httpSocket = java.io.File(appContext.cacheDir, "${rawTunSockName.takeLast(16)}.http")
+                        serviceHttpSocket = httpSocket.absolutePath
+                        cmd.addAll(listOf("-http-socket", httpSocket.absolutePath))
                         updateLog("conn_mode", "[СЕТЬ] Режим: VPN", 1, false)
                     }
                     mode == SettingsStore.CONNECTION_MODE_VPN -> {
@@ -1644,6 +1651,9 @@ object TunnelManager {
     }
 
     private fun stopGoProcessGracefully() {
+        val httpSocket = serviceHttpSocket
+        serviceHttpSocket = null
+        if (httpSocket != null) java.io.File(httpSocket).delete()
         val proc = synchronized(goStdinLock) {
             val current = process ?: return
             process = null
@@ -1787,6 +1797,8 @@ object TunnelManager {
     }
 
     /** Режим работающего туннеля (vpn / rawtun / socks) или null, если туннеля нет. */
+    fun connectedProfileId(): String? = currentParams?.profileId
+
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 

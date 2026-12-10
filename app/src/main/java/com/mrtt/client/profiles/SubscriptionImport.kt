@@ -31,7 +31,7 @@ object SubscriptionImport {
     private const val MAX_REDIRECTS = 5
 
     suspend fun fetch(url: String): Result<ParsedRemoteSubscription> =
-        fetch(url) { it.openConnection() as HttpURLConnection }
+        fetch(url, TunnelHttpConnection.route())
 
     internal suspend fun fetch(
         url: String,

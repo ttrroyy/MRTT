@@ -358,11 +358,14 @@ fun MainScreen(
         selectedTab = 2
     }
 
-    // Тихое автообновление подписок при открытии (не во время туннеля).
+    LaunchedEffect(context) {
+        GeoDatabases(context).installMissingDefaults()
+    }
+
+    // Автообновление использует текущий сетевой путь MRTT.
     LaunchedEffect(Unit) {
         val intervalHours = settingsStore.subscriptionAutoRefreshHours.first()
         if (intervalHours == SettingsStore.SUB_AUTO_REFRESH_NEVER) return@LaunchedEffect
-        if (TunnelManager.running.value) return@LaunchedEffect
 
         val profilesStore = ProfilesStore(context)
         val result = runCatching {

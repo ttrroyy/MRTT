@@ -68,7 +68,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
     val scope = rememberCoroutineScope()
     val snack = remember { SnackbarHostState() }
     val pings = remember { mutableStateMapOf<String, Long>() }
-    var pinging by remember { mutableStateOf(false) }
+    val pinging = remember { mutableStateMapOf<String, Boolean>() }
     var adding by rememberSaveable { mutableStateOf(false) }
     var addMenu by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
@@ -90,12 +90,17 @@ internal fun MrttProfiles(scanQr: () -> Unit,
     val byGroup = profiles.groupBy { it.groupId }
 
     fun pingProfiles(entries: List<ConnectionProfile>) {
-        if (pinging) return
-        pinging = true
+        val batch = entries.filter { it.id !in pinging }
+        batch.forEach { pinging[it.id] = true }
         scope.launch {
             try {
-                for (profile in entries) pings[profile.id] = PingHelper.measurePing(context, profile)
-            } finally { pinging = false }
+                for (profile in batch) {
+                    pings[profile.id] = PingHelper.measureHttpPing(context, profile)
+                    pinging.remove(profile.id)
+                }
+            } finally {
+                batch.forEach { pinging.remove(it.id) }
+            }
         }
     }
 
@@ -257,7 +262,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                                 })
                             }
                         }
-                        if (!byGroup[""].isNullOrEmpty()) IconButton(enabled = !pinging,
+                        if (!byGroup[""].isNullOrEmpty()) IconButton(enabled = pinging.isEmpty(),
                             onClick = { pingProfiles(byGroup[""].orEmpty()) }) {
                             Icon(Icons.Filled.Bolt, "Проверить пинг основной группы")
                         }
@@ -294,7 +299,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                             if (syncId == subscription.id) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                             else Icon(Icons.Filled.Refresh, "Обновить подписку")
                         }
-                        IconButton(enabled = entries.isNotEmpty() && !pinging, onClick = { pingProfiles(entries) }) {
+                        IconButton(enabled = entries.isNotEmpty() && pinging.isEmpty(), onClick = { pingProfiles(entries) }) {
                             Icon(Icons.Filled.Bolt, "Проверить пинг")
                         }
                         Box {
@@ -311,7 +316,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                     }
                 }
                 items(entries, key = { "profile:${it.id}" }) { profile ->
-                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, pings[profile.id], Modifier
+                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, pings[profile.id], profile.id in pinging, Modifier
                             .zIndex(if (draggedId == profile.id) 1f else 0f)
                             .graphicsLayer { translationY = if (draggedId == profile.id) dragDistance else 0f }
                             .background(listFill)
@@ -332,7 +337,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
                                 }
                             }
                         },
-                        onPing = { scope.launch { pings[profile.id] = PingHelper.measurePing(context, profile) } },
+                        onPing = { pingProfiles(listOf(profile)) },
                         onShare = { sharing = profile }, onEdit = { creating = false; edit = profile },
                         onDelete = { deleting = profile })
 
@@ -427,7 +432,7 @@ internal fun MrttProfiles(scanQr: () -> Unit,
 }
 
 @Composable
-private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, ping: Long?, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
+private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, ping: Long?, pinging: Boolean, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
     onShare: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     var revealed by remember { mutableIntStateOf(0) }
     val colors = MaterialTheme.colorScheme
@@ -452,7 +457,7 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: B
             Text(if (owner) "Главный профиль · ${profile.peer}" else profile.peer, style = MaterialTheme.typography.bodySmall,
                 color = if (owner) colors.primary else colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
+        if (!pinging && ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
             color = if (ping < 0) colors.error else colors.onSurfaceVariant)
         when {
             revealed < 0 -> IconButton(onClick = { revealed = 0; onDelete() }) {
@@ -462,7 +467,10 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: B
                 IconButton(onClick = { revealed = 0; onShare() }) { Icon(Icons.Filled.Share, "Поделиться профилем") }
                 IconButton(onClick = { revealed = 0; onEdit() }) { Icon(Icons.Filled.Edit, "Изменить профиль") }
             }
-            else -> IconButton(onClick = onPing) { Icon(Icons.Filled.Bolt, "Проверить пинг профиля") }
+            else -> IconButton(enabled = !pinging, onClick = onPing) {
+                if (pinging) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Filled.Bolt, "Проверить пинг профиля")
+            }
         }
     }
 }
