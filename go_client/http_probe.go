@@ -117,11 +117,6 @@ func measureHTTPProbe(req *http.Request, underlying *http.Transport) (tunnelFetc
 			lastErr = err
 			break
 		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			response.Body.Close()
-			lastErr = fmt.Errorf("probe returned HTTP %d", response.StatusCode)
-			break
-		}
 		from, to := ready.Load(), firstByte.Load()
 		if from > 0 && to >= from {
 			samples = append(samples, max(1, time.Duration(to-from).Milliseconds()))

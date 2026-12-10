@@ -198,8 +198,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     listOf("teams" to "VK Teams", "account" to "Аккаунт VK"), enabled) {
                     scope.launch { store.saveVkTeamsCreds(it == "teams") }
                 }
-                Text(if (vkTeamsCreds) "Ничего настраивать не нужно: ни ссылок на звонки, ни входа в VK."
-                    else "Запасной способ: звонки создаются через ваш аккаунт VK.",
+                if (!vkTeamsCreds) Text("Запасной способ: звонки создаются через ваш аккаунт VK.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!vkTeamsCreds && vkSignedIn) Text(vkId?.let { "ID: $it" } ?: "Аккаунт привязан",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -244,8 +243,6 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 WorkerControls(shown, limit, enabled, step = if (teams) SettingsStore.WORKERS_PER_VK_GROUP else 1) { target ->
                     scope.launch { store.saveTransportWorkers(profileId, provider, target) }
                 }
-                if (teams) Text("Звонков будет создано: ${shown / SettingsStore.WORKERS_PER_VK_GROUP}. Рекомендуем 20–40 потоков.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
         }

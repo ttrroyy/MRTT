@@ -837,6 +837,10 @@ object TunnelManager {
                         onDiagnosticsEvent(lineTrim)
                         return@forEachLine
                     }
+                    if (lineTrim.startsWith("[HTTP]")) {
+                        updateLog("tunnel_http", lineTrim, 2)
+                        continue
+                    }
                     if (lineTrim.startsWith("[ДИАГ]")) {
                         logDiagnosticsLine(lineTrim)
                         return@forEachLine
@@ -1798,6 +1802,14 @@ object TunnelManager {
 
     /** Режим работающего туннеля (vpn / rawtun / socks) или null, если туннеля нет. */
     fun connectedProfileId(): String? = currentParams?.profileId
+
+    internal fun matchesConnectedProfile(profile: ConnectionProfile): Boolean {
+        val params = currentParams ?: return false
+        if (params.profileId == profile.id) return true
+        val port = params.peer.substringAfterLast(':').toIntOrNull() ?: return false
+        return params.connectionPassword == profile.password &&
+            params.peer.equals(PeerAddress.ensurePort(profile.peer, port), ignoreCase = true)
+    }
 
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }

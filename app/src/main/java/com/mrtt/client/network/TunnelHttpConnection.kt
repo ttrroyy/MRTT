@@ -6,7 +6,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
@@ -31,7 +30,8 @@ internal class TunnelHttpConnection(url: URL, private val probe: Boolean = false
             // Go limits the probe to 5s. Give the local socket time to deliver the result.
             channel.soTimeout = if (probe) 5_400 else 48_000
             val request = JSONObject().put("url", url.toExternalForm()).put("probe", probe).put("limit", limit)
-                .put("accept", getRequestProperty("Accept").orEmpty()).put("agent", getRequestProperty("User-Agent").orEmpty())
+            if (!probe) request.put("accept", getRequestProperty("Accept").orEmpty())
+                .put("agent", getRequestProperty("User-Agent").orEmpty())
             channel.outputStream.write((request.toString() + "\n").toByteArray(Charsets.UTF_8))
             val stream = channel.inputStream.buffered()
             val header = java.io.ByteArrayOutputStream()
@@ -93,30 +93,32 @@ internal class TunnelHttpConnection(url: URL, private val probe: Boolean = false
         }
 
         internal suspend fun measure(target: String): Long = withContext(Dispatchers.IO) {
-            val socket = withTimeoutOrNull(1_200) {
-                var path = TunnelManager.serviceHttpSocket
-                while (path == null || !java.io.File(path).exists()) {
-                    if (!TunnelManager.running.value) return@withTimeoutOrNull null
-                    delay(40)
-                    path = TunnelManager.serviceHttpSocket
+            val url = try { URL(target) } catch (_: java.net.MalformedURLException) { return@withContext -1L }
+            val readyDeadline = android.os.SystemClock.elapsedRealtime() + 1_200
+            while (TunnelManager.running.value) {
+                val socket = TunnelManager.serviceHttpSocket
+                if (socket != null) {
+                    val connection = TunnelHttpConnection(url, probe = true, tunnelSocket = socket)
+                    try {
+                        if (connection.responseCode in 100..599) {
+                            return@withContext connection.response?.optLong("milliseconds", -1L) ?: -1L
+                        }
+                        return@withContext -1L
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        if (e is java.net.SocketTimeoutException) return@withContext -1L
+                    } catch (e: Exception) {
+                        android.util.Log.d("TunnelHttpConnection", "Active tunnel probe failed: ${e.javaClass.simpleName}")
+                        return@withContext -1L
+                    } finally {
+                        connection.disconnect()
+                    }
                 }
-                path
-            } ?: return@withContext -1L
-            try {
-                val connection = TunnelHttpConnection(URL(target), probe = true, tunnelSocket = socket)
-                try {
-                    if (connection.responseCode in 200..299) {
-                        connection.response?.optLong("milliseconds", -1L) ?: -1L
-                    } else -1L
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.d("TunnelHttpConnection", "Active tunnel probe failed: ${e.javaClass.simpleName}")
-                -1L
+                if (android.os.SystemClock.elapsedRealtime() >= readyDeadline) return@withContext -1L
+                delay(40)
             }
+            -1L
         }
     }
 }
