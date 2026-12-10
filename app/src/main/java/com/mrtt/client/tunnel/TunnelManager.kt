@@ -414,6 +414,8 @@ object TunnelManager {
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
                 val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
+                val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
+                connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
                 val totalWorkers = binding?.workerCount(requestedWorkers)
@@ -424,7 +426,6 @@ object TunnelManager {
                     else "Аккаунт ${if (personalMax) "MAX" else "VK"}, потоков=$totalWorkers", 1)
                 if (binding?.hasDnsTunnel == true) {
                     updateLog("mdtt", "[MDTT] Получение TURN через MDTT", 1, false)
-                    connectionPipeline.update { it.copy(credsLabel = "MDTT") }
                 }
 
 
@@ -701,7 +702,7 @@ object TunnelManager {
                 isConnecting.value = false
                 markRunning(true)
                 stats.value = "Ожидание данных..."
-                startLogReader(params.profileId, binding, if (teamsMode) "VK Teams" else provider.uppercase())
+                startLogReader(params.profileId, binding, providerLabel)
                 startWatchdog(appContext, params)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
