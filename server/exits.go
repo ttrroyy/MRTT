@@ -218,14 +218,27 @@ func manageExits(path string, input io.Reader) (any, error) {
 				delete(settings.Configs, id)
 			}
 		}
-	case "config":
-		if request.Password == "" || len(request.Password) > 256 {
-			return nil, errors.New("invalid config password")
+	case "config", "configs":
+		passwords := request.Passwords
+		if request.Op == "config" {
+			passwords = []string{request.Password}
 		}
-		if request.Exit == "" {
-			delete(settings.Configs, wrapKeyID(request.Password))
-		} else {
-			settings.Configs[wrapKeyID(request.Password)] = request.Exit
+		if len(passwords) == 0 {
+			return nil, errors.New("no configs selected")
+		}
+		if request.Op == "configs" && settings.Default != "" && settings.Priority != exitPriorityConfig {
+			return nil, errors.New("server default exit overrides config selection")
+		}
+		for _, password := range passwords {
+			if password == "" || len(password) > 256 {
+				return nil, errors.New("invalid config password")
+			}
+			key := wrapKeyID(password)
+			if request.Exit == "" {
+				delete(settings.Configs, key)
+			} else {
+				settings.Configs[key] = request.Exit
+			}
 		}
 	default:
 		return nil, errors.New("unknown exits operation")

@@ -44,6 +44,13 @@ func TestManageExitsKeepsConfigChoices(t *testing.T) {
 	if _, err := manageExits(path, strings.NewReader(`{"op":"config","password":"p2","exit":"cccccccc"}`)); err == nil {
 		t.Fatal("accepted an unknown exit")
 	}
+	run(`{"op":"configs","passwords":["p2","p3"],"exit":"aaaaaaaa"}`)
+	if _, err := manageExits(path, strings.NewReader(`{"op":"configs","passwords":["p2",""],"exit":"direct"}`)); err == nil {
+		t.Fatal("accepted a subscription with an invalid profile")
+	}
+	if configs := run(`{"op":"get","passwords":["p2","p3"]}`)["configs"].([]any); configs[0] != "aaaaaaaa" || configs[1] != "aaaaaaaa" {
+		t.Fatalf("batch update was not atomic: %v", configs)
+	}
 	upsert := `{"op":"upsert","record":{"id":"aaaaaaaa","name":"NL","host":"1.2.3.4","table":2001,
 		"access_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`
 	run(upsert)

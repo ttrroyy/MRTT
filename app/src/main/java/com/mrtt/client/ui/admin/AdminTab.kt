@@ -326,7 +326,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (subscriptionsShown) {
-                    AccessSubscriptions(server, passwords, workerLimits, createSubscriptionOnEntry, { createSubscriptionOnEntry = false }, Modifier.weight(1f))
+                    AccessSubscriptions(server, passwords, workerLimits, exitState, createSubscriptionOnEntry,
+                        { createSubscriptionOnEntry = false }, { refresh() }, Modifier.weight(1f))
                 } else if (isLoading && passwords.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()

@@ -46,9 +46,10 @@ internal fun VkOwnerDialog(server: ManagedServer, existingId: String? = null, on
     var busy by remember { mutableStateOf(false) }
     MrttDialog(onDismissRequest = { if (!busy) onClose() }, title = { Text(if (existingId == null) "Привязка VK" else "Обновить VK") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (existingId == null) OutlinedTextField(id, { id = it.take(64) }, label = { Text("ID аккаунта на VPS") },
+            if (existingId == null) OutlinedTextField(id, { id = it.take(64) }, modifier = Modifier.fillMaxWidth(), label = { Text("Имя аккаунта на сервере") },
                 singleLine = true, shape = MaterialTheme.shapes.small)
-            Text("Войдите в нужный VK. Новый ID добавит аккаунт; тот же ID обновит существующую привязку и сохранит ссылки.")
+            Text("После входа аккаунт можно выбрать в конфиге или подписке.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (message.isNotBlank()) Text(message)
         }
     }, confirmButton = {
@@ -134,15 +135,16 @@ internal fun ProviderAccountFields(
             }
         } else Text("Аккаунты транспорта", style = MaterialTheme.typography.titleSmall)
         accounts.filterValues { !manage || it == tab }.forEach { (id, provider) ->
-            if (manage) AppSectionCard {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            if (manage) AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Icon(painterResource(if (provider == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
-                    Text(id, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.bodyMedium)
-                    OutlinedButton(enabled = enabled && !busy && !removing, onClick = { refreshAccount = provider to id }, shape = CircleShape) { Text("Обновить") }
+                    Text(id, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.titleSmall, maxLines = 2)
                     IconButton(enabled = enabled && !busy && !removing, onClick = { pendingRemove = id }) {
                         Icon(Icons.Filled.Delete, "Удалить аккаунт", tint = MaterialTheme.colorScheme.error)
                     }
                 }
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = enabled && !busy && !removing,
+                    onClick = { refreshAccount = provider to id }) { Text("Обновить привязку") }
             } else
             Row {
                 val label = "${provider.uppercase()} · $id"

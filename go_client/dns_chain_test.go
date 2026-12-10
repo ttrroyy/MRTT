@@ -247,6 +247,25 @@ func TestBuildDNSUpstreams(t *testing.T) {
 	}
 }
 
+func TestCustomDNSAcceptsMixedTransports(t *testing.T) {
+	upstreams := buildDNSUpstreams("custom:1.1.1.1,udp://[2001:4860:4860::8888]:54,tls://dns.google,https://cloudflare-dns.com/dns-query,tcp://8.8.8.8,ftp://invalid", nil)
+	expected := []dnsUpstream{
+		{kind: "udp", addr: "1.1.1.1:53"},
+		{kind: "udp", addr: "[2001:4860:4860::8888]:54"},
+		{kind: "tls", addr: "dns.google:853"},
+		{kind: "doh", addr: "https://cloudflare-dns.com/dns-query"},
+		{kind: "tcp", addr: "8.8.8.8:53"},
+	}
+	if len(expected) != len(upstreams) {
+		t.Fatalf("wrong upstreams: %+v", upstreams)
+	}
+	for i := range expected {
+		if upstreams[i] != expected[i] {
+			t.Errorf("upstream %d = %+v, want %+v", i, upstreams[i], expected[i])
+		}
+	}
+}
+
 func TestValidateDNSReply(t *testing.T) {
 	q := dnsQueryA(0xABCD, "vk.ru")
 	ok := (&fakeDNS{ip: net.ParseIP("1.2.3.4").To4(), mode: "answer"}).reply(q)

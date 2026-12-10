@@ -567,7 +567,7 @@ object TunnelManager {
                     }
                 }
 
-                if (binding == null) {
+                if (binding == null && !params.goDnsArg.startsWith("custom:")) {
                 setConnectionPipelineCurrent(ConnectionStep.DNS)
                 var dnsProbe = GoDnsProbe.check(params.goDnsArg, networkDns = networkDns)
                 if (isSwitching && !dnsProbe.reachable) {
@@ -701,7 +701,7 @@ object TunnelManager {
                 isConnecting.value = false
                 markRunning(true)
                 stats.value = "Ожидание данных..."
-                startLogReader(params.profileId, binding)
+                startLogReader(params.profileId, binding, if (teamsMode) "VK Teams" else provider.uppercase())
                 startWatchdog(appContext, params)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -786,7 +786,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(profileId: String, binding: TurnBindingConfig?) {
+    private fun startLogReader(profileId: String, binding: TurnBindingConfig?, providerLabel: String) {
         val observedProcess = process ?: return
         val observedRawSocket = rawTunSockName
         readerJob = scope.launch {
@@ -1128,13 +1128,13 @@ object TunnelManager {
                         }
 
                         lineTrim.contains("Старт") || lineTrim.contains("Ожидайте") -> {
-                            updateLog("creds_start", "[ВК] Получение учетных данных...", 2, false)
+                            updateLog("creds_start", "[$providerLabel] Получаем учётные данные…", 2, false)
                             setConnectionPipelineCurrent(ConnectionStep.VK)
                         }
                         lineTrim.contains("Креды получены") ->
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
-                            updateLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2, false)
+                            updateLog("creds_ok", "[$providerLabel] Учётные данные проверены ✓", 2, false)
                             advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
@@ -2297,8 +2297,8 @@ data class TunnelParams(
     val captchaSolveMethod: String = "auto", // "manual" или "auto"
     val vkAuthMode: String = "anonymous", // "account" или "anonymous"
     val vkAnonPath: String = "vkcalls", // "vkcalls" или "legacy" (только anonymous)
-    val goDnsArg: String = "yandex", // yandex/cloudflare/google, doh-*, custom:IP, doh:URL
-    val obfsMode: String = "audio", // "audio" or "video"
+    val goDnsArg: String = "operator",
+    val obfsMode: String = "unified",
     val connectionMode: String = SettingsStore.CONNECTION_MODE_VPN, // vpn | socks | box
     val socksPort: Int = SettingsStore.DEFAULT_SOCKS_PORT,
     val socksAuthEnabled: Boolean = false,

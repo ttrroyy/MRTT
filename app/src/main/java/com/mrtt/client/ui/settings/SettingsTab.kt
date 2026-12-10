@@ -3,7 +3,6 @@ package com.mrtt.client.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -15,7 +14,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.background
 import androidx.compose.ui.geometry.CornerRadius
@@ -136,7 +134,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
             warning?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             if (serverSelected && binding?.hasDnsTunnel == true) MdttDnsChoice(store, enabled)
             if (binding != null) {
-                TextButton(enabled = enabled && bindingMatches && !checking, onClick = {
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = enabled && bindingMatches && !checking, onClick = {
                     val id = profileId
                     scope.launch {
                         checking = true
@@ -146,7 +144,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                             message = if (rtt >= 0) "Доступен ($rtt мс)." else "Привязка недоступна."
                         } finally { checking = false }
                     }
-                }) { Text("Проверить привязку") }
+                }) { Text(if (checking) "Проверяем привязку…" else "Проверить привязку") }
             }
             if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
@@ -196,21 +194,17 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
 
         AppSectionCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
             MrttChoice("Режим SRTP", srtp,
-                listOf("wrap" to "WRAP-SRTP", "dtls" to "DTLS-SRTP", "auto" to "Авто"), enabled,
-                indicator = if (srtp == "wrap") .5f else 1f,
-                indicatorColor = if (srtp == "auto") Color(0xFF8A9099) else Color(0xFF43A047)) {
+                listOf("wrap" to "WRAP-SRTP", "dtls" to "DTLS-SRTP", "auto" to "Авто"), enabled) {
                 scope.launch { store.saveNativeSrtpMode(it) }
             }
-            MrttChoice("Транспорт", turn, listOf("tcp" to "TCP", "udp" to "UDP"), enabled,
-                indicator = if (turn == "tcp") .70f else 1f,
-                indicatorColor = if (turn == "tcp") Color(0xFF43A047) else Color(0xFF8A9099)) { value ->
+            MrttChoice("Транспорт", turn, listOf("tcp" to "TCP", "udp" to "UDP"), enabled) { value ->
                 scope.launch { store.saveTurnTransport(value) }
             }
 
             TransportNetworkOptions(store, enabled)
             key(profileId, provider, serverSelected, teams) {
                 val savedWorkers = if (provider == "max") state.maxWorkers else state.vkWorkers
-                val limit = binding?.workers ?: when {
+                val limit = when {
                     provider == "max" -> PersonalMax.MAX_WORKERS
                     teams -> SettingsStore.TEAMS_MAX_WORKERS
                     else -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
@@ -277,29 +271,17 @@ internal fun MrttChoice(
     selected: String,
     options: List<Pair<String, String>>,
     enabled: Boolean = true,
-    indicator: Float? = null,
-    indicatorColor: Color = Color.Unspecified,
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        Box(Modifier.widthIn(min = 110.dp, max = 140.dp)) {
+        Box(Modifier.weight(1f)) {
             OutlinedButton(onClick = { expanded = true }, enabled = enabled, shape = CircleShape,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                 Column(Modifier.weight(1f).padding(start = 5.dp)) {
-                    Text(options.firstOrNull { it.first == selected }?.second ?: selected,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false)
-                    if (indicator != null) {
-                        val progress = animateFloatAsState(indicator, label = "modeBar")
-                        val track = MaterialTheme.colorScheme.onSurface.copy(alpha = .12f)
-                        Spacer(Modifier.padding(top = 2.dp).fillMaxWidth().height(4.dp).drawBehind {
-                            val corners = CornerRadius(size.height / 2f)
-                            drawRoundRect(track, cornerRadius = corners)
-                            drawRoundRect(indicatorColor, size = Size(size.width * progress.value, size.height), cornerRadius = corners)
-                        })
-                    }
+                    Text(options.firstOrNull { it.first == selected }?.second ?: selected, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(20.dp))
             }
@@ -368,62 +350,60 @@ private fun SocksOptions(store: SettingsStore, enabled: Boolean) {
 }
 
 /** Через какие DNS-серверы MDTT получает TURN, когда VPS напрямую недоступен. */
+internal val dnsOptions = listOf("operator" to "Оператор", "yandex" to "Яндекс", "cloudflare" to "Cloudflare",
+    "google" to "Google", "doh-yandex" to "Яндекс (DoH)", "doh-cloudflare" to "Cloudflare (DoH)",
+    "doh-google" to "Google (DoH)", "custom" to "Свой DNS")
+
 @Composable
 private fun MdttDnsChoice(store: SettingsStore, enabled: Boolean) {
     val scope = rememberCoroutineScope()
     val preset by store.mdttDns.collectAsStateWithLifecycle(initialValue = "operator")
     val custom by store.mdttDnsCustom.collectAsStateWithLifecycle(initialValue = "")
-    var editing by remember { mutableStateOf(false) }
-    MrttChoice("DNS для MDTT", preset, listOf("operator" to "Оператор", "yandex" to "Яндекс", "google" to "Google",
-        "cloudflare" to "Cloudflare", "custom" to "Свой"), enabled) {
-        if (it == "custom") editing = true else scope.launch { store.saveMdttDns(it) }
-    }
-    Text("Через эти DNS-серверы MDTT получает TURN. «Оператор» — DNS вашей сети.",
-        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (editing) {
-        var input by remember { mutableStateOf(custom) }
-        MrttDialog(onDismissRequest = { editing = false }, title = { Text("DNS для MDTT") },
-            text = { SettingsField(input, { input = it }, "IP-адреса через запятую") },
-            confirmButton = { TextButton(enabled = SettingsStore.normalizeGoDnsServers(input).isNotBlank(), onClick = {
-                scope.launch { store.saveMdttDns("custom", input) }
-                editing = false
-            }) { Text("Сохранить") } },
-            dismissButton = { TextButton(onClick = { editing = false }) { Text("Отмена") } })
+    DnsChoice("DNS для MDTT", preset, custom, enabled) { selected, value ->
+        scope.launch { store.saveMdttDns(selected, value) }
     }
 }
 
 @Composable
 private fun TransportNetworkOptions(store: SettingsStore, enabled: Boolean) {
     val scope = rememberCoroutineScope()
-        val obfs by store.obfsMode.collectAsStateWithLifecycle(initialValue = "audio")
-        val dns by store.goDnsPreset.collectAsStateWithLifecycle(initialValue = "yandex")
-        val custom by store.goDnsCustom.collectAsStateWithLifecycle(initialValue = "")
-        val doh by store.goDnsDohCustom.collectAsStateWithLifecycle(initialValue = "")
-        var dnsEditor by remember { mutableStateOf<String?>(null) }
-            MrttChoice("Тип медиапотока", obfs, listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Аудио + видео"), enabled) {
-                scope.launch { store.saveObfsMode(it) }
-            }
-            MrttChoice("DNS", dns, listOf("yandex" to "Яндекс", "cloudflare" to "Cloudflare", "google" to "Google",
-                "operator" to "Оператор", "custom" to "Свой DNS", "doh-custom" to "Свой DoH"), enabled) {
-                if (it == "custom" || it == "doh-custom") dnsEditor = it
-                else scope.launch { store.saveGoDns(it) }
-            }
-            if (dns == "custom" || dns == "doh-custom") TextButton(enabled = enabled, onClick = { dnsEditor = dns }) {
-                Text("Изменить адрес DNS")
-            }
-        dnsEditor?.let { kind ->
-            var input by remember(kind) { mutableStateOf(if (kind == "custom") custom else doh) }
-            val valid = if (kind == "custom") SettingsStore.normalizeGoDnsServers(input).isNotBlank()
-                else runCatching { java.net.URI(input.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null } }.getOrDefault(false)
-            MrttDialog(onDismissRequest = { dnsEditor = null }, title = { Text("Адрес DNS") },
-                text = { SettingsField(input, { input = it }, if (kind == "custom") "IP-адрес" else "HTTPS URL") },
-                confirmButton = { TextButton(enabled = valid, onClick = {
-                    scope.launch { store.saveGoDns(kind, custom = input.trim().takeIf { kind == "custom" },
-                        dohCustom = input.trim().takeIf { kind == "doh-custom" }) }
-                    dnsEditor = null
-                }) { Text("Сохранить") } },
-                dismissButton = { TextButton(onClick = { dnsEditor = null }) { Text("Отмена") } })
-        }
+    val obfs by store.obfsMode.collectAsStateWithLifecycle(initialValue = "unified")
+    val dns by store.goDnsPreset.collectAsStateWithLifecycle(initialValue = "operator")
+    val custom by store.goDnsCustom.collectAsStateWithLifecycle(initialValue = "")
+    val legacyDoh by store.goDnsDohCustom.collectAsStateWithLifecycle(initialValue = "")
+    MrttChoice("Тип медиапотока", obfs, listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Аудио + видео"), enabled) {
+        scope.launch { store.saveObfsMode(it) }
+    }
+    DnsChoice("DNS", if (dns == "doh-custom") "custom" else dns, if (dns == "doh-custom") legacyDoh else custom, enabled) { selected, value ->
+        scope.launch { store.saveGoDns(selected, custom = value) }
+    }
+}
+
+@Composable
+private fun DnsChoice(title: String, preset: String, custom: String, enabled: Boolean, save: (String, String?) -> Unit) {
+    var editing by remember { mutableStateOf(false) }
+    MrttChoice(title, preset, dnsOptions, enabled) {
+        if (it == "custom") editing = true else save(it, null)
+    }
+    if (preset == "custom") {
+        TextButton(enabled = enabled, onClick = { editing = true }) { Text("Изменить адрес DNS") }
+    }
+    if (editing) {
+        var input by remember { mutableStateOf(custom) }
+        val normalized = SettingsStore.normalizeCustomDns(input)
+        MrttDialog(onDismissRequest = { editing = false }, title = { Text(title) }, text = {
+            OutlinedTextField(
+                value = input, onValueChange = { input = it.take(2048) }, label = { Text("Адреса DNS") },
+                supportingText = { Text("IP, udp://, tcp://, tls:// или https://. Несколько адресов через запятую.") },
+                modifier = Modifier.fillMaxWidth(), minLines = 2,
+            )
+        }, confirmButton = {
+            Button(enabled = normalized.isNotBlank(), onClick = {
+                save("custom", normalized)
+                editing = false
+            }) { Text("Сохранить") }
+        }, dismissButton = { TextButton(onClick = { editing = false }) { Text("Отмена") } })
+    }
 }
 
 @Composable

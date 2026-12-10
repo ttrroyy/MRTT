@@ -78,9 +78,10 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
         onDismissRequest = { if (!saving) onClose() },
         title = { Text(if (serverId == null) "Новый сервер" else "Сервер", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ServerField(form.name, { form = form.copy(name = it) }, "Название (необязательно)")
                 ServerField(form.ip, { form = form.copy(ip = it.filterNot(Char::isWhitespace)) }, "IP или домен VPS")
+                Text("Доступ по SSH", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ServerField(form.sshLogin, { form = form.copy(sshLogin = it.filterNot(Char::isWhitespace)) }, "SSH-логин", Modifier.weight(1f))
                     ServerField(form.sshPort, { form = form.copy(sshPort = it.filter(Char::isDigit).take(5)) }, "SSH-порт", Modifier.weight(.7f))
@@ -97,6 +98,8 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                 } else {
                     ServerField(form.sshPassword, { form = form.copy(sshPassword = it) }, "SSH-пароль", secret = true)
                 }
+                HorizontalDivider()
+                Text("Порты MRTT", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ServerField(udp, { udp = it.filter(Char::isDigit).take(5) }, "Порт MRTT", Modifier.weight(1f))
                     ServerField(tcp, { tcp = it.filter(Char::isDigit).take(5) }, "TCP-порт API", Modifier.weight(1f))
@@ -106,7 +109,9 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                     Text("Порты SSH и API должны различаться, как и UDP-порты MRTT и raw-режима.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error)
                 }
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                HorizontalDivider()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text("Установить в Docker")
                         Text("Сервер работает в контейнере с сетью VPS, Docker ставится сам.",
@@ -120,7 +125,7 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                     ServerField(form.dns2, { form = form.copy(dns2 = it) }, "DNS 2", Modifier.weight(1f))
                 }
                 ServerField(form.dnsDomain, { form = form.copy(dnsDomain = it.lowercase().filterNot(Char::isWhitespace).take(120)) },
-                    "Домен MDTT, например t.example.com")
+                    "Домен MDTT")
                 Text(
                     dnsTunnelHint(form.dnsDomain, form.ip),
                     style = MaterialTheme.typography.bodySmall,

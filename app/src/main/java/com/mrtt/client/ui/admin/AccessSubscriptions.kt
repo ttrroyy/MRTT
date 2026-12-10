@@ -41,9 +41,9 @@ private fun JSONObject.strings(name: String): Map<String, String> = optJSONObjec
 }.orEmpty()
 
 @Composable
-internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiClient.AdminPassword>, limits: WorkerLimitState,
+internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiClient.AdminPassword>, limits: WorkerLimitState, exits: ExitState,
     createOnEntry: Boolean,
-    onCreateOpened: () -> Unit, modifier: Modifier) {
+    onCreateOpened: () -> Unit, onChanged: () -> Unit, modifier: Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var subscriptions by remember(server.id) { mutableStateOf<List<AccessSubscription>?>(null) }
@@ -120,10 +120,24 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
             var members by remember { mutableStateOf(initial.passwords) }
             var accounts by remember { mutableStateOf(initial.accounts) }
             var provider by remember { mutableStateOf(initial.provider) }
+            var exit by remember { mutableStateOf<String?>(null) }
+            val exitOverride = exits.defaultExit.isNotBlank() && exits.priority != EXIT_PRIORITY_CONFIG
             MrttDialog(onDismissRequest = { if (!saving) editing = null }, title = { Text("Подписка MRTT") }, text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(name, { name = it.take(100) }, label = { Text("Название") }, singleLine = true)
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(name, { name = it.take(100) }, modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Название") }, singleLine = true)
                     AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
+                    if (exits.exits.isNotEmpty()) {
+                        HorizontalDivider()
+                        MrttChoice("Выход конфигов", exit ?: "keep", listOf("keep" to "Сохранить текущие",
+                            "" to "По настройке сервера", EXIT_DIRECT to "Напрямую") + exits.exits.map { it.id to it.name },
+                            enabled = !saving && !exitOverride) { exit = it.takeUnless { value -> value == "keep" } }
+                        Text(if (exitOverride) "В разделе «Каскад» включите приоритет конфигов."
+                            else "Меняет выход выбранных конфигов во всех подписках, где они используются.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    HorizontalDivider()
+                    Text("Конфиги · ${members.size} выбрано", style = MaterialTheme.typography.titleSmall)
                     for (profile in profiles) {
                         val selected = profile.password in members
                         Row(Modifier.fillMaxWidth().toggleable(selected, enabled = !saving, role = Role.Checkbox, onValueChange = { checked ->
@@ -140,6 +154,7 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
                     val chosen = profiles.filter { it.password in members }
                     val selection = accounts
                     val active = provider
+                    val targetExit = exit
                     val title = name.trim()
                     val previous = subscriptions.orEmpty()
                     saving = true
@@ -157,6 +172,7 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
                                     if (limits.defaults[entry.password] != active) setConfigDefaultProvider(context, server, entry.password, active)
                                     links[entry.password] = accessProfileLink(entry, server.ip, port, serverAccessJson(server, active))
                                 }
+                                if (targetExit != null) setSubscriptionExit(context, server, chosen.map { it.password }, targetExit)
                                 val updated = previous.filterNot { it.id == initial.id } + AccessSubscription(initial.id, title, links.keys.toSet(), selection, active, links)
                                 val data = JSONArray()
                                 for (item in updated) data.put(JSONObject().put("id", item.id).put("name", item.name)
@@ -167,6 +183,7 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
                             }
                             editing = null
                             message = ""
+                            onChanged()
                         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                         catch (_: Exception) { message = "Не удалось сохранить подписку." }
                         finally { saving = false }

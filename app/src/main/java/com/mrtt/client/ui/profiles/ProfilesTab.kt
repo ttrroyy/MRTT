@@ -592,16 +592,17 @@ fun ProfilesTab(
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(value = passwordInput, onValueChange = { passwordInput = it }, label = { Text("Пароль") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    MrttChoice("DNS", goDnsInput, listOf("" to "Как в настройках", "yandex" to "Яндекс",
-                        "cloudflare" to "Cloudflare", "google" to "Google", "operator" to "Оператор", "custom" to "Свой DNS")) { goDnsInput = it }
+                    val profileDnsOptions = listOf("" to "Как в настройках") + dnsOptions
+                    MrttChoice("DNS", goDnsInput, profileDnsOptions) { goDnsInput = it }
                     if (goDnsInput == "custom") OutlinedTextField(value = goDnsCustomInput, onValueChange = { goDnsCustomInput = it },
-                        label = { Text("IP-адреса DNS через запятую") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Text("Через этот DNS приложение находит адреса VK.", style = MaterialTheme.typography.bodySmall,
+                        label = { Text("Адреса DNS") }, supportingText = { Text("IP, udp://, tcp://, tls:// или https://") },
+                        modifier = Modifier.fillMaxWidth())
+                    Text("DNS для адресов транспорта.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    MrttChoice("DNS для MDTT", mdttDnsInput, listOf("" to "Как в настройках", "operator" to "Оператор",
-                        "yandex" to "Яндекс", "google" to "Google", "cloudflare" to "Cloudflare", "custom" to "Свой")) { mdttDnsInput = it }
+                    MrttChoice("DNS для MDTT", mdttDnsInput, profileDnsOptions) { mdttDnsInput = it }
                     if (mdttDnsInput == "custom") OutlinedTextField(value = mdttDnsCustomInput, onValueChange = { mdttDnsCustomInput = it },
-                        label = { Text("IP-адреса DNS через запятую") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        label = { Text("Адреса DNS для MDTT") }, supportingText = { Text("IP, udp://, tcp://, tls:// или https://") },
+                        modifier = Modifier.fillMaxWidth())
                     Text("Через эти DNS-серверы MDTT получает TURN. «Оператор» — DNS вашей сети.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -2168,10 +2169,9 @@ private fun obfuscatePeer(peer: String): String {
     return peer
 }
 
-/** Значение DNS из профиля для формы: пресет и свои IP отдельно ("custom:1.1.1.1" → "custom" и "1.1.1.1"). */
 internal fun profileDnsChoice(value: String): Pair<String, String> =
-    if (value.startsWith("custom:", ignoreCase = true)) "custom" to value.substringAfter(':') else value to ""
+    if (value.startsWith("custom:", ignoreCase = true) || value.startsWith("doh:", ignoreCase = true))
+        "custom" to value.substringAfter(':') else value to ""
 
-/** Значение DNS профиля из формы; свой DNS без пригодных IP — как в настройках. */
 internal fun profileDnsValue(choice: String, custom: String): String =
-    if (choice == "custom") SettingsStore.normalizeGoDnsServers(custom).takeIf(String::isNotBlank)?.let { "custom:$it" }.orEmpty() else choice
+    if (choice == "custom") SettingsStore.normalizeCustomDns(custom).takeIf(String::isNotBlank)?.let { "custom:$it" }.orEmpty() else choice
