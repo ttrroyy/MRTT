@@ -429,15 +429,14 @@ object VkAuthWebViewManager {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    internal suspend fun tryReuseCall(context: Context, hash: String, timeoutMs: Long): VkTurnCreds? =
+    internal suspend fun tryReuseCall(context: Context, hash: String): VkTurnCreds? =
         authMutex.withLock {
-            silentJoinWithHeadlessWebView(context.applicationContext, hash, timeoutMs).getOrNull()
+            silentJoinWithHeadlessWebView(context.applicationContext, hash).getOrNull()
         }
 
     private suspend fun silentJoinWithHeadlessWebView(
         context: Context,
         hash: String,
-        timeoutMs: Long = SILENT_AUTH_TIMEOUT_MS,
     ): Result<VkTurnCreds> {
         if (!hasVkSessionCookie()) {
             return Result.failure(IllegalStateException("Нет сессии VK"))
@@ -635,7 +634,7 @@ object VkAuthWebViewManager {
                 return Result.failure(IllegalStateException("Не удалось создать WebView"))
             }
 
-            return withTimeout(timeoutMs) {
+            return withTimeout(SILENT_AUTH_TIMEOUT_MS) {
                 deferred.await()
             }
         } catch (e: TimeoutCancellationException) {
@@ -652,12 +651,13 @@ object VkAuthWebViewManager {
         }
     }
 
-    suspend fun authenticateAll(context: Context, hashes: List<String>, onReady: (Int) -> Unit): Map<String, VkTurnCreds> {
+    suspend fun authenticateAll(context: Context, hashes: List<String>, token: String?, onReady: (Int) -> Unit): Map<String, VkTurnCreds> {
         val out = linkedMapOf<String, VkTurnCreds>()
         for (hash in hashes.distinct()) {
             val clean = stripVkUrlStatic(hash.trim())
             if (clean.length < 8) continue
-            val result = authenticate(context, clean)
+            val result = token?.let { VkApiJoin.join(context, clean, it) }?.let { Result.success(it) }
+                ?: authenticate(context, clean)
             if (result.isFailure) {
                 throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
             }
@@ -738,10 +738,12 @@ object VkAuthWebViewManager {
     internal fun accountId(): String? = buildVkCookieHeader().split(';').asSequence().map(String::trim)
         .firstNotNullOfOrNull { cookie -> cookie.removePrefix("remixuid=").takeIf {
             cookie.startsWith("remixuid=") && it.isNotEmpty() && it.all(Char::isDigit)
-        } } ?: vkRemixSid().takeIf(String::isNotBlank)?.let { sid ->
-            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(sid.toByteArray())
-            "session:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-        }
+        } }
+
+    internal fun callCacheAccount(): String? = accountId() ?: vkRemixSid().takeIf(String::isNotBlank)?.let { sid ->
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(sid.toByteArray())
+        "session:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
 
     /** Получить access_token для VK API (автогенерация хешей звонков). */
     suspend fun obtainAccessToken(context: Context): Result<String> {

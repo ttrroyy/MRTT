@@ -23,4 +23,25 @@ class VkTokenCacheTest {
         assertNull(VkCallHashGenerator.webTokenFrom("""{"data":{"access_token":""}}"""))
         assertNull(VkCallHashGenerator.webTokenFrom("<html>"))
     }
+
+    @Test
+    fun savedCallsRemainEligibleAfterAnHourForTheSameVkAccount() {
+        val hour = 60 * 60 * 1_000L
+        val expiry = 6 * hour
+        assertTrue(VkCallHashGenerator.callsUsable("42", expiry, "42", hour))
+        assertFalse(VkCallHashGenerator.callsUsable("42", expiry, "43", hour))
+        assertFalse(VkCallHashGenerator.callsUsable("", expiry, "", hour))
+        assertFalse(VkCallHashGenerator.callsUsable("42", expiry, "42", expiry))
+    }
+
+    @Test
+    fun callSessionDataIsSentOnlyToTrustedHttpsHosts() {
+        val fallback = "https://calls.okcdn.ru/fb.do"
+        assertEquals("https://api.ok.ru/fb.do", VkApiJoin.okEndpoint("https://api.ok.ru/"))
+        assertEquals("https://api.ok.ru/fb.do", VkApiJoin.okEndpoint("https://api.ok.ru:443/fb.do"))
+        assertEquals(fallback, VkApiJoin.okEndpoint("https://api.ok.ru.example.org/"))
+        assertEquals(fallback, VkApiJoin.okEndpoint("http://api.ok.ru/"))
+        assertEquals(fallback, VkApiJoin.okEndpoint("https://api.ok.ru:81/"))
+        assertEquals(fallback, VkApiJoin.okEndpoint("https://other.example.org@api.ok.ru/"))
+    }
 }

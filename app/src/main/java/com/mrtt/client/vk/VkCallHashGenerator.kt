@@ -27,6 +27,9 @@ object VkCallHashGenerator {
 
     private val callsMutex = Mutex()
 
+    internal fun callsUsable(savedAccount: String?, savedUntil: Long, account: String, now: Long): Boolean =
+        account.isNotEmpty() && savedAccount == account && now < savedUntil
+
     internal suspend fun connectionCredentials(
         context: Context,
         count: Int,
@@ -34,12 +37,11 @@ object VkCallHashGenerator {
     ): Map<String, VkTurnCreds> = withContext(Dispatchers.IO) {
         callsMutex.withLock {
             val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-            val account = VkAuthWebViewManager.accountId().orEmpty()
+            val account = VkAuthWebViewManager.callCacheAccount().orEmpty()
             val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
             val secrets = SecureStringStore(context)
             val now = System.currentTimeMillis()
-            val cached = if (account.isNotEmpty() && prefs.getString("calls_account", null) == account &&
-                now < prefs.getLong("calls_until", 0)) {
+            val cached = if (callsUsable(prefs.getString("calls_account", null), prefs.getLong("calls_until", 0), account, now)) {
                 runCatching {
                     val json = JSONArray(secrets.decrypt(prefs.getString("calls", null)).orEmpty())
                     List(json.length().coerceAtMost(SettingsStore.MAX_VK_HASHES)) { json.getString(it) }
@@ -49,43 +51,55 @@ object VkCallHashGenerator {
 
             val credentials = linkedMapOf<String, VkTurnCreds>()
             val remaining = cached.toMutableList()
+            val created = mutableListOf<String>()
+            fun saveCalls(hashes: Collection<String>) {
+                if (account.isEmpty() || hashes.isEmpty()) return
+                runCatching {
+                    val calls = JSONArray(hashes.distinct().take(SettingsStore.MAX_VK_HASHES))
+                    prefs.edit().putString("calls_account", account)
+                        .putString("calls", secrets.encrypt(calls.toString()))
+                        .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
+                }
+            }
+
+            onProgress("VK: звонки 0/$total")
+            val token = if (cached.isEmpty()) null else cachedToken(context, account)
+                ?: webSession(context)?.first?.also { saveToken(context, account, it) }
             while (credentials.size < total && remaining.isNotEmpty()) {
-                onProgress("VK: звонки ${credentials.size}/$total · проверяем сохранённые")
                 val hash = remaining.removeAt(0)
-                val turn = VkAuthWebViewManager.tryReuseCall(context, hash, 7_000)
-                if (turn != null) credentials[hash] = turn
+                val turn = token?.let { VkApiJoin.join(context, hash, it) }
+                    ?: VkAuthWebViewManager.tryReuseCall(context, hash)
+                if (turn != null) {
+                    credentials[hash] = turn
+                    onProgress("VK: звонки ${credentials.size}/$total")
+                }
             }
 
             val reused = credentials.size
             if (reused < total) {
-                onProgress("VK: звонки $reused/$total · создаём недостающие")
-                val fresh = generateHashes(context, total - reused) { created ->
-                    onProgress("VK: звонки ${reused + created}/$total · создаём недостающие")
+                val fresh = generateHashes(context, total - reused) { hash ->
+                    created.add(hash)
+                    saveCalls(credentials.keys + created + cached)
+                    onProgress("VK: звонки ${reused + created.size}/$total")
                 }.getOrThrow()
-                onProgress("VK: TURN $reused/$total")
-                credentials.putAll(VkAuthWebViewManager.authenticateAll(context, fresh) { ready ->
+                val freshToken = cachedToken(context, account)
+                credentials.putAll(VkAuthWebViewManager.authenticateAll(context, fresh, freshToken) { ready ->
                     onProgress("VK: TURN ${reused + ready}/$total")
                 })
             }
-            onProgress("VK: готово ${credentials.size}/$total · повторно использовано $reused")
-            if (account.isNotEmpty() && credentials.isNotEmpty()) {
-                runCatching {
-                    prefs.edit().putString("calls_account", account)
-                        .putString("calls", secrets.encrypt(JSONArray((credentials.keys + remaining).take(SettingsStore.MAX_VK_HASHES)).toString()))
-                        .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
-                }
-            }
+            saveCalls(credentials.keys + remaining)
+            VkAuthWebViewManager.logAuth("VK: повторно использовано звонков $reused/$total", verbose = true)
             credentials
         }
     }
 
-    suspend fun generateHashes(context: Context, count: Int = 1, onCreated: (Int) -> Unit = {}): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun generateHashes(context: Context, count: Int = 1, onCreated: (String) -> Unit = {}): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
             return@withContext Result.failure(IllegalStateException("Сначала войдите в аккаунт VK"))
         }
 
         // The token is kept between connections: asking VK for it each time opened the VK window on every connect.
-        val account = VkAuthWebViewManager.accountId().orEmpty()
+        val account = VkAuthWebViewManager.callCacheAccount().orEmpty()
         val cached = cachedToken(context, account)
         var token = cached ?: obtainAccessToken(context)?.also { saveToken(context, account, it) }
             ?: return@withContext Result.failure(
@@ -125,7 +139,7 @@ object VkCallHashGenerator {
                 )
             }
             hashes.add(hash)
-            onCreated(hashes.size)
+            onCreated(hash)
         }
         Result.success(hashes)
     }
