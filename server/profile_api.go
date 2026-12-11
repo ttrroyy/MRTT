@@ -154,6 +154,7 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isCurrentBound := false
+	deviceID = rawDeviceKeyLocked(deviceID, password, false, entry)
 
 	activeCount := 0
 	activeDevicesMu.Lock()
@@ -206,6 +207,7 @@ func handleAPIProfileUnbind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated := *entry
+	deviceID = rawDeviceKeyLocked(deviceID, password, false, entry)
 	if err := unbindDeviceLocked(password, &updated, deviceID); err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
 		return

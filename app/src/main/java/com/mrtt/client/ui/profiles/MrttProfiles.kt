@@ -63,7 +63,6 @@ internal data class ProfileListState(
 internal fun MrttProfiles(
     state: ProfileListState?,
     store: ProfilesStore,
-    servers: List<ManagedServer>,
     hideAddress: Boolean,
     scanQr: () -> Unit,
     link: String?, onLinkHandled: () -> Unit,
@@ -76,11 +75,6 @@ internal fun MrttProfiles(
     val settings = remember(context) { SettingsStore(context) }
     val (profiles, groups, subscriptions, active) = state
     val refreshableSubscriptions = subscriptions.filter { it.url.isNotBlank() }
-    // Главный профиль — подключение с паролем владельца своего сервера.
-    val ownerProfiles = remember(profiles, servers) {
-        profiles.filter { profile -> servers.any { it.adminPassword.isNotBlank() && it.adminPassword == profile.password &&
-            PeerAddress.host(profile.peer) == PeerAddress.host(it.ip) } }.map { it.id }.toSet()
-    }
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val connecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -334,7 +328,7 @@ internal fun MrttProfiles(
                     }
                 }
                 items(entries, key = { "profile:${it.id}" }) { profile ->
-                    MrttProfileRow(profile, profile.id == active, profile.id in ownerProfiles, hideAddress, pings[profile.id], profile.id in pinging, listFill, Modifier
+                    MrttProfileRow(profile, profile.id == active, hideAddress, pings[profile.id], profile.id in pinging, listFill, Modifier
                             .zIndex(if (draggedId == profile.id) 1f else 0f)
                             .graphicsLayer { translationY = if (draggedId == profile.id) dragDistance else 0f }
                             .background(listFill)
@@ -450,7 +444,7 @@ internal fun MrttProfiles(
 }
 
 @Composable
-private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: Boolean, hideAddress: Boolean, ping: Long?, pinging: Boolean, fill: androidx.compose.ui.graphics.Color, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
+private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, hideAddress: Boolean, ping: Long?, pinging: Boolean, fill: androidx.compose.ui.graphics.Color, modifier: Modifier, onSelect: () -> Unit, onPing: () -> Unit,
     onShare: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
@@ -537,17 +531,14 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, owner: B
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(profile.name, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row {
-                    if (owner) Text("Главный профиль · ", style = MaterialTheme.typography.bodySmall, color = colors.primary)
-                    Text(
-                        if (hideAddress && android.os.Build.VERSION.SDK_INT < 31) "••••••••" else profile.peer,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = if (hideAddress) Modifier.blur(7.dp).clearAndSetSemantics {} else Modifier,
-                        color = if (owner) colors.primary else colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    if (hideAddress && android.os.Build.VERSION.SDK_INT < 31) "••••••••" else profile.peer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = if (hideAddress) Modifier.blur(7.dp).clearAndSetSemantics {} else Modifier,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (!pinging && ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
                 color = if (ping < 0) colors.error else colors.onSurfaceVariant)

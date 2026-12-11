@@ -9,6 +9,8 @@ func workerErrorHint(err error) string {
 	}
 	text := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(text, "fatal_auth"):
+		return ""
 	case strings.Contains(text, "wrap_auth_timeout"):
 		return "сервер не ответил на WRAP/DTLS — проверьте пароль, IP/порт и что сервер MRTT запущен"
 	case strings.Contains(text, "context canceled"):
@@ -33,7 +35,7 @@ func workerErrorHint(err error) string {
 		return "VK временно ограничил запросы — подождите или смените IP/хеш"
 	case strings.Contains(text, "rtp aead") || strings.Contains(text, "auth failed") || strings.Contains(text, "tag mismatch"):
 		return "ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
-	case strings.Contains(text, "fatal_auth") || strings.Contains(text, "неверный пароль"):
+	case strings.Contains(text, "неверный пароль"):
 		return "неверный пароль подключения или истёк срок действия"
 	case strings.Contains(text, "cannot create socket"):
 		return "не удалось открыть UDP-сокет — ограничение прошивки или нет сети"

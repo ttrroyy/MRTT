@@ -102,7 +102,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     val clipboard = LocalClipboardManager.current
 
     val deployIp = server.ip
-    val deployMainPassword = server.adminApiToken
+    val adminToken = server.adminApiToken
     val serverPort = server.apiPort
     val adminCertPin = server.adminCertPin
 
@@ -137,19 +137,19 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
     }
     BackHandler(enabled = subscriptionsSelected || providerAction == "accounts", onBack = back)
 
-    val filteredPasswords = remember(passwords, searchQuery, server.adminPassword) {
+    val filteredPasswords = remember(passwords, searchQuery) {
         val q = searchQuery.trim()
-        passwords.filter { entry -> entry.password != server.adminPassword &&
-            (q.isBlank() || entry.label.contains(q, ignoreCase = true) || entry.password.contains(q, ignoreCase = true))
+        passwords.filter { entry ->
+            q.isBlank() || entry.label.contains(q, ignoreCase = true) || entry.password.contains(q, ignoreCase = true)
         }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { entry: AdminApiClient.AdminPassword -> entry.label }.thenBy { it.password })
     }
 
     fun refresh() {
-        if (deployIp.isBlank() || deployMainPassword.isBlank() || adminCertPin.isBlank()) return
+        if (deployIp.isBlank() || adminToken.isBlank() || adminCertPin.isBlank()) return
         isLoading = true
         errorMessage = null
         scope.launch {
-            when (val result = AdminApiClient.listPasswords(deployIp, serverPort, deployMainPassword)) {
+            when (val result = AdminApiClient.listPasswords(deployIp, serverPort, adminToken)) {
                 is AdminApiClient.Result.Success -> {
                     passwords = result.value
                     errorMessage = null
@@ -166,12 +166,12 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
         }
     }
 
-    LaunchedEffect(deployIp, deployMainPassword, adminCertPin, serverPort) {
+    LaunchedEffect(deployIp, adminToken, adminCertPin, serverPort) {
         refresh()
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (deployIp.isBlank() || deployMainPassword.isBlank() || adminCertPin.isBlank()) {
+        if (deployIp.isBlank() || adminToken.isBlank() || adminCertPin.isBlank()) {
             Box(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
                 contentAlignment = Alignment.Center,
@@ -286,7 +286,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         ProviderAccountFields(server, emptyMap(), "vk", true, {}, {}, manage = true,
                             onAccountList = { accountList = it })
-                        ApplyAccountsToAllCard(server, passwords.filter { it.password != server.adminPassword }, accountList) { refresh() }
+                        ApplyAccountsToAllCard(server, passwords, accountList) { refresh() }
                     }
                 } else {
                 val subscriptionsShown = if (embedded) section == 1 else subscriptionsSelected
@@ -375,9 +375,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                     busyPassword = entry.password
                                     scope.launch {
                                         val result = if (entry.isDeactivated) {
-                                            AdminApiClient.activatePassword(deployIp, serverPort, deployMainPassword, entry.password)
+                                            AdminApiClient.activatePassword(deployIp, serverPort, adminToken, entry.password)
                                         } else {
-                                            AdminApiClient.deactivatePassword(deployIp, serverPort, deployMainPassword, entry.password)
+                                            AdminApiClient.deactivatePassword(deployIp, serverPort, adminToken, entry.password)
                                         }
                                         when (result) {
                                             is AdminApiClient.Result.Failure -> errorMessage = result.message
@@ -419,7 +419,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 scope.launch {
                     try {
                         val lifetime = days ?: 30
-                        when (val result = AdminApiClient.createPassword(deployIp, serverPort, deployMainPassword, "", lifetime, maxDevices, label)) {
+                        when (val result = AdminApiClient.createPassword(deployIp, serverPort, adminToken, "", lifetime, maxDevices, label)) {
                             is AdminApiClient.Result.Failure -> failure = result.message
                             is AdminApiClient.Result.Success -> {
                                 val entry = result.value
@@ -432,7 +432,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                     }
                                 } catch (e: Exception) {
                                     withContext(kotlinx.coroutines.NonCancellable) {
-                                        AdminApiClient.deletePassword(deployIp, serverPort, deployMainPassword, entry.password)
+                                        AdminApiClient.deletePassword(deployIp, serverPort, adminToken, entry.password)
                                     }
                                     throw e
                                 }
@@ -471,7 +471,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     val result = AdminApiClient.updatePassword(
                         host = deployIp,
                         port = serverPort,
-                        adminPassword = deployMainPassword,
+                        adminPassword = adminToken,
                         password = entry.password,
                         label = label,
                         vkHash = null,
@@ -509,7 +509,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
             host = deployIp,
             port = serverPort,
             peerPort = if (server.manualPortsEnabled) server.dtlsPort else 56000,
-            adminPassword = deployMainPassword,
+            adminPassword = adminToken,
             access = serverAccessJson(server, workerLimits.defaults[entry.password]),
             onDismiss = { detailsEntry = null },
             onEntryUpdated = { updated ->
@@ -531,7 +531,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     pendingDelete = null
                     busyPassword = target
                     scope.launch {
-                        val result = AdminApiClient.deletePassword(deployIp, serverPort, deployMainPassword, target)
+                        val result = AdminApiClient.deletePassword(deployIp, serverPort, adminToken, target)
                         if (result is AdminApiClient.Result.Failure) {
                             errorMessage = result.message
                         }

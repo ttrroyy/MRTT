@@ -656,14 +656,14 @@ object TunnelManager {
                              if (!VkAuthWebViewManager.hasVkSessionCookie()) {
                                  VkAuthWebViewManager.loginOnly(appContext).getOrThrow()
                              }
-                             stats.value = "VK: создание звонков…"
                              val calls = SettingsStore.vkCallCount(totalWorkers)
-                             val hashList = VkCallHashGenerator.generateHashes(appContext, calls).getOrThrow()
-                             cmd.addAll(listOf("-vk", hashList.joinToString(",")))
-                             stats.value = "VK: вход в звонок…"
-                             updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
                              setConnectionPipelineCurrent(ConnectionStep.VK)
-                             VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                             val vkCredentials = VkCallHashGenerator.connectionCredentials(appContext, calls) { progress ->
+                                 stats.value = progress
+                                 updateLog("vk_auth_start", "[VK Auth] $progress", 5, false)
+                             }
+                             cmd.addAll(listOf("-vk", vkCredentials.keys.joinToString(",")))
+                             vkCredentials
                          }
                         val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, credsByHash)
                         cmd.add("-vk-creds-file")
@@ -865,10 +865,12 @@ object TunnelManager {
 
                     // 0. FATAL AUTH — мгновенная остановка (пароль / срок / устройство)
                     if (lineTrim.contains("FATAL_AUTH")) {
+                        val detail = lineTrim.substringAfter("FATAL_AUTH:").substringBefore(" | ")
                         val reason = when {
-                            lineTrim.contains("неверный пароль") -> "Неверный пароль подключения"
-                            lineTrim.contains("истёк") -> "Срок действия пароля истёк"
-                            lineTrim.contains("другому устройству") -> "Пароль привязан к другому устройству"
+                            detail.contains("лимит устройств") -> "Достигнут лимит устройств для этого конфига"
+                            detail.contains("другому устройству") -> "Не удалось привязать устройство к конфигу"
+                            detail.contains("истёк") -> "Срок действия пароля истёк"
+                            detail.contains("неверный пароль") -> "Неверный пароль подключения"
                             else -> "Ошибка авторизации"
                         }
                         handleCriticalError("\uD83D\uDD12 $reason. Воркеры остановлены.")

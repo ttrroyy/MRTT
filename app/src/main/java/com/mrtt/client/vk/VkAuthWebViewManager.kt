@@ -429,9 +429,15 @@ object VkAuthWebViewManager {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    internal suspend fun tryReuseCall(context: Context, hash: String, timeoutMs: Long): VkTurnCreds? =
+        authMutex.withLock {
+            silentJoinWithHeadlessWebView(context.applicationContext, hash, timeoutMs).getOrNull()
+        }
+
     private suspend fun silentJoinWithHeadlessWebView(
         context: Context,
         hash: String,
+        timeoutMs: Long = SILENT_AUTH_TIMEOUT_MS,
     ): Result<VkTurnCreds> {
         if (!hasVkSessionCookie()) {
             return Result.failure(IllegalStateException("Нет сессии VK"))
@@ -629,7 +635,7 @@ object VkAuthWebViewManager {
                 return Result.failure(IllegalStateException("Не удалось создать WebView"))
             }
 
-            return withTimeout(SILENT_AUTH_TIMEOUT_MS) {
+            return withTimeout(timeoutMs) {
                 deferred.await()
             }
         } catch (e: TimeoutCancellationException) {

@@ -39,7 +39,6 @@ data class ManagedServer(
     val sshPort: String,
     val dns1: String,
     val dns2: String,
-    val adminPassword: String,
     val adminApiToken: String = "",
     val adminCertPin: String = "",
     val dtlsPort: Int = 56000,
@@ -130,7 +129,6 @@ class ServersStore(context: Context) {
             sshPort = prefs[sshPortKey(id)] ?: "22",
             dns1 = prefs[dns1Key(id)] ?: "1.1.1.1",
             dns2 = prefs[dns2Key(id)] ?: "1.0.0.1",
-            adminPassword = secureStore.decrypt(prefs[adminPasswordEncKey(id)]) ?: "",
             adminApiToken = secureStore.decrypt(prefs[adminApiTokenEncKey(id)]) ?: "",
             adminCertPin = prefs[adminCertPinKey(id)] ?: "",
             dnsDomain = prefs[dnsDomainKey(id)] ?: "",
@@ -180,7 +178,7 @@ class ServersStore(context: Context) {
             prefs[sshPortKey(server.id)] = server.sshPort
             prefs[dns1Key(server.id)] = server.dns1
             prefs[dns2Key(server.id)] = server.dns2
-            prefs[adminPasswordEncKey(server.id)] = secureStore.encrypt(server.adminPassword)
+            prefs.remove(adminPasswordEncKey(server.id))
             prefs[adminApiTokenEncKey(server.id)] = secureStore.encrypt(server.adminApiToken)
             prefs[adminCertPinKey(server.id)] = server.adminCertPin
             prefs[dnsDomainKey(server.id)] = server.dnsDomain
@@ -282,7 +280,6 @@ class ServersStore(context: Context) {
                 sshPort = settings.deploySshPort.first().ifBlank { "22" },
                 dns1 = settings.deployDns1.first(),
                 dns2 = settings.deployDns2.first(),
-                adminPassword = settings.deployMainPassword.first(),
                 dtlsPort = settings.serverDtlsPort.first(),
                 wgPort = settings.serverWgPort.first(),
                 manualPortsEnabled = settings.manualPortsEnabled.first(),
