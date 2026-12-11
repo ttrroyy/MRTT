@@ -132,16 +132,22 @@ func main() {
 	}()
 
 	var pauseFlag int32
+	httpPingCommands := make(chan string, 3)
 
 	// STDIN для PAUSE/RESUME/STOP и CAPTCHA_RESULT
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if !strings.Contains(line, "error:tunnel stopped") {
+			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
+			case strings.HasPrefix(line, "HTTP_PING|"):
+				select {
+				case httpPingCommands <- strings.TrimPrefix(line, "HTTP_PING|"):
+				default:
+				}
 			case line == "PAUSE":
 				atomic.StoreInt32(&pauseFlag, 1)
 			case line == "RESUME":
@@ -468,6 +474,7 @@ func main() {
 		disp = NewDispatcher(ctx, localConn, stats)
 	}
 	defer disp.Shutdown()
+	go serveHTTPPingCommands(ctx, disp, httpPingCommands, os.Stdout)
 
 	configCh := make(chan string, 1)
 	configDone := make(chan struct{})

@@ -2,10 +2,6 @@ package com.mrtt.client
 
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
@@ -90,35 +86,6 @@ internal class TunnelHttpConnection(url: URL, private val probe: Boolean = false
                 if (tunnel) TunnelHttpConnection(url, limit = limit, tunnelSocket = socket)
                 else url.openConnection() as HttpURLConnection
             }
-        }
-
-        internal suspend fun measure(target: String): Long = withContext(Dispatchers.IO) {
-            val url = try { URL(target) } catch (_: java.net.MalformedURLException) { return@withContext -1L }
-            val readyDeadline = android.os.SystemClock.elapsedRealtime() + 1_200
-            while (TunnelManager.running.value) {
-                val socket = TunnelManager.serviceHttpSocket
-                if (socket != null) {
-                    val connection = TunnelHttpConnection(url, probe = true, tunnelSocket = socket)
-                    try {
-                        if (connection.responseCode in 100..599) {
-                            return@withContext connection.response?.optLong("milliseconds", -1L) ?: -1L
-                        }
-                        return@withContext -1L
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: IOException) {
-                        if (e is java.net.SocketTimeoutException) return@withContext -1L
-                    } catch (e: Exception) {
-                        android.util.Log.d("TunnelHttpConnection", "Active tunnel probe failed: ${e.javaClass.simpleName}")
-                        return@withContext -1L
-                    } finally {
-                        connection.disconnect()
-                    }
-                }
-                if (android.os.SystemClock.elapsedRealtime() >= readyDeadline) return@withContext -1L
-                delay(40)
-            }
-            -1L
         }
     }
 }

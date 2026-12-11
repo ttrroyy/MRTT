@@ -58,11 +58,13 @@ func (s exitSettings) table(id string) int {
 	return 0
 }
 
-// exitFor picks the exit of one config: the priority decides whether the
-// server default or the config's own choice wins when both are set.
-func (s exitSettings) exitFor(passwordID string) string {
+// A subscription member inherits its source route unless it has an explicit exit.
+func (s exitSettings) exitFor(passwordID, sourceID string) string {
 	if own := s.Configs[passwordID]; own != "" {
 		return own
+	}
+	if source := s.Configs[sourceID]; source != "" {
+		return source
 	}
 	return s.Default
 }
@@ -302,7 +304,13 @@ func syncExitRules() {
 		return
 	}
 	owners := map[netip.Addr]string{}
+	sourcesByOwner := map[string]string{}
 	dbMutex.Lock()
+	for password, entry := range db.Passwords {
+		if entry != nil && entry.SubscriptionSource != "" && db.Passwords[entry.SubscriptionSource] != nil {
+			sourcesByOwner[wrapKeyID(password)] = wrapKeyID(entry.SubscriptionSource)
+		}
+	}
 	for _, device := range db.Devices {
 		if device == nil || device.RawOwnerID == "" {
 			continue
@@ -324,7 +332,7 @@ func syncExitRules() {
 	}
 	var sources []string
 	for address, owner := range owners {
-		if owner != "" && settings.table(settings.exitFor(owner)) != 0 {
+		if owner != "" && settings.table(settings.exitFor(owner, sourcesByOwner[owner])) != 0 {
 			sources = append(sources, address.String())
 		}
 	}
@@ -333,7 +341,7 @@ func syncExitRules() {
 		return
 	}
 	for address, owner := range owners {
-		table := settings.table(settings.exitFor(owner))
+		table := settings.table(settings.exitFor(owner, sourcesByOwner[owner]))
 		if owner == "" {
 			table = 0
 		}

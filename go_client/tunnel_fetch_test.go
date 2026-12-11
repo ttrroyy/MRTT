@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,5 +91,51 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	}
 	if reply.Code != 200 || reply.Headers.Get("Profile-Title") != "through-mrtt" || reply.Millis < 1 {
 		t.Fatalf("unexpected tunneled response: %+v", reply)
+	}
+	commands := make(chan string, 1)
+	results, output := io.Pipe()
+	defer results.Close()
+	defer output.Close()
+	stop := context.AfterFunc(ctx, func() { output.Close() })
+	defer stop()
+	go serveHTTPPingCommands(ctx, dispatcher, commands, output)
+	commands <- "42|http://10.77.0.1:8080/"
+	line, err := bufio.NewReader(results).ReadString('\n')
+	numeric, found := strings.CutPrefix(strings.TrimSpace(line), "HTTP_PING_RESULT|42|")
+	ms, parseErr := strconv.ParseInt(numeric, 10, 64)
+	if err != nil || !found || parseErr != nil || ms < 1 {
+		t.Fatalf("active HTTP ping command returned %q: %v", line, err)
+	}
+}
+
+func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tun, peer := net.Pipe()
+	defer peer.Close()
+	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
+	defer dispatcher.Shutdown()
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1)}
+	dispatcher.Register(worker)
+	dispatcher.AttachTUN(tun)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = peer.SetWriteDeadline(deadline)
+	}
+	packet := make([]byte, 20)
+	packet[0] = 0x45
+	if _, err := peer.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sent := <-worker.SendCh:
+		putPktBuf(sent)
+	case sent := <-worker.PrioCh:
+		putPktBuf(sent)
+	case <-ctx.Done():
+		t.Fatal("TUN packet was not dispatched")
+	}
+	if count := dispatcher.tunReadCount.Load(); count != 1 {
+		t.Fatalf("read count = %d, want 1", count)
 	}
 }

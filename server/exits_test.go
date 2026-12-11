@@ -11,12 +11,15 @@ import (
 func TestExitPriorityAndConfigChoice(t *testing.T) {
 	s := exitSettings{Exits: []serverExit{{ID: "aaaaaaaa", Table: 2001}, {ID: "bbbbbbbb", Table: 2002}},
 		Default: "aaaaaaaa", Configs: map[string]string{"own": "bbbbbbbb", "direct": exitDirect}}
-	if s.exitFor("own") != "bbbbbbbb" || s.exitFor("none") != "aaaaaaaa" {
+	if s.exitFor("own", "") != "bbbbbbbb" || s.exitFor("none", "") != "aaaaaaaa" {
 		t.Fatal("the config exit overrides the server default, including for legacy settings")
 	}
 	s.Priority = exitPriorityConfig
-	if s.exitFor("own") != "bbbbbbbb" || s.exitFor("direct") != exitDirect || s.exitFor("none") != "aaaaaaaa" {
+	if s.exitFor("own", "") != "bbbbbbbb" || s.exitFor("direct", "own") != exitDirect || s.exitFor("none", "") != "aaaaaaaa" {
 		t.Fatal("config priority: the config exit wins, unset follows the server")
+	}
+	if s.exitFor("subscription-member", "own") != "bbbbbbbb" {
+		t.Fatal("subscription members should inherit their source exit")
 	}
 	if s.table(exitDirect) != 0 {
 		t.Fatal("direct must not route into an exit table")
