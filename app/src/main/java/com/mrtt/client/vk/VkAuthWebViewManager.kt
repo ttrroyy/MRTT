@@ -652,7 +652,7 @@ object VkAuthWebViewManager {
         }
     }
 
-    suspend fun authenticateAll(context: Context, hashes: List<String>): Map<String, VkTurnCreds> {
+    suspend fun authenticateAll(context: Context, hashes: List<String>, onReady: (Int) -> Unit): Map<String, VkTurnCreds> {
         val out = linkedMapOf<String, VkTurnCreds>()
         for (hash in hashes.distinct()) {
             val clean = stripVkUrlStatic(hash.trim())
@@ -662,6 +662,7 @@ object VkAuthWebViewManager {
                 throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
             }
             out[clean] = result.getOrThrow()
+            onReady(out.size)
         }
         return out
     }
@@ -737,7 +738,10 @@ object VkAuthWebViewManager {
     internal fun accountId(): String? = buildVkCookieHeader().split(';').asSequence().map(String::trim)
         .firstNotNullOfOrNull { cookie -> cookie.removePrefix("remixuid=").takeIf {
             cookie.startsWith("remixuid=") && it.isNotEmpty() && it.all(Char::isDigit)
-        } }
+        } } ?: vkRemixSid().takeIf(String::isNotBlank)?.let { sid ->
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(sid.toByteArray())
+            "session:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        }
 
     /** Получить access_token для VK API (автогенерация хешей звонков). */
     suspend fun obtainAccessToken(context: Context): Result<String> {

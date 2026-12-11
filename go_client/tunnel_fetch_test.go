@@ -91,3 +91,35 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 		t.Fatalf("unexpected tunneled response: %+v", reply)
 	}
 }
+
+func TestDispatcherCountsPacketReadFromTUN(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tun, peer := net.Pipe()
+	defer peer.Close()
+	dispatcher := NewDispatcherPendingTUN(ctx, NewStats())
+	defer dispatcher.Shutdown()
+	worker := &WorkerSlot{ID: 1, SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1)}
+	dispatcher.Register(worker)
+	dispatcher.AttachTUN(tun)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = peer.SetWriteDeadline(deadline)
+	}
+	packet := make([]byte, 20)
+	packet[0] = 0x45
+	if _, err := peer.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sent := <-worker.SendCh:
+		putPktBuf(sent)
+	case sent := <-worker.PrioCh:
+		putPktBuf(sent)
+	case <-ctx.Done():
+		t.Fatal("TUN packet was not dispatched")
+	}
+	if count := dispatcher.tunReadCount.Load(); count != 1 {
+		t.Fatalf("read count = %d, want 1", count)
+	}
+}

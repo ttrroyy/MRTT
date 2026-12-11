@@ -31,16 +31,9 @@ object PingHelper {
         pingSlots.withPermit {
             val store = SettingsStore(context)
             val url = store.httpProbeUrl.first()
-            if (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
-                val current = store.savedConnection()
-                if (TunnelManager.running.value && TunnelManager.matchesConnectedProfile(profile)) {
-                    return@withPermit TunnelHttpConnection.measure(url)
-                }
-                if (!TunnelManager.running.value) return@withPermit -1L
-                // RAW replies are distributed between workers registered to the same IP.
-                if (PeerAddress.host(current.peer).equals(PeerAddress.host(profile.peer), ignoreCase = true)) {
-                    return@withPermit -1L
-                }
+            if (TunnelManager.matchesConnectedProfile(profile) &&
+                (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value)) {
+                return@withPermit TunnelHttpConnection.measure(url)
             }
             runPing(context, profile, null, url)
         }
@@ -82,7 +75,7 @@ object PingHelper {
             if (httpUrl == null) cmd += "-ping-only"
             else {
                 val androidId = android.provider.Settings.Secure.getString(
-                    context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: return@withContext -1L
+                    context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
                 cmd += listOf("-http-probe", httpUrl, "-device-id", androidId, "-listen", "127.0.0.1:0")
             }
             if (binding == null) {
@@ -98,10 +91,9 @@ object PingHelper {
                     "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
             } else if (binding == null) {
                 vkPingMutex.withLock {
-                    if (TunnelManager.running.value || TunnelManager.isConnecting.value) return@withContext -1L
-                    val hash = VkCallHashGenerator.generateHashes(context, 1).getOrThrow().first()
-                    val credentials = VkAuthWebViewManager.authenticate(context, hash).getOrThrow()
-                    val file = VkAuthWebViewManager.writeCredsFile(context, mapOf(hash to credentials), temporary = true)
+                    val credentials = VkCallHashGenerator.connectionCredentials(context, 1) {}
+                    val hash = credentials.keys.single()
+                    val file = VkAuthWebViewManager.writeCredsFile(context, credentials, temporary = true)
                     credsFile = file
                     cmd += listOf("-vk", hash, "-vk-creds-file", file.absolutePath)
                 }
@@ -168,6 +160,9 @@ object PingHelper {
             }
 
             val measuredMs = timeMs.get()
+            if (measuredMs < 0 && !pingProcess.isAlive) {
+                android.util.Log.w("PingHelper", "MRTT probe exited with code ${pingProcess.exitValue()}")
+            }
             android.util.Log.d("PingHelper", "Process finished: timeMs=$measuredMs")
 
             if (measuredMs != -1L) {

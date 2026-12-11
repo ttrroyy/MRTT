@@ -1,11 +1,12 @@
 package com.mrtt.client
 
 import android.content.Context
-import android.os.SystemClock
 import android.webkit.WebSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -24,55 +25,61 @@ object VkCallHashGenerator {
     private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
     private const val CALLS_CACHE_MS = 6 * 60 * 60 * 1000L
 
+    private val callsMutex = Mutex()
+
     internal suspend fun connectionCredentials(
         context: Context,
         count: Int,
         onProgress: (String) -> Unit,
     ): Map<String, VkTurnCreds> = withContext(Dispatchers.IO) {
-        val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-        val account = VkAuthWebViewManager.accountId().orEmpty()
-        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
-        val secrets = SecureStringStore(context)
-        val now = System.currentTimeMillis()
-        val cached = if (account.isNotEmpty() && prefs.getString("calls_account", null) == account &&
-            now < prefs.getLong("calls_until", 0)) {
-            runCatching {
-                val json = JSONArray(secrets.decrypt(prefs.getString("calls", null)).orEmpty())
-                List(json.length().coerceAtMost(SettingsStore.MAX_VK_HASHES)) { json.getString(it) }
-                    .filter { it.length >= 16 }.distinct().take(total)
-            }.getOrDefault(emptyList())
-        } else emptyList()
+        callsMutex.withLock {
+            val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
+            val account = VkAuthWebViewManager.accountId().orEmpty()
+            val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+            val secrets = SecureStringStore(context)
+            val now = System.currentTimeMillis()
+            val cached = if (account.isNotEmpty() && prefs.getString("calls_account", null) == account &&
+                now < prefs.getLong("calls_until", 0)) {
+                runCatching {
+                    val json = JSONArray(secrets.decrypt(prefs.getString("calls", null)).orEmpty())
+                    List(json.length().coerceAtMost(SettingsStore.MAX_VK_HASHES)) { json.getString(it) }
+                        .filter { it.length >= 16 }.distinct()
+                }.getOrDefault(emptyList())
+            } else emptyList()
 
-        val credentials = linkedMapOf<String, VkTurnCreds>()
-        if (cached.isNotEmpty()) {
-            onProgress("VK: проверяем сохранённые звонки…")
-            val deadline = SystemClock.elapsedRealtime() + 15_000
-            for (hash in cached) {
-                val remaining = deadline - SystemClock.elapsedRealtime()
-                if (remaining <= 0) break
-                val turn = VkAuthWebViewManager.tryReuseCall(context, hash, minOf(remaining, 7_000))
+            val credentials = linkedMapOf<String, VkTurnCreds>()
+            val remaining = cached.toMutableList()
+            while (credentials.size < total && remaining.isNotEmpty()) {
+                onProgress("VK: звонки ${credentials.size}/$total · проверяем сохранённые")
+                val hash = remaining.removeAt(0)
+                val turn = VkAuthWebViewManager.tryReuseCall(context, hash, 7_000)
                 if (turn != null) credentials[hash] = turn
             }
-        }
 
-        val missing = total - credentials.size
-        if (missing > 0) {
-            onProgress("VK: создаём звонки ($missing)…")
-            val fresh = generateHashes(context, missing).getOrThrow()
-            onProgress("VK: получаем TURN для звонков…")
-            credentials.putAll(VkAuthWebViewManager.authenticateAll(context, fresh))
-        }
-        if (account.isNotEmpty() && credentials.isNotEmpty()) {
-            runCatching {
-                prefs.edit().putString("calls_account", account)
-                    .putString("calls", secrets.encrypt(JSONArray(credentials.keys.toList()).toString()))
-                    .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
+            val reused = credentials.size
+            if (reused < total) {
+                onProgress("VK: звонки $reused/$total · создаём недостающие")
+                val fresh = generateHashes(context, total - reused) { created ->
+                    onProgress("VK: звонки ${reused + created}/$total · создаём недостающие")
+                }.getOrThrow()
+                onProgress("VK: TURN $reused/$total")
+                credentials.putAll(VkAuthWebViewManager.authenticateAll(context, fresh) { ready ->
+                    onProgress("VK: TURN ${reused + ready}/$total")
+                })
             }
+            onProgress("VK: готово ${credentials.size}/$total · повторно использовано $reused")
+            if (account.isNotEmpty() && credentials.isNotEmpty()) {
+                runCatching {
+                    prefs.edit().putString("calls_account", account)
+                        .putString("calls", secrets.encrypt(JSONArray((credentials.keys + remaining).take(SettingsStore.MAX_VK_HASHES)).toString()))
+                        .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
+                }
+            }
+            credentials
         }
-        credentials
     }
 
-    suspend fun generateHashes(context: Context, count: Int = 1): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun generateHashes(context: Context, count: Int = 1, onCreated: (Int) -> Unit = {}): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
             return@withContext Result.failure(IllegalStateException("Сначала войдите в аккаунт VK"))
         }
@@ -118,6 +125,7 @@ object VkCallHashGenerator {
                 )
             }
             hashes.add(hash)
+            onCreated(hashes.size)
         }
         Result.success(hashes)
     }
