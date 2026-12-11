@@ -1,6 +1,7 @@
 package com.mrtt.client
 
 import android.content.Context
+import android.os.SystemClock
 import android.webkit.WebSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -10,6 +11,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -20,6 +22,55 @@ object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
     private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
+    private const val CALLS_CACHE_MS = 6 * 60 * 60 * 1000L
+
+    internal suspend fun connectionCredentials(
+        context: Context,
+        count: Int,
+        onProgress: (String) -> Unit,
+    ): Map<String, VkTurnCreds> = withContext(Dispatchers.IO) {
+        val total = count.coerceIn(1, SettingsStore.MAX_VK_HASHES)
+        val account = VkAuthWebViewManager.accountId().orEmpty()
+        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+        val secrets = SecureStringStore(context)
+        val now = System.currentTimeMillis()
+        val cached = if (account.isNotEmpty() && prefs.getString("calls_account", null) == account &&
+            now < prefs.getLong("calls_until", 0)) {
+            runCatching {
+                val json = JSONArray(secrets.decrypt(prefs.getString("calls", null)).orEmpty())
+                List(json.length().coerceAtMost(SettingsStore.MAX_VK_HASHES)) { json.getString(it) }
+                    .filter { it.length >= 16 }.distinct().take(total)
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val credentials = linkedMapOf<String, VkTurnCreds>()
+        if (cached.isNotEmpty()) {
+            onProgress("VK: проверяем сохранённые звонки…")
+            val deadline = SystemClock.elapsedRealtime() + 15_000
+            for (hash in cached) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) break
+                val turn = VkAuthWebViewManager.tryReuseCall(context, hash, minOf(remaining, 7_000))
+                if (turn != null) credentials[hash] = turn
+            }
+        }
+
+        val missing = total - credentials.size
+        if (missing > 0) {
+            onProgress("VK: создаём звонки ($missing)…")
+            val fresh = generateHashes(context, missing).getOrThrow()
+            onProgress("VK: получаем TURN для звонков…")
+            credentials.putAll(VkAuthWebViewManager.authenticateAll(context, fresh))
+        }
+        if (account.isNotEmpty() && credentials.isNotEmpty()) {
+            runCatching {
+                prefs.edit().putString("calls_account", account)
+                    .putString("calls", secrets.encrypt(JSONArray(credentials.keys.toList()).toString()))
+                    .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
+            }
+        }
+        credentials
+    }
 
     suspend fun generateHashes(context: Context, count: Int = 1): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!VkAuthWebViewManager.hasVkSessionCookie()) {
@@ -93,7 +144,8 @@ object VkCallHashGenerator {
     }
 
     fun forgetToken(context: Context) {
-        context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit()
+            .remove("token").remove("account").remove("until").apply()
     }
 
     // As proxy-turn-vk-android: the web token by cookies without windows, then the OAuth chain, the window last.

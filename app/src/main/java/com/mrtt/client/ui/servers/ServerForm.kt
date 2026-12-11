@@ -38,7 +38,7 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
     val initial = server ?: ManagedServer(
         id = "", name = "", ip = "", sshLogin = "root", sshPassword = "", sshUseKey = false,
         sshPrivateKey = "", sshKeyPassphrase = "", sshKeyName = "", sshPort = "22",
-        dns1 = "1.1.1.1", dns2 = "1.0.0.1", adminPassword = "",
+        dns1 = "1.1.1.1", dns2 = "1.0.0.1",
     )
     var form by remember(serverId) { mutableStateOf(initial) }
     var udp by remember(serverId) { mutableStateOf(initial.dtlsPort.toString()) }
@@ -70,8 +70,6 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
     val portsClash = serverPortsClash(ports)
     val valid = form.ip.isNotBlank() && form.sshLogin.isNotBlank() &&
         ports.all { it in 1..65535 } && !portsClash &&
-        form.adminPassword.length in 1..256 && form.adminPassword.trim() == form.adminPassword &&
-        form.adminPassword.none { it == '|' || it.isISOControl() } &&
         (if (form.sshUseKey) form.sshPrivateKey.isNotBlank() else form.sshPassword.isNotEmpty()) &&
         (form.dnsDomain.isBlank() || validTunnelDomain(form.dnsDomain))
     MrttDialog(
@@ -119,7 +117,6 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                     }
                     Switch(checked = form.docker, onCheckedChange = { form = form.copy(docker = it) }, enabled = !saving)
                 }
-                ServerField(form.adminPassword, { form = form.copy(adminPassword = it) }, "Пароль владельца", secret = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ServerField(form.dns1, { form = form.copy(dns1 = it) }, "DNS 1", Modifier.weight(1f))
                     ServerField(form.dns2, { form = form.copy(dns2 = it) }, "DNS 2", Modifier.weight(1f))

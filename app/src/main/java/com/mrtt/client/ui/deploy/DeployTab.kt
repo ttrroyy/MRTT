@@ -482,7 +482,6 @@ private suspend fun performDeploy(
     context: Context,
     host: String, user: String, port: Int,
     sshAuth: SshAuth,
-    mainPass: String, adminId: String, botToken: String,
     adminApiToken: String,
     dtlsPort: Int, directPort: Int?, rawPort: Int?, dns1: String, dns2: String,
     dnsTunnelDomain: String,
@@ -515,7 +514,6 @@ private suspend fun performDeploy(
         val serverFile = File(staging, "mrtt-server")
         val adminTokenFile = File(staging, "mrtt-admin.token")
         val mdttFile = File(staging, "mdtt-server")
-        val mainPasswordFile = File(staging, "mrtt-main.password")
         try {
             context.assets.open("deploy.sh").use { inp -> FileOutputStream(scriptFile).use { out -> inp.copyTo(out) } }
             context.assets.open("server-linux-$serverArch").use { inp -> FileOutputStream(serverFile).use { out -> inp.copyTo(out) } }
@@ -523,7 +521,6 @@ private suspend fun performDeploy(
                 context.assets.open("mdtt-server-linux-$serverArch").use { inp -> FileOutputStream(mdttFile).use { out -> inp.copyTo(out) } }
             }
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
-            FileOutputStream(mainPasswordFile).use { it.write(mainPass.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
             DeployManager.writeError("Assets extraction failed: ${e.message}")
             status = "Ошибка: файлы не найдены в assets"
@@ -537,7 +534,7 @@ private suspend fun performDeploy(
                 remoteStaging = it
             }
         }
-        val files = listOf(scriptFile, serverFile, adminTokenFile, mainPasswordFile, mdttFile).filter { it.exists() }
+        val files = listOf(scriptFile, serverFile, adminTokenFile, mdttFile).filter { it.exists() }
         runInterruptible { ssh.upload(files, remoteDir) }
 
         onProgress(0.08f, "Установка...")
@@ -664,9 +661,6 @@ internal suspend fun performMultiDeploy(
                 user = effectiveLogin,
                 port = server.sshPort.toIntOrNull() ?: 22,
                 sshAuth = sshAuth,
-                mainPass = server.adminPassword,
-                adminId = "",
-                botToken = "",
                 adminApiToken = deployToken,
                 dtlsPort = effectiveDtlsPort,
                 directPort = effectiveDirectPort,

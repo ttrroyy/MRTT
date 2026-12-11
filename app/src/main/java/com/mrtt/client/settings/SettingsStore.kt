@@ -542,9 +542,6 @@ class SettingsStore(context: Context) {
     val diagKey: Flow<String> = dataStore.data.map {
         readSecret(it, DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED)
     }
-    val deployMainPassword: Flow<String> = dataStore.data.map {
-        readSecret(it, DEPLOY_MAIN_PASSWORD_ENCRYPTED, DEPLOY_MAIN_PASSWORD)
-    }
     val deployAdminId: Flow<String> = dataStore.data.map {
         readSecret(it, DEPLOY_ADMIN_ID_ENCRYPTED, DEPLOY_ADMIN_ID)
     }
@@ -1003,16 +1000,6 @@ class SettingsStore(context: Context) {
         }
     }
     
-    // ═══ Сохранение секретов деплоя ═══
-    suspend fun saveDeploySecrets(mainPass: String, adminId: String, botToken: String, sshPort: String) {
-        dataStore.edit { prefs ->
-            prefs.putSecret(DEPLOY_MAIN_PASSWORD_ENCRYPTED, DEPLOY_MAIN_PASSWORD, mainPass)
-            prefs.putSecret(DEPLOY_ADMIN_ID_ENCRYPTED, DEPLOY_ADMIN_ID, adminId)
-            prefs.putSecret(DEPLOY_BOT_TOKEN_ENCRYPTED, DEPLOY_BOT_TOKEN, botToken)
-            prefs[DEPLOY_SSH_PORT] = sshPort
-        }
-    }
-
     // ═══ Сохранение режима обхода капчи ═══
     suspend fun saveCaptchaMode(mode: String) {
         dataStore.edit { prefs ->
@@ -1160,7 +1147,8 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs ->
             prefs.migrateSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD)
             prefs.migrateSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD)
-            prefs.migrateSecret(DEPLOY_MAIN_PASSWORD_ENCRYPTED, DEPLOY_MAIN_PASSWORD)
+            prefs.remove(DEPLOY_MAIN_PASSWORD_ENCRYPTED)
+            prefs.remove(DEPLOY_MAIN_PASSWORD)
             prefs.migrateSecret(DEPLOY_ADMIN_ID_ENCRYPTED, DEPLOY_ADMIN_ID)
             prefs.migrateSecret(DEPLOY_BOT_TOKEN_ENCRYPTED, DEPLOY_BOT_TOKEN)
             prefs.migrateSecret(SOCKS_PASSWORD_ENCRYPTED, SOCKS_PASSWORD)

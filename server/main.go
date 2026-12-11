@@ -38,8 +38,9 @@ func main() {
 	adminCert := flag.String("admin-cert", "", "TLS сертификат admin API")
 	adminKey := flag.String("admin-key", "", "TLS ключ admin API")
 	configDir := flag.String("config-dir", "/etc/mrtt", "директория конфигурации")
-	mainPass := flag.String("password", "", "пароль владельца")
-	mainPassFile := flag.String("password-file", "", "файл пароля владельца")
+	mainPass := flag.String("password", "", "ключ доступа для старой конфигурации")
+	mainPassFile := flag.String("password-file", "", "файл ключа доступа для старой конфигурации")
+	legacyAccessFile := flag.String("import-legacy-access-file", "", "перенести прежний ключ в обычный профиль и завершить работу")
 	dnsFlag := flag.String("dns", "8.8.8.8", "DNS серверы для клиентов")
 	iface := flag.String("iface", "", "имя TUN (в режиме --instance: mrtt1)")
 	tunAddr := flag.String("tun-addr", "", "IPv4-адрес TUN в формате CIDR (/16–/24)")
@@ -202,6 +203,17 @@ func main() {
 		log.Fatalf("[CONFIG] каталог конфигурации занят или недоступен: %v", err)
 	}
 	defer configLock.Close()
+	if *legacyAccessFile != "" {
+		password, err := loadOptionalSecret("", *legacyAccessFile)
+		if err != nil {
+			log.Fatalf("[DB] Не удалось прочитать прежний ключ: %v", err)
+		}
+		initDB(*configDir, "")
+		if err := importLegacyAccess(password); err != nil {
+			log.Fatalf("[DB] Не удалось перенести прежний ключ: %v", err)
+		}
+		return
+	}
 	netNS, err := os.Readlink("/proc/self/ns/net")
 	if err != nil {
 		log.Fatalf("[CONFIG] network namespace: %v", err)
@@ -217,7 +229,7 @@ func main() {
 	dns = *dnsFlag
 	mainPasswordValue, err := loadOptionalSecret(*mainPass, *mainPassFile)
 	if err != nil {
-		log.Fatalf("[CONFIG] Пароль владельца: %v", err)
+		log.Fatalf("[CONFIG] Ключ доступа: %v", err)
 	}
 	if *desired != "" && (!*noWeb || *listenRaw != "") {
 		log.Fatal("[CONFIG] --desired требует --no-web; несовместим с --listen-raw")
@@ -406,9 +418,6 @@ func main() {
 	cert, certErr := selfsign.GenerateSelfSigned()
 	if certErr != nil {
 		log.Fatalf("[DTLS] Не удалось создать сертификат: %v", certErr)
-	}
-	if serverWrapKeys.Count() == 0 && *desired == "" {
-		log.Fatalf("[WRAP] нет активных паролей для WRAP")
 	}
 
 	wrapListener, err := listenWrapped("dtls", addr, serverWrapKeys)

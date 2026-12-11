@@ -62,6 +62,7 @@ internal fun ConnectionHome(
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val starting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
     val reconnecting by TunnelManager.isReconnecting.collectAsStateWithLifecycle()
+    val stats by TunnelManager.stats.collectAsStateWithLifecycle()
     val colors = MaterialTheme.colorScheme
     val busy = starting || reconnecting
     val action = when {
@@ -93,6 +94,7 @@ internal fun ConnectionHome(
                 }
                 Text(
                     when {
+                        busy && stats.startsWith("VK:") -> stats
                         reconnecting -> "Переподключение"
                         starting -> "Подключение"
                         running -> "Подключено"

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -18,6 +19,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.mrtt.client.AdminApiClient
 import com.mrtt.client.LegacyMrttLink
@@ -41,6 +43,8 @@ private data class AccessSubscription(
     val enabled: Boolean = true,
     val legacy: Boolean = false,
     val groupId: String = "",
+    val maxDevices: Int = 0,
+    val expiresAt: Long? = null,
 )
 
 private fun JSONObject.strings(name: String): Map<String, String> = optJSONObject(name)?.let { obj ->
@@ -61,7 +65,8 @@ private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<
         AccessSubscription(item.getString("id"), item.getString("name"),
             configs.map { it.getString("source") }.toSet(), item.strings("accounts"),
             item.optString("provider", "vk"), configs.map(AdminApiClient::parsePassword), item.getBoolean("enabled"),
-            groupId = item.optString("group_id"))
+            groupId = item.optString("group_id"), maxDevices = item.optInt("max_devices"),
+            expiresAt = item.optLong("expires_at").takeUnless { item.isNull("expires_at") })
     }.sortedBy { it.name.lowercase() }
 }
 
@@ -103,7 +108,7 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
     suspend fun applyDefaults(subscription: AccessSubscription) {
         for (entry in subscription.members) {
             val secondsLeft = entry.expiresAt - System.currentTimeMillis() / 1000
-            val days = ((secondsLeft + 86_399) / 86_400).coerceIn(1, 365).toInt()
+            val days = if (entry.expiresAt == 0L) 365 else ((secondsLeft + 86_399) / 86_400).coerceIn(1, 365).toInt()
             bindConfigAccounts(context, server, subscription.accounts, days, entry.password)
             setConfigDefaultProvider(context, server, entry.password, subscription.provider)
         }
@@ -206,11 +211,26 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
             var provider by remember { mutableStateOf(initial.provider) }
             var exit by remember { mutableStateOf<String?>(null) }
             var groupId by remember { mutableStateOf(initial.groupId) }
+            var deviceLimit by remember { mutableStateOf(initial.maxDevices.toString()) }
+            var daysInput by remember { mutableStateOf("") }
+            val maxDevices = deviceLimit.trim().toIntOrNull()?.takeIf { it in -1..10000 }
+            val days = daysInput.trim().toIntOrNull()?.takeIf { it in 0..365 }
             val candidates = profiles.filterNot { it.isDeactivated }
             MrttDialog(onDismissRequest = { if (!saving) editing = null }, title = { Text("Подписка MRTT") }, text = {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name, { name = it.take(100) }, Modifier.fillMaxWidth(),
                         label = { Text("Название") }, singleLine = true)
+                    OutlinedTextField(deviceLimit, { deviceLimit = it.take(6) }, Modifier.fillMaxWidth(),
+                        label = { Text("Лимит устройств подписки") }, singleLine = true,
+                        supportingText = { Text("0 — лимиты исходных конфигов, −1 — без лимита") })
+                    OutlinedTextField(daysInput, { daysInput = it.take(3) }, Modifier.fillMaxWidth(),
+                        label = { Text("Срок действия, дней") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        supportingText = { Text(when (val expiry = initial.expiresAt) {
+                            null -> "Пусто — срок исходных конфигов, 0 — бессрочно"
+                            0L -> "Бессрочно. Пусто — сохранить текущий срок"
+                            else -> "До ${java.text.DateFormat.getDateInstance().format(java.util.Date(expiry * 1000))}. Пусто — сохранить"
+                        }) })
                     if (initial.legacy) Text("Старые ссылки используют пароль исходного конфига. Раздайте новую ссылку после переиздания.")
                     AccountSlots(server, accounts, provider, !saving, { accounts = it }, { provider = it })
                     if (routingGroups.isNotEmpty()) MrttChoice("Маршрутизация", groupId,
@@ -234,12 +254,15 @@ internal fun AccessSubscriptions(server: ManagedServer, profiles: List<AdminApiC
                     if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.error)
                 }
             }, confirmButton = {
-                Button(enabled = !saving && name.isNotBlank() && candidates.any { it.password in sources }, onClick = {
+                Button(enabled = !saving && name.isNotBlank() && maxDevices != null &&
+                    (daysInput.isBlank() || days != null) && candidates.any { it.password in sources }, onClick = {
                     perform {
                         val chosen = sources.intersect(candidates.mapTo(hashSetOf()) { it.password })
                         val update = initial.copy(name = name.trim(), sources = chosen, accounts = accounts, provider = provider,
                             groupId = groupId)
-                        val result = server.subscriptions(update.request("save"))
+                        val request = update.request("save").put("max_devices", maxDevices)
+                        if (days != null) request.put("days", days)
+                        val result = server.subscriptions(request)
                         val saved = result.first { it.id == initial.id }
                         applyDefaults(saved)
                         exit?.let { setSubscriptionExit(context, server, saved.members.map { member -> member.password }, it) }

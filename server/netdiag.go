@@ -440,8 +440,11 @@ func diagPasswordStatusLocked(password, deviceID string) string {
 	if isPasswordExpired(entry) {
 		return diagStatusExpired
 	}
-	if deviceID != "" && !entry.wouldBindDevice(deviceID) {
-		return diagStatusDeviceLimit
+	if deviceID != "" {
+		key := rawDeviceKeyLocked(deviceID, password, false, entry)
+		if !entry.wouldBindDevice(key) || !subscriptionAllowsDeviceLocked(entry, key, deviceID) {
+			return diagStatusDeviceLimit
+		}
 	}
 	return diagStatusOK
 }

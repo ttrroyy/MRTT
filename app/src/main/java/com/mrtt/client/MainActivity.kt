@@ -328,7 +328,7 @@ fun MainScreen(
     val includeBetaUpdates by settingsStore.includeBetaUpdates.collectAsStateWithLifecycle(initialValue = false)
     val interfaceRole by settingsStore.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
     val isAdminInterface = interfaceRole == "admin"
-    val autoSwitchToLogs by settingsStore.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
+    val autoSwitchToLogs by settingsStore.autoSwitchToLogs.collectAsStateWithLifecycle<Boolean?>(initialValue = null)
     var pendingSwitchToLogs by remember { mutableStateOf(false) }
     val activeNavItems = remember(isAdminInterface) {
         navItems.filter { isAdminInterface || it.id != 1 }
@@ -344,9 +344,10 @@ fun MainScreen(
     }
 
     LaunchedEffect(pendingSwitchToLogs, autoSwitchToLogs) {
-        if (pendingSwitchToLogs && autoSwitchToLogs) {
+        val openLogs = autoSwitchToLogs ?: return@LaunchedEffect
+        if (pendingSwitchToLogs) {
             pendingSwitchToLogs = false
-            selectedTab = 4
+            if (openLogs) selectedTab = 4
         }
     }
 
@@ -525,7 +526,6 @@ fun MainScreen(
                         2 -> MrttProfiles(
                             state = profileList,
                             store = profilesStore,
-                            servers = servers.orEmpty(),
                             hideAddress = hideProfileAddress,
                             scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,

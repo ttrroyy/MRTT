@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -390,8 +393,23 @@ func (r *rawRouter) writeUplink(pkt []byte) error {
 	return err
 }
 
+// rawDeviceKeyLocked keeps existing bindings and scopes new records to their credential.
+func rawDeviceKeyLocked(deviceID, password string, isMain bool, entry *PasswordEntry) string {
+	mac := hmac.New(sha256.New, []byte(password))
+	_, _ = mac.Write([]byte("MRTT-RAW-DEVICE-v1\x00" + deviceID))
+	scoped := "raw:" + hex.EncodeToString(mac.Sum(nil))
+	if db.Devices[scoped] != nil || passwordEntryHasDevice(entry, scoped) {
+		return scoped
+	}
+	if (db.Devices[deviceID] != nil || passwordEntryHasDevice(entry, deviceID)) &&
+		authorizeDeviceOwnerLocked(deviceID, password, isMain, entry) {
+		return deviceID
+	}
+	return scoped
+}
+
 // authorizeRawLocked checks the device owner before binding or updating a device.
-func authorizeRawLocked(deviceID, password string, getConfig bool) (string, *appRouting, string) {
+func authorizeRawLocked(wireDeviceID, password string, getConfig bool) (string, *appRouting, string) {
 	var routing *appRouting
 	isMain := password != "" && password == db.MainPassword
 	entry := db.Passwords[password]
@@ -405,6 +423,7 @@ func authorizeRawLocked(deviceID, password string, getConfig bool) (string, *app
 			return "", routing, "DENIED:deactivated"
 		}
 	}
+	deviceID := rawDeviceKeyLocked(wireDeviceID, password, isMain, entry)
 	if !authorizeDeviceOwnerLocked(deviceID, password, isMain, entry) {
 		return "", routing, "DENIED:device_mismatch"
 	}
@@ -424,7 +443,10 @@ func authorizeRawLocked(deviceID, password string, getConfig bool) (string, *app
 	var updatedEntry PasswordEntry
 	changedBinding := false
 	if !isMain {
-		if (getConfig && !entry.wouldBindDevice(deviceID)) || (!getConfig && !passwordEntryHasDevice(entry, deviceID)) {
+		if !entry.wouldBindDevice(deviceID) || !subscriptionAllowsDeviceLocked(entry, deviceID, wireDeviceID) {
+			return "", routing, "DENIED:device_limit"
+		}
+		if !getConfig && !passwordEntryHasDevice(entry, deviceID) {
 			return "", routing, "DENIED:device_mismatch"
 		}
 		updatedEntry = *entry
@@ -444,8 +466,14 @@ func authorizeRawLocked(deviceID, password string, getConfig bool) (string, *app
 		updatedDevice.DeviceID = deviceID
 	}
 	owner := wrapKeyID(password)
-	if changedBinding || updatedDevice.RawIP != address || updatedDevice.RawOwnerID != owner || updatedDevice.OwnerID != owner {
+	subscriptionDevice := ""
+	if !isMain && entry.SubscriptionID != "" {
+		subscriptionDevice = subscriptionDeviceID(entry.SubscriptionID, wireDeviceID)
+	}
+	if changedBinding || updatedDevice.RawIP != address || updatedDevice.RawOwnerID != owner ||
+		updatedDevice.OwnerID != owner || updatedDevice.SubscriptionDeviceID != subscriptionDevice {
 		updatedDevice.RawIP, updatedDevice.RawOwnerID, updatedDevice.OwnerID = address, owner, owner
+		updatedDevice.SubscriptionDeviceID = subscriptionDevice
 		db.Devices[deviceID] = &updatedDevice
 		if !isMain {
 			db.Passwords[password] = &updatedEntry
@@ -518,14 +546,16 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	}
 
 	dbMutex.Lock()
-	assignedIP, routing, denial := authorizeRawLocked(deviceID, password, isGetConf)
+	wireDeviceID := deviceID
+	assignedIP, routing, denial := authorizeRawLocked(wireDeviceID, password, isGetConf)
 	if denial != "" {
 		dbMutex.Unlock()
 		clientConn.Write([]byte(denial))
 		return
 	}
-	untrackCredential := trackCredentialConnection(password, deviceID, clientConn)
 	ownerPassword := db.MainPassword
+	deviceID = rawDeviceKeyLocked(wireDeviceID, password, password == ownerPassword, db.Passwords[password])
+	untrackCredential := trackCredentialConnection(password, deviceID, clientConn)
 	dbMutex.Unlock()
 	defer untrackCredential()
 
@@ -627,7 +657,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			_ = clientConn.SetWriteDeadline(time.Time{})
 			continue
 		}
-		if string((*b)[:nn]) == "DISCONNECT_RAW:"+deviceID {
+		if string((*b)[:nn]) == "DISCONNECT_RAW:"+wireDeviceID {
 			_ = clientConn.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 			_, _ = clientConn.Write([]byte("RAW_DISCONNECTED"))
 			return

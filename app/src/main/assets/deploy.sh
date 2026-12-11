@@ -9,7 +9,7 @@
 set -uo pipefail
 readonly UPLOAD_DIR="${MRTT_UPLOAD_DIR:-}"
 
-readonly SCRIPT_VERSION="1.9"
+readonly SCRIPT_VERSION="2.1"
 readonly LOG_FILE="/var/log/mrtt-install.log"
 readonly DTLS_PORT="${MRTT_DTLS_PORT:-56000}"
 readonly SSH_PORT="${MRTT_SSH_PORT:-22}"
@@ -169,7 +169,10 @@ check_upload_directory() {
     [[ "$owner" = 0 || "$owner" = "${SUDO_UID:-0}" ]] && [ "$mode" = 700 ] ||
         die "Каталог установки должен принадлежать root или SSH-пользователю и иметь права 0700"
     for file in mrtt-server mrtt-admin.token mrtt-main.password mdtt-server; do
-        [ "$file" != mdtt-server ] || [ -e "$UPLOAD_DIR/$file" ] || [ -L "$UPLOAD_DIR/$file" ] || continue
+        if [[ "$file" == mdtt-server || "$file" == mrtt-main.password ]] &&
+            [ ! -e "$UPLOAD_DIR/$file" ] && [ ! -L "$UPLOAD_DIR/$file" ]; then
+            continue
+        fi
         [ -f "$UPLOAD_DIR/$file" ] && [ ! -L "$UPLOAD_DIR/$file" ] &&
             [ "$(stat -c %u -- "$UPLOAD_DIR/$file")" = "$owner" ] ||
             die "Недопустимый файл установки: $file"
@@ -182,7 +185,6 @@ check_upload_directory() {
 check_install_inputs() {
     [ -s "$UPLOAD_DIR/mrtt-server" ] || die "Серверный бинарник не загружен. Повторите установку из нового приложения."
     [ -s "$UPLOAD_DIR/mrtt-admin.token" ] || die "Токен панели не загружен."
-    [ -s "$UPLOAD_DIR/mrtt-main.password" ] || die "Пароль владельца не загружен."
     if [ -e "$MRTT_CONFIG_DIR/max-accounts" ] || [ -e "$MRTT_CONFIG_DIR/max.key" ]; then
         [ -d "$MRTT_CONFIG_DIR/max-accounts" ] && [ -s "$MRTT_CONFIG_DIR/max.key" ] &&
             [ -s "$MRTT_CONFIG_DIR/turn-bindings.json" ] ||
@@ -804,10 +806,13 @@ setup_admin_tls() {
 }
 
 setup_server_secrets() {
-    [ -s "$UPLOAD_DIR/mrtt-main.password" ] || die "Пароль владельца не загружен"
-    install -m 0600 "$UPLOAD_DIR/mrtt-main.password" "$MRTT_CONFIG_DIR/main.password" || die "Не удалось сохранить пароль"
     rm -f "$UPLOAD_DIR/mrtt-main.password"
     rm -f "$MRTT_CONFIG_DIR/bot.token"
+    local legacy_key="$MRTT_CONFIG_DIR/main.password"
+    if [ -s "$legacy_key" ]; then
+        /usr/local/bin/mrtt-server -config-dir "$MRTT_CONFIG_DIR" -import-legacy-access-file "$legacy_key" >>"$LOG_FILE" 2>&1 ||
+            die "Не удалось перенести прежний ключ в обычный профиль (см. $LOG_FILE)"
+    fi
 }
 
 # ─── MDTT: выдача TURN через DNS (на основе MasterDnsVPN, MIT) ───────────────
@@ -970,7 +975,7 @@ setup_mrtt_service() {
         fi
     fi
 
-    local server_args="-listen 0.0.0.0:${DTLS_PORT} -config-dir ${MRTT_CONFIG_DIR} -password-file ${MRTT_CONFIG_DIR}/main.password -dns ${DNS_SERVERS} -admin-listen 0.0.0.0:${ADMIN_PORT} -admin-token-file ${MRTT_CONFIG_DIR}/admin.token -admin-cert ${MRTT_CONFIG_DIR}/admin.crt -admin-key ${MRTT_CONFIG_DIR}/admin.key ${raw_exec_arg} ${binding_exec_arg}"
+    local server_args="-listen 0.0.0.0:${DTLS_PORT} -config-dir ${MRTT_CONFIG_DIR} -dns ${DNS_SERVERS} -admin-listen 0.0.0.0:${ADMIN_PORT} -admin-token-file ${MRTT_CONFIG_DIR}/admin.token -admin-cert ${MRTT_CONFIG_DIR}/admin.crt -admin-key ${MRTT_CONFIG_DIR}/admin.key ${raw_exec_arg} ${binding_exec_arg}"
     local unit_deps="" exec_start="/usr/local/bin/mrtt-server ${server_args}" docker_lines=""
     if [ "$USE_DOCKER" = 1 ]; then
         local docker_bin
@@ -1183,6 +1188,7 @@ main() {
     setup_mrtt_service
     start_mrtt || return 1
     setup_dns_tunnel || return 1
+    rm -f -- "$MRTT_CONFIG_DIR/main.password" || die "Не удалось удалить прежний файл ключа"
     finish_legacy_migration
     echo "MRTT_DEPLOY_OK"
 }

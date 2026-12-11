@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -29,8 +30,9 @@ type ClientDevice struct {
 	OwnerID   string `json:"owner_id,omitempty"`
 	// RawIP — адрес клиента в подсети MRTT. Пусто у старых записей —
 	// назначается при первом подключении.
-	RawIP      string `json:"raw_ip,omitempty"`
-	RawOwnerID string `json:"raw_owner_id,omitempty"`
+	RawIP                string `json:"raw_ip,omitempty"`
+	RawOwnerID           string `json:"raw_owner_id,omitempty"`
+	SubscriptionDeviceID string `json:"subscription_device_id,omitempty"`
 }
 
 type PasswordEntry struct {
@@ -561,6 +563,24 @@ func initDB(dir, mainPass string) {
 	if err := refreshWrapKeysFromDBLocked(); err != nil {
 		log.Fatalf("[WRAP] init keys: %v", err)
 	}
+}
+
+func importLegacyAccess(password string) error {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+
+	if db.Passwords[password] != nil {
+		return nil
+	}
+	entry := &PasswordEntry{Label: "Прежний профиль", MaxDevices: -1}
+	owner := wrapKeyID(password)
+	for id, device := range db.Devices {
+		if device != nil && (device.OwnerID == owner || device.RawOwnerID == owner) {
+			entry.DeviceIDs = append(entry.DeviceIDs, id)
+		}
+	}
+	sort.Strings(entry.DeviceIDs)
+	return persistPasswordChangeLocked(password, entry, nil)
 }
 
 // persistPasswordChangeLocked saves an admin or user access change before
