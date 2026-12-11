@@ -331,7 +331,9 @@ private class SSHClient(private val session: Session, private val pass: String) 
             val channel = (session.openChannel("sftp") as ChannelSftp).also { sftp = it }
             channel.connect(15_000)
             for (file in files) {
-                channel.put(file.absolutePath, "$remoteDir/${file.name}")
+                val destination = "$remoteDir/${file.name}"
+                channel.put(file.absolutePath, destination)
+                channel.chmod(0b110_000_000, destination) // 0600, regardless of the SFTP server's umask.
                 index++
             }
             return
@@ -370,7 +372,7 @@ private class SSHClient(private val session: Session, private val pass: String) 
         try {
             localFile.inputStream().use { input ->
                 val target = shellQuote(remotePath)
-                channel.setCommand("umask 077; cat > $target && test \"\$(wc -c < $target)\" -eq ${localFile.length()}")
+                channel.setCommand("umask 077; cat > $target && chmod 600 -- $target && test \"\$(wc -c < $target)\" -eq ${localFile.length()}")
                 channel.setInputStream(input, true)
                 channel.connect(15_000)
                 val deadline = android.os.SystemClock.elapsedRealtime() + 180_000
