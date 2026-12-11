@@ -177,6 +177,35 @@ object VkCallHashGenerator {
         return VkAuthWebViewManager.obtainAccessToken(context).getOrNull()
     }
 
+    private val accountInfoClient by lazy {
+        OkHttpClient.Builder().followRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
+    }
+
+    internal suspend fun resolveAccountId(context: Context): String? = withContext(Dispatchers.IO) {
+        VkAuthWebViewManager.accountId()?.let { return@withContext it }
+        val account = VkAuthWebViewManager.callCacheAccount() ?: return@withContext null
+        fun fetchId(token: String): String? {
+            val request = Request.Builder()
+                .url("https://api.vk.ru/method/users.get?v=$API_VERSION")
+                .post(okhttp3.FormBody.Builder().add("access_token", token).build())
+                .build()
+            return try {
+                accountInfoClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) accountIdFrom(response.body?.string().orEmpty()) else null
+                }
+            } catch (_: IOException) {
+                null
+            }
+        }
+        val id = cachedToken(context, account)?.let(::fetchId)
+            ?: webSession(context)?.first?.let(::fetchId)
+        if (VkAuthWebViewManager.callCacheAccount() == account) id else VkAuthWebViewManager.accountId()
+    }
+
+    internal fun accountIdFrom(body: String): String? =
+        runCatching { JSONObject(body) }.getOrNull()?.optJSONArray("response")?.optJSONObject(0)
+            ?.optString("id")?.takeIf { id -> id.all { it in '0'..'9' } && (id.toLongOrNull() ?: 0) > 0 }
+
     /** The token of VK's web version, as vk.com itself gets it: POST login.<domain>/?act=web_token with the session cookies. */
     internal suspend fun webSession(context: Context): Pair<String, String>? = withContext(Dispatchers.IO) {
         val ua = WebSettings.getDefaultUserAgent(context)

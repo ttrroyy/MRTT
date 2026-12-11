@@ -25,6 +25,15 @@ class VkTokenCacheTest {
     }
 
     @Test
+    fun accountIdFromVkResponseIsNumeric() {
+        assertEquals("123456789", VkCallHashGenerator.accountIdFrom("""{"response":[{"id":123456789}]}"""))
+        assertEquals("42", VkCallHashGenerator.accountIdFrom("""{"response":[{"id":"42"}]}"""))
+        assertNull(VkCallHashGenerator.accountIdFrom("""{"response":[{"id":"session:fingerprint"}]}"""))
+        assertNull(VkCallHashGenerator.accountIdFrom("""{"response":[{"id":0}]}"""))
+        assertNull(VkCallHashGenerator.accountIdFrom("""{"error":{"error_code":5}}"""))
+    }
+
+    @Test
     fun savedCallsRemainEligibleAfterAnHourForTheSameVkAccount() {
         val hour = 60 * 60 * 1_000L
         val expiry = 6 * hour

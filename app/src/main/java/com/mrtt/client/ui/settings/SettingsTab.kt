@@ -198,8 +198,13 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     listOf("teams" to "VK Teams", "account" to "Аккаунт VK"), enabled) {
                     scope.launch { store.saveVkTeamsCreds(it == "teams") }
                 }
-                if (!vkTeamsCreds && vkSignedIn) Text(vkId?.let { "ID: $it" } ?: "Аккаунт привязан",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!vkTeamsCreds && vkSignedIn) {
+                    LaunchedEffect(details) {
+                        vkId = VkCallHashGenerator.resolveAccountId(context)
+                    }
+                    Text("ID: ${vkId ?: "—"}", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (!vkTeamsCreds) Button(enabled = enabled && !loginBusy, modifier = Modifier.fillMaxWidth(), shape = CircleShape, onClick = {
                     if (vkSignedIn) {
                         VkAuthWebViewManager.clearVkAuthCookies()
@@ -210,7 +215,6 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                         try {
                             VkAuthWebViewManager.loginOnly(context).getOrThrow()
                             vkSignedIn = true
-                            vkId = withContext(Dispatchers.IO) { VkAuthWebViewManager.accountId() }
                             message = ""
                         } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { message = "Не удалось завершить вход в VK." }
