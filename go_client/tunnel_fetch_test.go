@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +91,20 @@ func TestTunnelFetchSendsHTTPThroughDispatcher(t *testing.T) {
 	}
 	if reply.Code != 200 || reply.Headers.Get("Profile-Title") != "through-mrtt" || reply.Millis < 1 {
 		t.Fatalf("unexpected tunneled response: %+v", reply)
+	}
+	commands := make(chan string, 1)
+	results, output := io.Pipe()
+	defer results.Close()
+	defer output.Close()
+	stop := context.AfterFunc(ctx, func() { output.Close() })
+	defer stop()
+	go serveHTTPPingCommands(ctx, dispatcher, commands, output)
+	commands <- "42|http://10.77.0.1:8080/"
+	line, err := bufio.NewReader(results).ReadString('\n')
+	numeric, found := strings.CutPrefix(strings.TrimSpace(line), "HTTP_PING_RESULT|42|")
+	ms, parseErr := strconv.ParseInt(numeric, 10, 64)
+	if err != nil || !found || parseErr != nil || ms < 1 {
+		t.Fatalf("active HTTP ping command returned %q: %v", line, err)
 	}
 }
 

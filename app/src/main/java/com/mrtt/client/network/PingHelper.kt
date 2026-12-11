@@ -33,7 +33,7 @@ object PingHelper {
             val url = store.httpProbeUrl.first()
             if (TunnelManager.matchesConnectedProfile(profile) &&
                 (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value)) {
-                return@withPermit TunnelHttpConnection.measure(url)
+                return@withPermit TunnelManager.measureActiveHttp(profile, url)
             }
             runPing(context, profile, null, url)
         }

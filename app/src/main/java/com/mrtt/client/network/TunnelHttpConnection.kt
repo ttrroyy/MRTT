@@ -2,10 +2,6 @@ package com.mrtt.client
 
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
@@ -90,41 +86,6 @@ internal class TunnelHttpConnection(url: URL, private val probe: Boolean = false
                 if (tunnel) TunnelHttpConnection(url, limit = limit, tunnelSocket = socket)
                 else url.openConnection() as HttpURLConnection
             }
-        }
-
-        internal suspend fun measure(target: String): Long = withContext(Dispatchers.IO) {
-            val url = try { URL(target) } catch (_: java.net.MalformedURLException) { return@withContext -1L }
-            val readyDeadline = android.os.SystemClock.elapsedRealtime() + 45_000
-            while (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
-                val socket = TunnelManager.serviceHttpSocket
-                if (socket != null && java.io.File(socket).exists() && TunnelManager.running.value) {
-                    val connection = TunnelHttpConnection(url, probe = true, tunnelSocket = socket)
-                    try {
-                        if (connection.responseCode in 100..599) {
-                            return@withContext connection.response?.optLong("milliseconds", -1L) ?: -1L
-                        }
-                        return@withContext -1L
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: IOException) {
-                        if (e is java.net.SocketTimeoutException) {
-                            android.util.Log.w("TunnelHttpConnection", "Active tunnel HTTP probe timed out")
-                            return@withContext -1L
-                        }
-                    } catch (e: Exception) {
-                        android.util.Log.d("TunnelHttpConnection", "Active tunnel probe failed: ${e.javaClass.simpleName}")
-                        return@withContext -1L
-                    } finally {
-                        connection.disconnect()
-                    }
-                }
-                if (android.os.SystemClock.elapsedRealtime() >= readyDeadline) {
-                    android.util.Log.w("TunnelHttpConnection", "Active tunnel HTTP socket did not become ready")
-                    return@withContext -1L
-                }
-                delay(40)
-            }
-            -1L
         }
     }
 }

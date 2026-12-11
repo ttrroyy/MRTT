@@ -540,8 +540,8 @@ private fun MrttProfileRow(profile: ConnectionProfile, active: Boolean, hideAddr
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (!pinging && ping != null) Text(if (ping < 0) "нет ответа" else "$ping мс", style = MaterialTheme.typography.labelMedium,
-                color = if (ping < 0) colors.error else colors.onSurfaceVariant)
+            if (!pinging && ping != null) Text(if (ping < 0) "н/д" else "$ping мс", style = MaterialTheme.typography.labelMedium,
+                color = if (ping < 0) colors.onSurface else colors.onSurfaceVariant)
             IconButton(enabled = !pinging && openSide == 0, onClick = onPing) {
                 if (pinging) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Filled.Bolt, "Проверить пинг профиля")

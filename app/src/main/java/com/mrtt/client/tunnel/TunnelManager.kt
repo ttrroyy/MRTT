@@ -3,6 +3,7 @@ package com.mrtt.client
 import android.annotation.SuppressLint
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -126,6 +128,9 @@ object TunnelManager {
     @Volatile private var screenOn = true
     /** Строки в stdin Go-процесса пишутся из разных потоков — не даём им перемешаться. */
     private val goStdinLock = Any()
+    private val httpPingLock = Mutex()
+    private val httpPingSequence = java.util.concurrent.atomic.AtomicLong()
+    private val httpPingResponses = java.util.concurrent.ConcurrentHashMap<Long, CompletableDeferred<String>>()
     /** Плановый рестарт транспорта (смена сети): log reader не должен сбрасывать running. */
     @Volatile
     var transportRestartInProgress: Boolean = false
@@ -840,6 +845,12 @@ object TunnelManager {
                     // «timeout», «refused» и т.п., которые не должны их запускать).
                     if (lineTrim.startsWith(ConnectionDiagnostics.LINE_PREFIX)) {
                         onDiagnosticsEvent(lineTrim)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("HTTP_PING_RESULT|")) {
+                        val fields = lineTrim.split('|', limit = 3)
+                        val id = fields.getOrNull(1)?.toLongOrNull()
+                        if (id != null && fields.size == 3) httpPingResponses[id]?.complete(fields[2])
                         return@forEachLine
                     }
                     if (lineTrim.startsWith("[HTTP]")) {
@@ -1926,6 +1937,32 @@ object TunnelManager {
         if (!writeGoCommand("CAPTCHA_RESULT|$result")) {
             updateLog("captcha_write_err", "[КАПЧА] Ошибка записи в процесс", 200, true)
         }
+    }
+
+    internal suspend fun measureActiveHttp(profile: ConnectionProfile, url: String): Long = httpPingLock.withLock {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 45_000
+        while (matchesConnectedProfile(profile) && (running.value || isConnecting.value || isReconnecting.value)) {
+            val current = process
+            if (current != null && running.value) {
+                val id = httpPingSequence.incrementAndGet()
+                val response = CompletableDeferred<String>()
+                httpPingResponses[id] = response
+                try {
+                    if (writeGoCommand("HTTP_PING|$id|$url", current)) {
+                        val result = withTimeoutOrNull(5_800) { response.await() }
+                        if (result != "pending") {
+                            if (result == null) updateLog("http_ping_timeout", "[HTTP] Туннель не вернул результат пинга.", 2)
+                            return@withLock result?.toLongOrNull() ?: -1L
+                        }
+                    }
+                } finally {
+                    httpPingResponses.remove(id)
+                }
+            }
+            if (android.os.SystemClock.elapsedRealtime() >= deadline) break
+            delay(100)
+        }
+        -1L
     }
 
     /** Одна строка-команда в stdin Go-процесса. false — процесса нет или запись не удалась. */

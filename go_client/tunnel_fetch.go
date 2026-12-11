@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,9 +21,10 @@ import (
 // Local service requests share the existing RAW session. Only replies matching
 // packets emitted by the in-process stack are passed to it.
 type tunnelFetchProxy struct {
-	packets netstackPackets
-	mu      sync.Mutex
-	flows   map[fetchFlow]time.Time
+	packets   netstackPackets
+	transport *http.Transport
+	mu        sync.Mutex
+	flows     map[fetchFlow]time.Time
 }
 
 type fetchFlow struct {
@@ -62,23 +65,14 @@ func (p *tunnelFetchProxy) receive(packet []byte) bool {
 }
 
 func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, socket string) error {
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(socket, 0600); err != nil {
-		listener.Close()
-		return err
-	}
 	device, network, err := newTunnelNetwork(address, dnsCSV, mtu)
 	if err != nil {
-		listener.Close()
 		return err
 	}
-	proxy := &tunnelFetchProxy{packets: netstackPackets{device}, flows: make(map[fetchFlow]time.Time)}
+	transport := &http.Transport{DialContext: network.DialContext, DisableKeepAlives: true}
+	proxy := &tunnelFetchProxy{packets: netstackPackets{device}, transport: transport, flows: make(map[fetchFlow]time.Time)}
 	d.httpProxy.Store(proxy)
 	context.AfterFunc(ctx, func() {
-		listener.Close()
 		d.httpProxy.Store(nil)
 		proxy.packets.Close()
 	})
@@ -107,9 +101,18 @@ func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, 
 			d.dispatchPacket(packet)
 		}
 	}()
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(socket, 0600); err != nil {
+		listener.Close()
+		return err
+	}
+	context.AfterFunc(ctx, func() { listener.Close() })
 	client := &http.Client{
 		Timeout:       4 * time.Minute,
-		Transport:     &http.Transport{DialContext: network.DialContext, DisableKeepAlives: true},
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	slots := make(chan struct{}, 4)
@@ -131,6 +134,45 @@ func startTunnelFetch(ctx context.Context, d *Dispatcher, address, dnsCSV, mtu, 
 		}
 	}()
 	return nil
+}
+
+func serveHTTPPingCommands(ctx context.Context, d *Dispatcher, commands <-chan string, output io.Writer) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case command := <-commands:
+			id, target, ok := strings.Cut(command, "|")
+			if _, err := strconv.ParseUint(id, 10, 64); !ok || err != nil {
+				continue
+			}
+			proxy := d.httpProxy.Load()
+			if proxy == nil {
+				fmt.Fprintf(output, "HTTP_PING_RESULT|%s|pending\n", id)
+				continue
+			}
+			ms, err := probeActiveHTTP(ctx, proxy, target)
+			if err != nil {
+				fmt.Printf("[HTTP] Пинг через активный туннель не удался (%T).\n", err)
+				ms = -1
+			}
+			fmt.Fprintf(output, "HTTP_PING_RESULT|%s|%d\n", id, ms)
+		}
+	}
+}
+
+func probeActiveHTTP(ctx context.Context, proxy *tunnelFetchProxy, target string) (int64, error) {
+	endpoint, err := url.Parse(target)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil ||
+		(endpoint.Scheme != "https" && endpoint.Scheme != "http") {
+		return -1, fmt.Errorf("invalid HTTP probe URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return -1, err
+	}
+	reply, err := measureHTTPProbe(req, proxy.transport)
+	return reply.Millis, err
 }
 
 type tunnelFetchHeader struct {
