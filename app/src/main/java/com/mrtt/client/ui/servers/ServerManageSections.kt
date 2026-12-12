@@ -42,7 +42,7 @@ private suspend fun ManagedServer.manage(path: String, body: JSONObject? = null)
 }
 
 @Composable
-internal fun ServerProxySection(server: ManagedServer) {
+internal fun ServerProxySection(server: ManagedServer, outbounds: @Composable () -> Unit) {
     val scope = rememberCoroutineScope()
     var state by remember(server.id) { mutableStateOf<JSONObject?>(null) }
     var message by remember(server.id) { mutableStateOf("") }
@@ -72,6 +72,7 @@ internal fun ServerProxySection(server: ManagedServer) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        outbounds()
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Локальный прокси", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text("Локальный SOCKS5 на сервере: весь трафик клиентов можно отправить через прокси на 127.0.0.1 " +

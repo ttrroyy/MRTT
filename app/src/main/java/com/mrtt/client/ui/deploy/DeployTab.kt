@@ -434,7 +434,12 @@ internal class ManagedServerSSH private constructor(private val session: Session
         }
     }
 
-    fun runRoot(command: String, stdin: ByteArray = byteArrayOf(), timeoutMs: Long = 60_000): String {
+    fun runRoot(
+        command: String,
+        stdin: ByteArray = byteArrayOf(),
+        timeoutMs: Long = 60_000,
+        errorMessage: ((String) -> String?)? = null,
+    ): String {
         val channel = session.openChannel("exec") as ChannelExec
         val usePassword = server.sshLogin != "root" && server.sshPassword.isNotEmpty()
         val script = when {
@@ -460,8 +465,11 @@ internal class ManagedServerSSH private constructor(private val session: Session
                     check(result.size() <= 32_768) { "Слишком длинный ответ VPS" }
                 } else Thread.sleep(50)
             }
-            check(channel.exitStatus == 0) { "VPS не выполнил операцию (код ${channel.exitStatus})" }
-            return result.toString(Charsets.UTF_8.name()).trim()
+            val output = result.toString(Charsets.UTF_8.name()).trim()
+            check(channel.exitStatus == 0) {
+                errorMessage?.invoke(output) ?: "VPS не выполнил операцию (код ${channel.exitStatus})"
+            }
+            return output
         } finally {
             channel.disconnect()
             if (usePassword) input.fill(0)

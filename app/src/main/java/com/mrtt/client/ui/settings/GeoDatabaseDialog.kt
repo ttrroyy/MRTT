@@ -35,13 +35,17 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
     val databases = remember(context) { GeoDatabases(context) }
     val scope = rememberCoroutineScope()
     var sources by remember { mutableStateOf(databases.sources()) }
+    var checked by remember { mutableStateOf(sources.associate { it.id to databases.lastChecked(it) }) }
     var selected by remember { mutableStateOf<GeoSource?>(null) }
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf(false) }
     val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
     val download = downloads[DownloadTasks.GEO]
     val busy = removing || download?.state is DownloadState.Downloading || download?.state == DownloadState.Cancelling
-    LaunchedEffect(download?.state is DownloadState.Finished) { sources = databases.sources() }
+    LaunchedEffect(download?.state is DownloadState.Finished) {
+        sources = databases.sources()
+        checked = sources.associate { it.id to databases.lastChecked(it) }
+    }
     var message by remember { mutableStateOf("") }
 
     fun perform(block: suspend () -> Unit) {
@@ -79,6 +83,10 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("${source.name} · ${source.kind.label}")
+                            if (installed && checked.getOrDefault(source.id, 0L) > 0) {
+                                Text("Проверена", style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             TextButton(enabled = installed && !busy, onClick = { selected = source }) {
                                 Text(if (installed) "Категории" else "Не установлена")
                             }
@@ -89,7 +97,7 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                                 null
                             }
                         }) {
-                            Text(if (installed) "Обновить" else "Установить")
+                            Text(if (installed) "Проверить" else "Установить")
                         }
                         if (!source.builtIn) IconButton(enabled = !busy, onClick = { perform { databases.remove(source) } }) {
                             Icon(Icons.Filled.DeleteOutline, "Удалить ${source.name}")

@@ -39,6 +39,8 @@ type serverExit struct {
 	Host     string `json:"host"`
 	Table    int    `json:"table"`
 	AccessID string `json:"access_id,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	RemoteID string `json:"remote_id,omitempty"`
 }
 
 type exitSettings struct {
@@ -78,6 +80,10 @@ func (s exitSettings) validate() error {
 	for _, exit := range s.Exits {
 		if !exitIDPattern.MatchString(exit.ID) || seen[exit.ID] || exit.Table < 2000 || exit.Table > 2999 ||
 			tables[exit.Table] || len(exit.Name) > 128 || len(exit.Host) > 253 ||
+			!slices.Contains([]string{"", "mrtt", "warp", "vless", "hy2", "remote-warp"}, exit.Kind) ||
+			(exit.Kind == "remote-warp" && (!exitIDPattern.MatchString(exit.RemoteID) || exit.AccessID == "")) ||
+			(exit.Kind != "remote-warp" && exit.RemoteID != "") ||
+			(exit.Kind != "" && exit.Kind != "remote-warp" && exit.AccessID != "") ||
 			(exit.AccessID != "" && !exitAccessIDPattern.MatchString(exit.AccessID)) {
 			return errors.New("invalid exit")
 		}
@@ -179,9 +185,19 @@ func manageExits(path string, input io.Reader) (any, error) {
 			routes[i] = settings.RoutingConfigs[wrapKeyID(password)]
 			configs[i] = settings.Configs[wrapKeyID(password)]
 		}
+		profiles := make([]nodeRoutingProfile, 0, len(settings.RoutingProfiles))
+		for _, profile := range settings.RoutingProfiles {
+			rules := make([]nodeRoute, 0, len(profile.Rules))
+			for _, rule := range profile.Rules {
+				rules = append(rules, nodeRoute{Selectors: rule.Selectors, Exit: rule.Exit})
+			}
+			profiles = append(profiles, nodeRoutingProfile{ID: profile.ID, Name: profile.Name, Rules: rules})
+		}
 		return map[string]any{"exits": settings.Exits, "default_exit": settings.Default,
 			"exit_priority": settings.Priority, "configs": configs,
-			"routing_profiles": settings.RoutingProfiles, "routing_configs": routes}, nil
+			"routing_profiles": profiles, "routing_configs": routes, "outbound_version": 1}, nil
+	case "default":
+		settings.Default, settings.Priority = request.Default, request.Priority
 	case "set":
 		previousExits := settings.Exits
 		settings.Exits, settings.Default, settings.Priority = request.Exits, request.Default, request.Priority
@@ -202,7 +218,8 @@ func manageExits(path string, input io.Reader) (any, error) {
 		replaced := false
 		for i, entry := range settings.Exits {
 			if entry.ID == request.Record.ID {
-				if entry.Host != request.Record.Host || entry.Table != request.Record.Table {
+				if entry.Host != request.Record.Host || entry.Table != request.Record.Table ||
+					entry.Kind != request.Record.Kind || entry.RemoteID != request.Record.RemoteID {
 					return nil, errors.New("exit ID already belongs to another route")
 				}
 				if entry.AccessID != "" && entry.AccessID != request.Record.AccessID {

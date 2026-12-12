@@ -20,6 +20,7 @@ import (
 const (
 	nodeRoutingTable = "mrtt_node_routes"
 	nodeRoutingEntry = "entry"
+	nodeRoutingBlock = "block"
 )
 
 type nodeRoute struct {
@@ -48,7 +49,7 @@ func (s exitSettings) validateRouting() error {
 		for _, rule := range profile.Rules {
 			if len(rule.Selectors) == 0 || len(rule.Selectors) > 64 ||
 				len(rule.Networks)+len(rule.Domains) == 0 || len(rule.Networks)+len(rule.Domains) > 20000 ||
-				(rule.Exit != exitDirect && rule.Exit != nodeRoutingEntry && s.table(rule.Exit) == 0) {
+				(rule.Exit != exitDirect && rule.Exit != nodeRoutingEntry && rule.Exit != nodeRoutingBlock && s.table(rule.Exit) == 0) {
 				return errors.New("invalid routing rule")
 			}
 			for _, network := range rule.Networks {
@@ -152,6 +153,9 @@ func buildNodeRoutes(settings exitSettings, sourceProfiles map[netip.Addr]string
 				table = 254
 			}
 			action := "return"
+			if rule.Exit == nodeRoutingBlock {
+				action = "drop"
+			}
 			if table != 0 {
 				action = "meta mark set " + routeMark(table)
 				if table != 254 {
@@ -250,9 +254,8 @@ func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr
 		r.profiles = profiles
 		return nil
 	}
-	if len(tables) == 0 && r.script == "" {
+	if len(sources) == 0 && r.script == "" {
 		if _, err := runCmd("nft", "list", "table", "ip", nodeRoutingTable); err != nil {
-			r.script = script
 			return nil
 		}
 	}

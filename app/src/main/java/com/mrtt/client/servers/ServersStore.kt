@@ -163,6 +163,15 @@ class ServersStore(context: Context) {
         saveServer(server)
     }
 
+    suspend fun backfillCountry(id: String, ip: String, country: String) {
+        if (country.isBlank()) return
+        dataStore.edit { prefs ->
+            if (prefs[ipKey(id)] == ip && prefs[countryKey(id)].isNullOrBlank()) {
+                prefs[countryKey(id)] = country
+            }
+        }
+    }
+
     private suspend fun saveServer(server: ManagedServer) {
         dataStore.edit { prefs ->
             val idsRaw = prefs[idsKey()] ?: ""

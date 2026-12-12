@@ -71,7 +71,7 @@ internal fun ServerCountryFlag(country: String) {
         }
     }
     flag?.let {
-        Image(it, Locale("", country).displayCountry, Modifier.size(16.dp).clip(RoundedCornerShape(3.dp)),
+        Image(it, Locale("", country).displayCountry, Modifier.size(20.dp, 15.dp).clip(RoundedCornerShape(2.dp)),
             contentScale = ContentScale.FillBounds)
     }
 }

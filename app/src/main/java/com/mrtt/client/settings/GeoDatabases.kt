@@ -14,6 +14,7 @@ import java.io.File
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.security.MessageDigest
 import java.util.UUID
 
 internal enum class GeoKind(val label: String, val prefix: String) {
@@ -45,6 +46,8 @@ internal class GeoDatabases(context: Context) {
 
     fun installed(source: GeoSource) = file(source).isFile
 
+    fun lastChecked(source: GeoSource): Long = preferences.getLong("checked:${source.id}", 0L)
+
     suspend fun add(name: String, kind: GeoKind, url: String, progress: (Float?) -> Unit): GeoSource = withContext(Dispatchers.IO) {
         val address = URL(url.trim())
         require(address.protocol == "https" && address.userInfo == null &&
@@ -72,6 +75,7 @@ internal class GeoDatabases(context: Context) {
             require(!source.builtIn)
             writeCustom(sources().filterNot { it.builtIn || it.id == source.id })
             AtomicFile(file(source)).delete()
+            preferences.edit().remove("version:${source.id}").remove("checked:${source.id}").apply()
         }
     }
 
@@ -99,7 +103,13 @@ internal class GeoDatabases(context: Context) {
         root.mkdirs()
         var target = URL(source.url)
         val connect = TunnelHttpConnection.route(MAX_BYTES)
-        val atomic = AtomicFile(file(source))
+        val installedFile = file(source)
+        val atomic = AtomicFile(installedFile)
+        val versionKey = "version:${source.id}"
+        fun recordCheck(version: String?) {
+            preferences.edit().putString(versionKey, version)
+                .putLong("checked:${source.id}", System.currentTimeMillis()).apply()
+        }
         val temp = File.createTempFile("geo-download-", ".dat", root)
         try {
             repeat(6) { hop ->
@@ -118,6 +128,13 @@ internal class GeoDatabases(context: Context) {
                         target = URL(target, checkNotNull(connection.getHeaderField("Location")))
                     } else {
                         check(status in 200..299) { "HTTP $status" }
+                        val version = connection.getHeaderField("ETag")?.let { "etag:$it" }
+                            ?: connection.getHeaderField("Last-Modified")?.let { "modified:$it" }
+                        val validator = version?.let { "${target.host}:$it" }
+                        if (validator != null && installedFile.isFile && validator == preferences.getString(versionKey, null)) {
+                            recordCheck(validator)
+                            return
+                        }
                         check(connection.contentLengthLong <= MAX_BYTES) { "Геобаза слишком большая" }
                         val expected = connection.contentLengthLong
                         var lastProgress = 0L
@@ -143,6 +160,11 @@ internal class GeoDatabases(context: Context) {
                         }
                         currentCoroutineContext().ensureActive()
                         check(expected < 0 || expected == copied) { "Геобаза загрузилась не полностью" }
+                        if (installedFile.length() == copied && installedFile.isFile &&
+                            temp.geoDigest().contentEquals(installedFile.geoDigest())) {
+                            recordCheck(validator)
+                            return
+                        }
                         check(temp.mapGeo { GeoDat.tags(it) }.isNotEmpty()) { "Файл не содержит геокатегорий" }
                         currentCoroutineContext().ensureActive()
                         val output = atomic.startWrite()
@@ -153,6 +175,7 @@ internal class GeoDatabases(context: Context) {
                             atomic.failWrite(output)
                             throw e
                         }
+                        recordCheck(validator)
                         return
                     }
                 } finally {
@@ -209,6 +232,19 @@ internal class GeoDatabases(context: Context) {
 
         fun kindOf(rule: String): GeoKind? = GeoKind.entries.firstOrNull { rule.startsWith("${it.prefix}:", ignoreCase = true) }
     }
+}
+
+private fun File.geoDigest(): ByteArray {
+    val digest = MessageDigest.getInstance("SHA-256")
+    inputStream().use { input ->
+        val buffer = ByteArray(16384)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest()
 }
 
 private fun <T> File.mapGeo(block: (ByteBuffer) -> T): T = inputStream().use { input ->

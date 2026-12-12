@@ -367,7 +367,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             AdminPasswordCard(
                                 entry = entry,
                                 accounts = bindings[entry.password].orEmpty(),
-                                exit = exitLabel(exitState, entry.password),
+                                exit = exitLabel(exitState, entry.password, server.ip),
                                 isBusy = busyPassword == entry.password,
                                 onOpenDetails = { detailsEntry = entry },
                                 onEdit = { editEntry = entry },
@@ -607,7 +607,7 @@ private fun AdminPasswordCard(
             InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: "нет", modifier = Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Выход", value = exit, modifier = Modifier.weight(1f))
+            InfoStat(label = "Выход по умолчанию", value = exit, modifier = Modifier.weight(1f))
         }
         entry.subscriptionSlots.forEach { name ->
             Text("Подписка - $name", style = MaterialTheme.typography.bodySmall)
@@ -965,11 +965,11 @@ internal fun LinkRow(label: String, value: String, onCopy: () -> Unit) {
 }
 
 /** Через что выходит конфиг с учётом приоритета, как это решает сервер. */
-internal fun exitLabel(state: ExitState, password: String): String {
+private fun exitLabel(state: ExitState, password: String, entryHost: String): String {
     val own = state.configs[password].orEmpty()
     val chosen = own.ifEmpty { state.defaultExit }
-    val exit = state.exits.firstOrNull { it.id == chosen } ?: return "Этот сервер"
-    return "Через ${exit.name}"
+    val exit = state.exits.firstOrNull { it.id == chosen } ?: return "Входная нода [$entryHost]"
+    return "${exit.name} [${exit.host}]"
 }
 
 /** Один выбор аккаунтов VK/MAX и сервиса по умолчанию для всех конфигов сервера сразу. */

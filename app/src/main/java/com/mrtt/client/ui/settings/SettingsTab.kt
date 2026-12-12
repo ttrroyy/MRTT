@@ -23,12 +23,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.*
+import com.mrtt.client.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -91,10 +93,13 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     val bindingResult = details.bindingResult
     val bindings = bindingResult?.getOrNull()
     val provider = state.preferredProvider ?: bindings?.selected ?: "vk"
-    val serverSelected = bindings?.serverSelected == true
-    val binding = bindings?.takeIf { it.serverSelected }?.grants?.firstOrNull { it.provider == provider }
+    val savedServerSelected = bindings?.serverSelected == true
+    var pendingSource by remember(profileId, endpoint) { mutableStateOf<Boolean?>(null) }
+    var savingSource by remember(profileId, endpoint) { mutableStateOf(false) }
+    val serverSelected = pendingSource ?: savedServerSelected
+    val binding = bindings?.takeIf { serverSelected }?.grants?.firstOrNull { it.provider == provider }
     val bindingMatches = bindings?.active?.peer == endpoint
-    var message by remember { mutableStateOf("") }
+    var message by remember(profileId, endpoint) { mutableStateOf("") }
     var loginBusy by remember { mutableStateOf(false) }
     var checking by remember(profileId, endpoint) { mutableStateOf(false) }
     var vkSignedIn by details::vkSignedIn
@@ -103,6 +108,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     val teams = provider == "vk" && !serverSelected && vkTeamsCreds
     val hasMdtt = details.hasMdtt
     val maxGroup = details.maxGroup
+    LaunchedEffect(savedServerSelected, pendingSource, savingSource) {
+        if (!savingSource && pendingSource == savedServerSelected) pendingSource = null
+    }
     if (!details.loaded) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
@@ -119,6 +127,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     FilterChip(
                         selected = provider == id, enabled = enabled, shape = CircleShape,
                         modifier = Modifier.weight(1f),
+                        leadingIcon = {
+                            Icon(painterResource(if (id == "vk") R.drawable.ic_mobile_vk else R.drawable.ic_mobile_max), null)
+                        },
                         label = { Text(label, fontWeight = if (provider == id) FontWeight.Bold else FontWeight.Medium) },
                         onClick = {
                             if (provider != id) scope.launch {
@@ -137,19 +148,33 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                     ConnectionModeOption("server", "Серверная привязка", enabled = ready && hasMdtt),
                 ),
                 selected = if (serverSelected) "server" else "own",
-                enabled = enabled && bindingResult != null,
+                enabled = enabled && bindingResult != null && pendingSource == null,
                 onSelect = { source ->
+                    val useServer = source == "server"
+                    if (useServer == serverSelected || pendingSource != null) return@ConnectionModeSwitch
+                    pendingSource = useServer
+                    savingSource = true
+                    message = ""
                     scope.launch {
-                        val changed = withContext(Dispatchers.IO) {
-                            runCatching { TurnBindings(context).selectSource(profileId, endpoint, source == "server") }.getOrDefault(false)
+                        try {
+                            val changed = withContext(Dispatchers.IO) {
+                                TurnBindings(context).selectSource(profileId, endpoint, useServer)
+                            }
+                            check(changed)
+                        } catch (e: CancellationException) {
+                            pendingSource = null
+                            throw e
+                        } catch (_: Exception) {
+                            pendingSource = null
+                            message = "Не удалось переключить режим. Проверьте данные доступа в профиле."
+                        } finally {
+                            savingSource = false
                         }
-                        if (changed) {
-                            message = ""
-                        } else message = "Сервер конфига не ответил. Проверьте подключение к интернету и что MRTT на сервере обновлён."
                     }
                 },
             )
             val warning = when {
+                pendingSource != null -> null
                 ready && !hasMdtt -> "Серверная привязка работает через MDTT. Попросите у владельца сервера новую ссылку на конфиг."
                 bindingResult?.isFailure == true -> "Не удалось прочитать привязку. Импортируйте ссылку повторно."
                 serverSelected && !bindingMatches -> "Серверный доступ выдан на другой адрес или порт."
@@ -160,7 +185,8 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
             if (serverSelected && binding?.hasDnsTunnel == true) MdttDnsChoice(store, enabled)
             if (binding != null) {
                 val activeProfile = running && TunnelManager.connectedProfileId() == profileId && !reconnecting
-                OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = (enabled || activeProfile) && bindingMatches && !checking, onClick = {
+                OutlinedButton(modifier = Modifier.fillMaxWidth(),
+                    enabled = (enabled || activeProfile) && bindingMatches && !checking && pendingSource == null, onClick = {
                     val id = profileId
                     scope.launch {
                         checking = true

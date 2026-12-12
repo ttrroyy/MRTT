@@ -59,6 +59,7 @@ func main() {
 	issueBinding := flag.Bool("issue-turn-binding", false, "выдать ключи MRTT по JSON из stdin")
 	manageLimitsFlag := flag.Bool("worker-limits", false, "сервис привязки по умолчанию: JSON-запрос get/default на stdin")
 	manageExitsFlag := flag.Bool("exits", false, "выходы каскада: JSON-запрос get/set/config на stdin")
+	warpMasqueFlag := flag.String("warp-masque", "", "регистрация или отзыв WARP MASQUE")
 	listBindings := flag.Bool("list-turn-bindings", false, "вывести аккаунты VK/MAX конфигов из JSON {\"passwords\":[...]} на stdin")
 	flag.StringVar(maxAccounts, "max-accounts-dir", "", "совместимость: --provider-accounts-dir")
 	flag.StringVar(maxKeyFile, "max-key-file", "", "совместимость: --provider-key-file")
@@ -67,6 +68,12 @@ func main() {
 	routingTemplate := flag.String("routing-template", "", "файл доменов для app_routing.template_domains")
 	flag.Int("max-passwords", 0, "совместимость с панелью; не ограничивает число паролей")
 	flag.Parse()
+	if *warpMasqueFlag != "" {
+		if err := runWarpMasque(*warpMasqueFlag); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	// The Android owner tools provision these private files on app-managed VPSes.
 	if !*noWeb && *adminListen != "" && *configDir == "/etc/mrtt" && *instance == "" {
 		if candidate := filepath.Join(*configDir, "turn-bindings.json"); *bindings == "" {
@@ -94,7 +101,10 @@ func main() {
 	if *manageExitsFlag {
 		reply, err := manageExits(filepath.Join(*configDir, "exits.json"), os.Stdin)
 		if err != nil {
-			log.Fatal(err)
+			if encodeErr := json.NewEncoder(os.Stdout).Encode(map[string]string{"error": err.Error()}); encodeErr != nil {
+				log.Fatal(encodeErr)
+			}
+			os.Exit(1)
 		}
 		if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
 			log.Fatal(err)

@@ -24,13 +24,32 @@ import com.mrtt.client.ManagedServer
 import com.mrtt.client.PeerAddress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.IDN
+import java.util.Locale
 import java.util.UUID
 
 private const val ROUTING_ENTRY = "entry"
+private const val ROUTING_BLOCK = "block"
+private val ipv4Shape = Regex("[0-9.]+(?:/[0-9]+)?(?:-[0-9.]+)?")
+private val routingHostname = Regex("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+internal fun compileRoutingSelector(selector: String): Pair<String, Boolean> {
+    val exact = selector.startsWith("full:")
+    val host = selector.removePrefix("full:").removePrefix("domain:").removePrefix("*.")
+    if (selector.matches(ipv4Shape)) return selector to true
+    require(':' !in host) { "Неизвестный тип правила или IPv6-адрес: $selector" }
+    val ascii = runCatching { IDN.toASCII(host.removeSuffix("."), IDN.USE_STD3_ASCII_RULES) }
+        .getOrDefault("").lowercase(Locale.ROOT)
+    require(ascii.length <= 253 && routingHostname.matches(ascii)) { "Некорректный домен: $selector" }
+    return (if (exact) ascii else "*.$ascii") to false
+}
 
 internal data class NodeRoute(val selectors: List<String>, val exit: String, val key: UUID = UUID.randomUUID())
 internal data class NodeRoutingProfile(val id: String, val name: String, val rules: List<NodeRoute>)
@@ -41,7 +60,7 @@ internal fun parseNodeRouting(profiles: JSONArray?): List<NodeRoutingProfile> {
     if (profiles == null) return emptyList()
     return List(profiles.length()) { index ->
         val profile = profiles.getJSONObject(index)
-        val rules = profile.getJSONArray("rules")
+        val rules = profile.optJSONArray("rules") ?: JSONArray()
         NodeRoutingProfile(profile.getString("id"), profile.getString("name"), List(rules.length()) { ruleIndex ->
             val route = rules.getJSONObject(ruleIndex)
             NodeRoute(route.optJSONArray("selectors").values(), route.getString("exit"))
@@ -57,6 +76,9 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
     var editing by remember(server.id) { mutableStateOf<NodeRoutingProfile?>(null) }
     var message by remember(server.id) { mutableStateOf("") }
     var busy by remember(server.id) { mutableStateOf(false) }
+    val targets = servers.filter { it.id != server.id && it.adminCertPin.isNotBlank() &&
+        !PeerAddress.host(it.ip).equals(PeerAddress.host(server.ip), true) }
+    var remoteWarps by remember(server.id) { mutableStateOf<List<Pair<ManagedServer, ServerExit>>>(emptyList()) }
     fun perform(block: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -71,6 +93,21 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
         }
     }
     LaunchedEffect(server.id) { perform {} }
+    LaunchedEffect(server.id, targets) {
+        remoteWarps = coroutineScope {
+            targets.map { node ->
+                async {
+                    try {
+                        loadExits(context, node, emptyList()).exits.filter { it.kind == "warp" }.map { node to it }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
@@ -93,11 +130,15 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
                         }
                     }
                 }
-                OutlinedButton(enabled = !busy, onClick = {
+                if (!data.supportsNodeRouting) {
+                    Text("Обновите MRTT на VPS, чтобы сохранять профили маршрутизации.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                OutlinedButton(enabled = !busy && data.supportsNodeRouting, onClick = {
                     editing = NodeRoutingProfile(UUID.randomUUID().toString().take(8), "", emptyList())
                 }) { Text("Создать профиль") }
             }
-            if (message.isNotBlank()) {
+            if (editing == null && message.isNotBlank()) {
                 Text(message, color = MaterialTheme.colorScheme.error)
                 if (state == null) TextButton(onClick = { perform {} }) { Text("Повторить") }
             }
@@ -108,14 +149,18 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
     val profile = editing
     if (data != null && profile != null) {
         val existing = data.routingProfiles.any { it.id == profile.id }
-        val targets = servers.filter { it.id != server.id && !PeerAddress.host(it.ip).equals(PeerAddress.host(server.ip), true) }
+        val pendingWarps = remoteWarps.filter { (node, warp) ->
+            data.exits.none { it.remoteId == warp.id && it.host.equals(PeerAddress.host(node.ip), true) }
+        }.associateBy { (node, warp) -> "warp:${node.id}:${warp.id}" }
         val options = listOf(
-            EXIT_DIRECT to "Напрямую · выход подключения",
-            ROUTING_ENTRY to "Входная нода · ${server.name.ifBlank { server.ip }}",
+            EXIT_DIRECT to "Выход подключения",
+            ROUTING_ENTRY to "Входная нода [${server.ip}]",
+            ROUTING_BLOCK to "Блокировать",
         ) +
-            data.exits.map { it.id to "${it.name} · ${it.host}" } +
-            targets.filter { node -> data.exits.none { it.host.equals(PeerAddress.host(node.ip), true) } }
-                .map { "node:${it.id}" to "${it.name.ifBlank { "VPS" }} · ${it.ip}" }
+            data.exits.map { it.id to it.label } +
+            targets.filter { node -> data.exits.none { it.kind.isEmpty() && it.host.equals(PeerAddress.host(node.ip), true) } }
+                .map { "node:${it.id}" to "${it.name.ifBlank { "VPS" }} [${it.ip}]" } +
+            pendingWarps.map { (id, remote) -> id to "WARP MASQUE · ${remote.first.name.ifBlank { "VPS" }} [${remote.first.ip}]" }
         RoutingProfileDialog(profile, options, existing, busy, message, { editing = null }, {
             perform {
                 deleteNodeRouting(context, server, profile.id)
@@ -131,10 +176,9 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
                         for (selector in rule.selectors) when (GeoDatabases.kindOf(selector)) {
                             GeoKind.IP -> networks.addAll(databases.entries(selector, 20_000))
                             GeoKind.SITE -> domains.addAll(databases.entries(selector, 20_000))
-                            null -> when {
-                                selector.matches(Regex("[0-9./-]+")) -> networks += selector
-                                selector.startsWith("full:") -> domains += selector.removePrefix("full:")
-                                else -> domains += "*.${selector.removePrefix("*.")}"
+                            null -> {
+                                val (value, network) = compileRoutingSelector(selector)
+                                if (network) networks += value else domains += value
                             }
                         }
                         JSONObject().put("selectors", JSONArray(rule.selectors))
@@ -146,7 +190,13 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
                     val node = targets.single { it.id == id.removePrefix("node:") }
                     addExit(context, server, node)
                     newExits[id] = loadExits(context, server, emptyList()).exits
-                        .single { it.host.equals(PeerAddress.host(node.ip), true) }.id
+                        .single { it.kind.isEmpty() && it.host.equals(PeerAddress.host(node.ip), true) }.id
+                }
+                for (id in changed.rules.map { it.exit }.distinct().filter { it.startsWith("warp:") }) {
+                    val (node, warp) = pendingWarps.getValue(id)
+                    addRemoteWarp(context, server, node, warp)
+                    newExits[id] = loadExits(context, server, emptyList()).exits
+                        .single { it.remoteId == warp.id && it.host.equals(PeerAddress.host(node.ip), true) }.id
                 }
                 for ((index, entry) in compiled.withIndex()) {
                     val exit = changed.rules[index].exit
@@ -188,7 +238,7 @@ private fun RoutingProfileDialog(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(name, { name = it.take(64) }, enabled = !busy, label = { Text("Название") },
                 modifier = Modifier.fillMaxWidth(), singleLine = true)
-            Text("Верхнее совпавшее правило имеет приоритет. «Напрямую» использует выход подключения, включая выход каскада.",
+            Text("Верхнее совпавшее правило имеет приоритет. «Выход подключения» использует выход профиля, включая выход каскада.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             rules.forEach { rule ->
                 key(rule.key) {
@@ -214,7 +264,7 @@ private fun RoutingProfileDialog(
                         Column(Modifier.weight(1f)) {
                             Text(rule.selectors.joinToString(", "), maxLines = 2,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                            Text(options.firstOrNull { it.first == rule.exit }?.second ?: "Напрямую",
+                            Text(options.firstOrNull { it.first == rule.exit }?.second ?: "Выход подключения",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         IconButton(enabled = !busy, onClick = { selected = rule }) {
@@ -236,21 +286,21 @@ private fun RoutingProfileDialog(
             }
         }
     }, confirmButton = {
-        Button(enabled = !busy && name.isNotBlank() && rules.isNotEmpty(),
+        Button(enabled = !busy && name.isNotBlank(),
             onClick = { onSave(profile.copy(name = name.trim(), rules = rules)) }) { Text("Сохранить") }
     }, dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Закрыть") } })
 
     selected?.let { rule ->
         var selectors by remember(rule.key) { mutableStateOf(rule.selectors.joinToString("\n")) }
         var exit by remember(rule.key) { mutableStateOf(rule.exit) }
-        val values = selectors.lowercase().split(Regex("[\\s,]+")).filter(String::isNotBlank).distinct()
+        val values = selectors.lowercase(Locale.ROOT).split(Regex("[\\s,]+")).filter(String::isNotBlank).distinct()
         val current = selectors.substringAfterLast('\n').trim()
         MrttDialog(onDismissRequest = { selected = null }, title = { Text("Правило маршрутизации") }, text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MrttChoice("Выход", exit, options) { exit = it }
                 OutlinedTextField(selectors, { selectors = it.take(4096) }, Modifier.fillMaxWidth(),
                     label = { Text("Домены, адреса и геокатегории") },
-                    placeholder = { Text("youtube.com\ngeoip:ru\n192.0.2.0/24") }, minLines = 3)
+                    placeholder = { Text("2ip.io, geosite:youtube\ngeoip:ru, 1.1.1.1, 192.0.2.0/24") }, minLines = 3)
                 GeoRuleSuggestions(current) { suggestion ->
                     selectors = selectors.substringBeforeLast('\n', "").let {
                         if (it.isBlank()) suggestion + "\n" else "$it\n$suggestion\n"

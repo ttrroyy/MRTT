@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.Row
@@ -171,7 +170,6 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     var defaultExit by remember(entry.id) { mutableStateOf("") }
     var message by remember(entry.id) { mutableStateOf("") }
     var busy by remember(entry.id) { mutableStateOf(false) }
-    var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<ServerExit?>(null) }
     var revision by remember { mutableIntStateOf(0) }
 
@@ -216,26 +214,43 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 return@AppSectionCard
             }
-            MrttChoice("Маршрут", defaultExit.takeIf { id -> state.exits.any { it.id == id } }.orEmpty(),
-                listOf("" to "Напрямую") + state.exits.map { it.id to it.name }, !busy) { defaultExit = it }
-            Text("Этот маршрут используется, если у конфига нет своего выхода.",
+            val candidates = servers.filter { other ->
+                val host = PeerAddress.host(other.ip).removeSurrounding("[", "]")
+                other.id != entry.id && other.adminCertPin.isNotBlank() &&
+                    !host.equals(PeerAddress.host(entry.ip), true) &&
+                    state.exits.none { it.kind.isEmpty() && it.host.equals(host, true) }
+            }
+            val routes = listOf("" to "Входная нода [${entry.ip}]") +
+                state.exits.map { it.id to it.label } +
+                candidates.map { "node:${it.id}" to "${it.name.ifBlank { "VPS" }} [${it.ip}]" }
+            MrttChoice("Маршрут", defaultExit, routes, !busy) { defaultExit = it }
+            Text("Этот маршрут используется, если у профиля нет своего выхода. Каскад передаёт TCP и UDP через MRTT. Если выход недоступен, трафик через него блокируется.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Button(
-                onClick = { act("Настройки выхода сохранены") { saveExitSettings(context, entry, it.exits, defaultExit, EXIT_PRIORITY_CONFIG) } },
+                onClick = {
+                    val choice = defaultExit
+                    act("Настройки выхода сохранены") { current ->
+                        if (choice.startsWith("node:")) {
+                            val target = candidates.single { it.id == choice.removePrefix("node:") }
+                            addExit(context, entry, target)
+                            val updated = loadExits(context, entry, emptyList())
+                            val host = PeerAddress.host(target.ip).removeSurrounding("[", "]")
+                            val id = updated.exits.single { it.kind.isEmpty() && it.host.equals(host, true) }.id
+                            saveExitSettings(context, entry, updated, id)
+                        } else {
+                            saveExitSettings(context, entry, current, choice)
+                        }
+                    }
+                },
                 enabled = !busy && defaultExit != state.defaultExit,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить маршрут") }
-        }
-        if (loaded != null) AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Выходные серверы", style = MaterialTheme.typography.titleMedium)
-            val state = loaded ?: return@AppSectionCard
-            state.exits.forEach { exit ->
+            state.exits.firstOrNull { it.id == defaultExit }?.let { exit ->
                 val target = servers.firstOrNull {
                     PeerAddress.host(it.ip).removeSurrounding("[", "]").equals(exit.host, ignoreCase = true)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("${exit.name} · ${exit.host}", style = MaterialTheme.typography.bodyMedium)
                         Text(
                             when (statuses[exit.id]) {
                                 "active" -> "Работает"
@@ -247,63 +262,18 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                                 else MaterialTheme.colorScheme.error,
                         )
                     }
-                    TextButton(enabled = !busy, onClick = { removing = exit }) { Text("Удалить") }
+                    if (exit.isManagedCascade) TextButton(enabled = !busy, onClick = { removing = exit }) { Text("Удалить") }
                 }
-                if (target != null) OutlinedButton(
+                if (target != null && exit.isManagedCascade) OutlinedButton(
                     enabled = !busy,
                     onClick = { act("Каскад обновлён") { updateExit(context, entry, exit, target) } },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Обновить каскад") }
             }
-            OutlinedButton(onClick = { adding = true }, enabled = !busy, shape = CircleShape, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Выполняется…" else "Добавить выход")
-            }
-            Text(
-                "Каскад передаёт TCP и UDP через MRTT. Если выход недоступен, трафик через него блокируется.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
         }
     }
 
-    val state = loaded
-    if (adding && state != null) {
-        val candidates = servers.filter { other ->
-            other.id != entry.id && other.adminCertPin.isNotBlank() &&
-                !PeerAddress.host(other.ip).equals(PeerAddress.host(entry.ip), true) &&
-                state.exits.none { it.host == PeerAddress.host(other.ip).removeSurrounding("[", "]") }
-        }
-        var chosen by remember { mutableStateOf(candidates.firstOrNull()) }
-        MrttDialog(
-            onDismissRequest = { adding = false },
-            title = { Text("Выход через другой VPS") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (candidates.isEmpty()) Text("Других серверов с установленным MRTT нет: добавьте VPS во вкладке «Серверы».",
-                        style = MaterialTheme.typography.bodySmall)
-                    candidates.forEach { server ->
-                        FilterChip(selected = chosen?.id == server.id, onClick = { chosen = server },
-                            modifier = Modifier.fillMaxWidth(), label = {
-                                Column {
-                                    Text(server.name.ifBlank { server.ip })
-                                    Text(server.ip, style = MaterialTheme.typography.bodySmall)
-                                }
-                            })
-                    }
-                }
-            },
-            confirmButton = {
-                Button(enabled = chosen != null, onClick = {
-                    val target = chosen ?: return@Button
-                    adding = false
-                    act("Выход через ${target.name.ifBlank { target.ip }} добавлен") {
-                        addExit(context, entry, target)
-                    }
-                }) { Text("Добавить") }
-            },
-            dismissButton = { TextButton(onClick = { adding = false }) { Text("Отмена") } },
-        )
-    }
     removing?.let { exit ->
         MrttDialog(
             onDismissRequest = { removing = null },

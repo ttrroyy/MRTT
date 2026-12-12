@@ -122,3 +122,37 @@ func TestRoutingDomainSuffix(t *testing.T) {
 		t.Fatal("domain matching must respect DNS label boundaries and exact entries")
 	}
 }
+
+func TestEmptyNodeRoutingProfileAndBlocking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exits.json")
+	run := func(request string) any {
+		t.Helper()
+		result, err := manageExits(path, strings.NewReader(request))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	run(`{"op":"routing-save","routing":{"id":"15dc6aa7","name":"x","rules":[]}}`)
+	reply := run(`{"op":"get"}`).(map[string]any)
+	empty := reply["routing_profiles"].([]nodeRoutingProfile)
+	if len(empty) != 1 || empty[0].Rules == nil || len(empty[0].Rules) != 0 {
+		t.Fatalf("expected a stored empty profile: %+v", empty)
+	}
+	run(`{"op":"routing-save","routing":{"id":"15dc6aa7","name":"x","rules":[
+		{"selectors":["2ip.io","geosite:youtube"],"domains":["*.2ip.io","*.youtube.com"],"exit":"block"},
+		{"selectors":["geoip:ru","1.1.1.1","192.0.2.0/24"],
+		"networks":["77.88.0.0/16","1.1.1.1","192.0.2.0/24"],"exit":"direct"}]}}`)
+	run(`{"op":"routing-config","password":"probe","routing_id":"15dc6aa7"}`)
+	settings, err := readExitSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := netip.MustParseAddr("10.77.0.2")
+	script, profiles, tables := buildNodeRoutes(settings, map[netip.Addr]string{source: "15dc6aa7"})
+	block := strings.Index(script, "ip saddr . ip daddr @dns_15dc6aa7_0 drop")
+	ordinaryExit := strings.Index(script, "ip daddr @ip_15dc6aa7_1 return")
+	if block < 0 || ordinaryExit <= block || len(tables) != 0 || len(profiles) != 1 {
+		t.Fatalf("expected domain blocking before the next rule: %s", script)
+	}
+}

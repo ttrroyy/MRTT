@@ -86,6 +86,11 @@ private sealed class ServersTabScreen {
 
 @Composable
 internal fun ServersTab(serversStore: ServersStore, servers: List<ManagedServer>?) {
+    LaunchedEffect(servers?.map { it.id to it.ip }) {
+        for (server in servers.orEmpty().filter { it.country.isBlank() }) {
+            serversStore.backfillCountry(server.id, server.ip, lookupServerCountry(server.ip))
+        }
+    }
     var screen by rememberSaveable(stateSaver = ServersTabScreenSaver) {
         mutableStateOf<ServersTabScreen>(ServersTabScreen.ServerList)
     }
@@ -411,13 +416,13 @@ private fun ServerOverviewScreen(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (section == 3) ServerCascadeSection(server, servers)
             else if (section == 4) ServerRoutingSection(server, servers)
-            else if (section == 5) ServerProxySection(server)
+            else if (section == 5) ServerOutboundsSection(server, servers)
             else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
     }
 }
 
-private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Прокси")
+private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Исходящие")
 
 @Composable
 private fun ServerActionCard(
