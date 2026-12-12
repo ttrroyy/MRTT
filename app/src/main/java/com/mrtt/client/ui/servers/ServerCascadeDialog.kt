@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.FilterChip
@@ -157,10 +158,15 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
     )
 }
 
-/**
- * Вкладка «Каскад» экрана сервера: выходы через другие VPS, выход сервера по умолчанию
- * и что главнее, настройка сервера или конфига. Выход конфига выбирается в его форме.
- */
+internal fun ExitState.cascadeRows() = exits.filter { it.isManagedCascade || it.id == defaultExit }
+
+internal fun cascadeCandidates(entry: ManagedServer, servers: List<ManagedServer>, exits: List<ServerExit>): List<ManagedServer> {
+    fun host(server: ManagedServer) = PeerAddress.host(server.ip).removeSurrounding("[", "]").lowercase()
+    val used = exits.filter { it.kind.isEmpty() }.map { it.host.lowercase() }.toSet() + host(entry)
+    return servers.filter { it.id != entry.id && it.adminCertPin.isNotBlank() && host(it) !in used }
+        .distinctBy(::host)
+}
+
 @Composable
 internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedServer>) {
     val context = LocalContext.current
@@ -170,7 +176,8 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
     var defaultExit by remember(entry.id) { mutableStateOf("") }
     var message by remember(entry.id) { mutableStateOf("") }
     var busy by remember(entry.id) { mutableStateOf(false) }
-    var removing by remember { mutableStateOf<ServerExit?>(null) }
+    var adding by remember(entry.id) { mutableStateOf(false) }
+    var removing by remember(entry.id) { mutableStateOf<ServerExit?>(null) }
     var revision by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(entry.id, revision) {
@@ -178,14 +185,25 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             val state = loadExits(context, entry, emptyList())
             loaded = state
             defaultExit = state.defaultExit
-            statuses = exitStatuses(context, entry, state.exits)
+            statuses = emptyMap()
+            busy = false
+            val visible = state.cascadeRows()
+            statuses = try {
+                exitStatuses(context, entry, visible)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                visible.associate { it.id to "" }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            busy = false
             message = "Не удалось прочитать настройки выхода. Проверьте SSH и обновите MRTT на сервере."
         }
     }
     fun act(done: String, block: suspend (ExitState) -> Unit) {
+        if (busy) return
         val state = loaded ?: return
         busy = true
         scope.launch {
@@ -198,7 +216,7 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
             } catch (e: Exception) {
                 revision++
                 e.message?.takeIf { it.isNotBlank() && it.length < 160 } ?: "Не удалось применить. Проверьте SSH на обоих VPS."
-            } finally { busy = false }
+            }
         }
     }
 
@@ -214,12 +232,7 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 return@AppSectionCard
             }
-            val candidates = servers.filter { other ->
-                val host = PeerAddress.host(other.ip).removeSurrounding("[", "]")
-                other.id != entry.id && other.adminCertPin.isNotBlank() &&
-                    !host.equals(PeerAddress.host(entry.ip), true) &&
-                    state.exits.none { it.kind.isEmpty() && it.host.equals(host, true) }
-            }
+            val candidates = cascadeCandidates(entry, servers, state.exits)
             val routes = listOf("" to "Входная нода [${entry.ip}]") +
                 state.exits.map { it.id to it.label } +
                 candidates.map { "node:${it.id}" to "${it.name.ifBlank { "VPS" }} [${it.ip}]" }
@@ -245,20 +258,57 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                 enabled = !busy && defaultExit != state.defaultExit,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить маршрут") }
-            state.exits.firstOrNull { it.id == defaultExit }?.let { exit ->
+            if (candidates.isNotEmpty()) {
+                OutlinedButton(onClick = { adding = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("Добавить выход")
+                }
+                if (adding) {
+                    var chosen by remember(candidates) { mutableStateOf(candidates.first().id) }
+                    MrttDialog(
+                        onDismissRequest = { adding = false },
+                        title = { Text("Добавить выход") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MrttChoice("Сервер", chosen, candidates.map {
+                                    it.id to "${it.name.ifBlank { "VPS" }} [${it.ip}]"
+                                }) { chosen = it }
+                                Text("Маршрут по умолчанию останется прежним. Выход можно назначить профилю или выбрать в правиле.",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                val target = candidates.single { it.id == chosen }
+                                adding = false
+                                act("Выход добавлен") { addExit(context, entry, target) }
+                            }) { Text("Добавить") }
+                        },
+                        dismissButton = { TextButton(onClick = { adding = false }) { Text("Отмена") } },
+                    )
+                }
+            }
+            if (busy) Text("Применяем изменения…", style = MaterialTheme.typography.bodySmall)
+            else if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
+            state.cascadeRows().forEach { exit ->
+                HorizontalDivider()
                 val target = servers.firstOrNull {
                     PeerAddress.host(it.ip).removeSurrounding("[", "]").equals(exit.host, ignoreCase = true)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
+                        Text(exit.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        if (exit.id == state.defaultExit) Text("По умолчанию", style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary)
                         Text(
                             when (statuses[exit.id]) {
+                                null -> "Проверяем…"
+                                "" -> "Статус недоступен"
                                 "active" -> "Работает"
                                 "blocked" -> "Нет связи: клиенты этого выхода без интернета"
                                 else -> "Туннель не запущен"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (statuses[exit.id] == "active") MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (statuses[exit.id] !in listOf("blocked", "disabled")) MaterialTheme.colorScheme.onSurfaceVariant
                                 else MaterialTheme.colorScheme.error,
                         )
                     }
@@ -270,7 +320,6 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Обновить каскад") }
             }
-            if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
         }
     }
 
@@ -278,7 +327,7 @@ internal fun ServerCascadeSection(entry: ManagedServer, servers: List<ManagedSer
         MrttDialog(
             onDismissRequest = { removing = null },
             title = { Text("Убрать выход") },
-            text = { Text("Конфиги с выходом ${exit.name} вернутся к настройке сервера.") },
+            text = { Text("Профили с выходом ${exit.label} вернутся к маршруту сервера. Связанные правила сохранятся и переключатся на выход подключения.") },
             confirmButton = {
                 Button(onClick = {
                     removing = null
