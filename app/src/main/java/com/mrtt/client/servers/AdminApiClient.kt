@@ -36,6 +36,7 @@ object AdminApiClient {
         val diagKey: String = "",
         val rawPort: Int = 0,
         val directPort: Int = 0,
+        val subscriptionSlots: List<String> = emptyList(),
         /** Группа конфига (её правило маршрутизации), пусто — без группы. */
         val groupId: String = "",
     )
@@ -118,6 +119,9 @@ object AdminApiClient {
             ports = o.optString("ports"),
             maxDevices = o.optInt("max_devices", 1),
             deviceIds = deviceIds,
+            subscriptionSlots = o.optJSONArray("subscription_slots")?.let { values ->
+                List(values.length(), values::getString)
+            }.orEmpty(),
             expiresAt = o.optLong("expires_at", 0L),
             isDeactivated = o.optBoolean("is_deactivated", false),
             downBytes = o.optLong("down_bytes", 0L),

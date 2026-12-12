@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,10 +42,12 @@ type serverExit struct {
 }
 
 type exitSettings struct {
-	Exits    []serverExit      `json:"exits"`
-	Default  string            `json:"default_exit"`
-	Priority string            `json:"exit_priority"`
-	Configs  map[string]string `json:"configs"` // password ID -> exit ID or "direct"
+	Exits           []serverExit         `json:"exits"`
+	Default         string               `json:"default_exit"`
+	Priority        string               `json:"exit_priority"`
+	Configs         map[string]string    `json:"configs"`
+	RoutingProfiles []nodeRoutingProfile `json:"routing_profiles,omitempty"`
+	RoutingConfigs  map[string]string    `json:"routing_configs,omitempty"` // password ID -> exit ID or "direct"
 }
 
 var exitsFile string
@@ -89,20 +92,23 @@ func (s exitSettings) validate() error {
 			return errors.New("config uses an unknown exit")
 		}
 	}
-	return nil
+	return s.validateRouting()
 }
 
 func readExitSettings(path string) (exitSettings, error) {
 	var settings exitSettings
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return exitSettings{Configs: map[string]string{}}, nil
+		return exitSettings{Configs: map[string]string{}, RoutingConfigs: map[string]string{}}, nil
 	}
-	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &settings) != nil {
+	if err != nil || len(raw) > 2<<20 || json.Unmarshal(raw, &settings) != nil {
 		return settings, errors.New("invalid exits file")
 	}
 	if settings.Configs == nil {
 		settings.Configs = map[string]string{}
+	}
+	if settings.RoutingConfigs == nil {
+		settings.RoutingConfigs = map[string]string{}
 	}
 	return settings, settings.validate()
 }
@@ -114,6 +120,9 @@ func writeExitSettings(path string, settings exitSettings) error {
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return err
+	}
+	if len(data) > 2<<20 {
+		return errors.New("routing configuration is too large")
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".exits-")
 	if err != nil {
@@ -139,16 +148,18 @@ func writeExitSettings(path string, settings exitSettings) error {
 //	{"op":"remove","exit":"..."}                        remove one exit and its assignments
 func manageExits(path string, input io.Reader) (any, error) {
 	var request struct {
-		Op        string       `json:"op"`
-		Passwords []string     `json:"passwords"`
-		Password  string       `json:"password"`
-		Exit      string       `json:"exit"`
-		Exits     []serverExit `json:"exits"`
-		Default   string       `json:"default_exit"`
-		Priority  string       `json:"exit_priority"`
-		Record    serverExit   `json:"record"`
+		Op        string             `json:"op"`
+		Passwords []string           `json:"passwords"`
+		Password  string             `json:"password"`
+		Exit      string             `json:"exit"`
+		Exits     []serverExit       `json:"exits"`
+		Default   string             `json:"default_exit"`
+		Priority  string             `json:"exit_priority"`
+		Record    serverExit         `json:"record"`
+		Routing   nodeRoutingProfile `json:"routing"`
+		ProfileID string             `json:"routing_id"`
 	}
-	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
+	if json.NewDecoder(io.LimitReader(input, 2<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid exits request")
 	}
 	lock, err := lockServerFile(path + ".lock")
@@ -163,13 +174,22 @@ func manageExits(path string, input io.Reader) (any, error) {
 	switch request.Op {
 	case "get":
 		configs := make([]string, len(request.Passwords))
+		routes := make([]string, len(request.Passwords))
 		for i, password := range request.Passwords {
+			routes[i] = settings.RoutingConfigs[wrapKeyID(password)]
 			configs[i] = settings.Configs[wrapKeyID(password)]
 		}
 		return map[string]any{"exits": settings.Exits, "default_exit": settings.Default,
-			"exit_priority": settings.Priority, "configs": configs}, nil
+			"exit_priority": settings.Priority, "configs": configs,
+			"routing_profiles": settings.RoutingProfiles, "routing_configs": routes}, nil
 	case "set":
+		previousExits := settings.Exits
 		settings.Exits, settings.Default, settings.Priority = request.Exits, request.Default, request.Priority
+		for _, previous := range previousExits {
+			if settings.table(previous.ID) == 0 {
+				settings.resetRoutingExit(previous.ID)
+			}
+		}
 		if settings.Exits == nil {
 			settings.Exits = []serverExit{}
 		}
@@ -205,6 +225,7 @@ func manageExits(path string, input io.Reader) (any, error) {
 				break
 			}
 		}
+		settings.resetRoutingExit(request.Exit)
 		if settings.Default == request.Exit {
 			settings.Default = ""
 		}
@@ -212,6 +233,44 @@ func manageExits(path string, input io.Reader) (any, error) {
 			if exit == request.Exit {
 				delete(settings.Configs, id)
 			}
+		}
+	case "routing-save":
+		for _, route := range request.Routing.Rules {
+			if settings.table(route.Exit) != 0 {
+				if err := enableCascadeReturnMark(route.Exit); err != nil {
+					return nil, err
+				}
+			}
+		}
+		found := false
+		for i, profile := range settings.RoutingProfiles {
+			if profile.ID == request.Routing.ID {
+				settings.RoutingProfiles[i] = request.Routing
+				found = true
+				break
+			}
+		}
+		if !found {
+			settings.RoutingProfiles = append(settings.RoutingProfiles, request.Routing)
+		}
+	case "routing-delete":
+		settings.RoutingProfiles = slices.DeleteFunc(settings.RoutingProfiles, func(profile nodeRoutingProfile) bool {
+			return profile.ID == request.ProfileID
+		})
+		for owner, profile := range settings.RoutingConfigs {
+			if profile == request.ProfileID {
+				delete(settings.RoutingConfigs, owner)
+			}
+		}
+	case "routing-config":
+		if request.Password == "" || len(request.Password) > 256 {
+			return nil, errors.New("invalid config password")
+		}
+		owner := wrapKeyID(request.Password)
+		if request.ProfileID == "" {
+			delete(settings.RoutingConfigs, owner)
+		} else {
+			settings.RoutingConfigs[owner] = request.ProfileID
 		}
 	case "config", "configs":
 		passwords := request.Passwords
@@ -331,11 +390,26 @@ func syncExitRules() {
 		}
 	}
 	var sources []string
+	sourceProfiles := make(map[netip.Addr]string)
 	for address, owner := range owners {
+		if owner != "" {
+			profile := settings.RoutingConfigs[owner]
+			if profile == "" {
+				profile = settings.RoutingConfigs[sourcesByOwner[owner]]
+			}
+			if profile != "" {
+				sourceProfiles[address] = profile
+			}
+		}
 		if owner != "" && settings.table(settings.exitFor(owner, sourcesByOwner[owner])) != 0 {
 			sources = append(sources, address.String())
 		}
 	}
+	nodeErr := nodeRoutes.apply(settings, sourceProfiles)
+	if nodeErr != nil {
+		log.Printf("[ROUTING] %v", nodeErr)
+	}
+	slices.Sort(sources)
 	if err := localProxyRuntime.setCascadeSources(sources); err != nil {
 		log.Printf("[EXIT] %v", err)
 		return
@@ -349,7 +423,7 @@ func syncExitRules() {
 			log.Printf("[EXIT] Маршрут %s заблокирован: %v", address, err)
 			continue
 		}
-		if owner != "" {
+		if owner != "" && (nodeErr == nil || sourceProfiles[address] == "") {
 			exitAllowed[address] = owner
 		}
 	}
@@ -392,6 +466,7 @@ func (r *rawRouter) writeRoutedUplink(packet []byte, address netip.Addr, owner s
 	if exitAllowed[address] != owner {
 		return false, nil
 	}
+	nodeRoutes.observeDNS(packet, false)
 	return true, r.writeUplink(packet)
 }
 

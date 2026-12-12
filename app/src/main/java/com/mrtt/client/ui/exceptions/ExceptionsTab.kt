@@ -1,5 +1,6 @@
 package com.mrtt.client.ui
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -249,12 +250,13 @@ fun ExceptionsTab() {
         withContext(Dispatchers.IO) {
             val list = mutableListOf<AppItem>()
             val pm = context.packageManager
+            val launchable = pm.queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+            ).mapTo(hashSetOf()) { it.activityInfo.packageName }
             pm.getInstalledApplications(PackageManager.GET_META_DATA).forEach { app ->
-                if (app.packageName != context.packageName &&
-                    !app.packageName.contains("vkontakte") &&
-                    !app.packageName.contains("vk.calls")
-                ) {
-                    val isSystem = (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                if (app.packageName != context.packageName) {
+                    val isSystem = app.packageName !in launchable &&
+                        (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
                     val drawable = app.loadIcon(pm)
                     val iconBitmap = if (drawable != null) {
                         val w = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 128

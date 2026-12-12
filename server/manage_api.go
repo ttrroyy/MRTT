@@ -526,6 +526,7 @@ var errLocalProxyUnsupported = errors.New("локальный прокси не�
 
 func registerManageAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/subscriptions", handleAdminSubscriptions)
+	mux.HandleFunc("/admin/subscriptions/admit", admitSubscriptionDevice)
 	mux.HandleFunc("/admin/routing-rules", handleAdminRoutingRules)
 	mux.HandleFunc("/admin/routing-rules/delete", handleAdminRoutingRuleDelete)
 	mux.HandleFunc("/admin/groups", handleAdminGroups)

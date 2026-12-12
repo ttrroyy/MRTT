@@ -323,7 +323,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 }
 
                 if (subscriptionsShown) {
-                    AccessSubscriptions(server, passwords, exitState, createSubscriptionOnEntry,
+                    AccessSubscriptions(server, servers, passwords, exitState, createSubscriptionOnEntry,
                         { createSubscriptionOnEntry = false }, { refresh() }, Modifier.weight(1f))
                 } else if (isLoading && passwords.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -609,12 +609,15 @@ private fun AdminPasswordCard(
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход", value = exit, modifier = Modifier.weight(1f))
         }
+        entry.subscriptionSlots.forEach { name ->
+            Text("Подписка - $name", style = MaterialTheme.typography.bodySmall)
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             InfoStat(label = "Истекает", value = expiresText, modifier = Modifier.weight(1f))
-            InfoStat(label = "Устройства", value = "${entry.deviceIds.size}/${entry.maxDevices.takeIf { it > 0 } ?: "∞"}", modifier = Modifier.weight(1f))
+            InfoStat(label = "Устройства", value = "${entry.deviceIds.size + entry.subscriptionSlots.size}/${entry.maxDevices.takeIf { it > 0 } ?: "∞"}", modifier = Modifier.weight(1f))
             InfoStat(label = "Трафик", value = formatBytes(entry.upBytes + entry.downBytes), modifier = Modifier.weight(1f))
         }
 
@@ -727,6 +730,7 @@ private fun PasswordFormSheet(
                     value = daysInput,
                     onValueChange = { value -> if (value.all { it.isDigit() } && value.length <= 3) daysInput = value },
                     label = { Text(if (isEdit) "Продлить (дней)" else "Дней") },
+                    supportingText = { Text("0 — бессрочно") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -760,9 +764,9 @@ private fun PasswordFormSheet(
             Button(
                 onClick = {
                     val days = if (isEdit) {
-                        daysInput.toIntOrNull()?.coerceIn(1, 365)
+                        daysInput.toIntOrNull()?.coerceIn(0, 365)
                     } else {
-                        daysInput.toIntOrNull()?.coerceIn(1, 365) ?: 30
+                        daysInput.toIntOrNull()?.coerceIn(0, 365) ?: 30
                     }
                     val maxDevices = maxDevicesInput.toIntOrNull()?.takeIf { it > 0 } ?: -1
                     onSubmit(label.trim(), days, maxDevices, accounts, provider, exit)
@@ -828,7 +832,7 @@ private fun PasswordDetailsSheet(
             ) {
                 InfoStat(
                     label = "Устройства",
-                    value = "${entry.deviceIds.size}/${entry.maxDevices.takeIf { it > 0 } ?: "∞"}",
+                    value = "${entry.deviceIds.size + entry.subscriptionSlots.size}/${entry.maxDevices.takeIf { it > 0 } ?: "∞"}",
                     modifier = Modifier.weight(1f),
                 )
                 InfoStat(
@@ -845,7 +849,7 @@ private fun PasswordDetailsSheet(
                 }
             }
 
-            if (entry.deviceIds.isNotEmpty()) {
+            if (entry.deviceIds.isNotEmpty() || entry.subscriptionSlots.isNotEmpty()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                 Text(
                     "Привязанные устройства",
@@ -854,6 +858,9 @@ private fun PasswordDetailsSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    entry.subscriptionSlots.forEach { name ->
+                        Text("Подписка - $name", style = MaterialTheme.typography.bodyMedium)
+                    }
                     entry.deviceIds.forEach { deviceId ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

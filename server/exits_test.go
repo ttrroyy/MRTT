@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,5 +68,57 @@ func TestManageExitsKeepsConfigChoices(t *testing.T) {
 	run(`{"op":"remove","exit":"aaaaaaaa"}`)
 	if configs := run(`{"op":"get","passwords":["p1"]}`)["configs"].([]any); configs[0] != "" {
 		t.Fatal("removing an exit must return its configs to the server setting")
+	}
+}
+
+func TestNodeRoutingProfileTargetsAndOrderAfterRemovingExit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exits.json")
+	run := func(request string) {
+		t.Helper()
+		if _, err := manageExits(path, strings.NewReader(request)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(`{"op":"set","exits":[{"id":"aaaaaaaa","host":"1.2.3.4","table":2001}],"default_exit":"aaaaaaaa"}`)
+	run(`{"op":"routing-save","routing":{"id":"bbbbbbbb","name":"Rules","rules":[
+		{"selectors":["geosite:youtube"],"domains":["*.youtube.com"],"exit":"entry"},
+		{"selectors":["8.8.8.0/24"],"networks":["8.8.8.0/24"],"exit":"aaaaaaaa"}]}}`)
+	run(`{"op":"config","password":"p","exit":"direct"}`)
+	run(`{"op":"routing-config","password":"p","routing_id":"bbbbbbbb"}`)
+	settings, err := readExitSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := wrapKeyID("p")
+	source := netip.MustParseAddr("10.77.0.2")
+	script, _, _ := buildNodeRoutes(settings, map[netip.Addr]string{source: settings.RoutingConfigs[owner]})
+	direct := strings.Index(script, "meta mark set "+routeMark(254)+" return")
+	cascade := strings.Index(script, "meta mark set "+routeMark(2001)+" ct mark set meta mark return")
+	reply := strings.Contains(script, "iifname \"mrtxaaaaaaaa\" ct direction reply ct mark & 0xffff0000 == "+routeMark(2001)+" meta mark set ct mark")
+	if direct < 0 || cascade <= direct || !reply || settings.exitFor(owner, "") != exitDirect {
+		t.Fatalf("ordered routing rules should override a direct config's ordinary exit: %s", script)
+	}
+	run(`{"op":"remove","exit":"aaaaaaaa"}`)
+	settings, err = readExitSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, _, _ = buildNodeRoutes(settings, map[netip.Addr]string{source: settings.RoutingConfigs[owner]})
+	if !strings.Contains(script, "ip daddr @ip_bbbbbbbb_1 return") {
+		t.Fatal("direct must use the connection's ordinary exit without matching lower rules")
+	}
+	rules := settings.RoutingProfiles[0].Rules
+	if len(rules) != 2 || rules[0].Exit != nodeRoutingEntry || rules[1].Exit != exitDirect ||
+		rules[1].Selectors[0] != "8.8.8.0/24" || settings.RoutingConfigs[owner] != "bbbbbbbb" {
+		t.Fatalf("removing a node should preserve and retarget matching rules: %+v", settings)
+	}
+}
+
+func TestRoutingDomainSuffix(t *testing.T) {
+	if !matchesRoutingDomain("*.youtube.com", "youtube.com") ||
+		!matchesRoutingDomain("*.youtube.com", "www.youtube.com") ||
+		matchesRoutingDomain("*.youtube.com", "notyoutube.com") ||
+		matchesRoutingDomain("youtube.com", "www.youtube.com") {
+		t.Fatal("domain matching must respect DNS label boundaries and exact entries")
 	}
 }

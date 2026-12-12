@@ -39,11 +39,9 @@ import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.ImportExport
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
@@ -76,6 +74,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import com.mrtt.client.ui.AppUpdateDialog
+import com.mrtt.client.ui.DownloadTasks
 import com.mrtt.client.ui.MrttProfiles
 import com.mrtt.client.ui.ProfileListState
 import com.mrtt.client.ui.LogsTab
@@ -372,15 +371,20 @@ fun MainScreen(
         }
     }
 
-    var requestCreateProfile by remember { mutableStateOf(false) }
     var pendingQrText by remember { mutableStateOf<String?>(null) }
     val scanQr = rememberQrScanner { contents ->
         pendingQrText = contents
         selectedTab = 2
     }
 
-    LaunchedEffect(context) {
-        GeoDatabases(context).installMissingDefaults()
+    LaunchedEffect(context.applicationContext) {
+        val databases = GeoDatabases(context)
+        if (databases.sources().any { it.builtIn && !databases.installed(it) }) {
+            DownloadTasks.start(DownloadTasks.GEO, "Геобазы MRTT") { progress ->
+                databases.installMissingDefaults(progress)
+                null
+            }
+        }
     }
 
     // Автообновление использует текущий сетевой путь MRTT.
@@ -490,15 +494,6 @@ fun MainScreen(
                             )
                         }
                     }
-                    IconButton(modifier = Modifier.size(38.dp), onClick = {
-                        selectedTab = 2
-                        requestCreateProfile = true
-                    }) {
-                        Icon(Icons.Filled.ImportExport, contentDescription = "Импорт конфигурации", tint = MaterialTheme.colorScheme.onSurface)
-                    }
-                    IconButton(modifier = Modifier.size(38.dp), onClick = scanQr) {
-                        Icon(Icons.Filled.QrCodeScanner, contentDescription = "Сканировать QR-код", tint = MaterialTheme.colorScheme.onSurface)
-                    }
                     IconButton(modifier = Modifier.size(38.dp), onClick = { showQuickSettings = true }) {
                         Icon(Icons.Filled.Settings, contentDescription = "Настройки", tint = MaterialTheme.colorScheme.onSurface)
                     }
@@ -530,8 +525,8 @@ fun MainScreen(
                             scanQr = scanQr,
                             file = MainActivity.pendingFileUri.value,
                             onFileHandled = { MainActivity.pendingFileUri.value = null },
-                            requestImport = requestCreateProfile,
-                            onImportHandled = { requestCreateProfile = false },
+                            requestImport = false,
+                            onImportHandled = {},
                             link = pendingProfileLink ?: pendingQrText,
                             onLinkHandled = {
                                 if (pendingProfileLink != null) MainActivity.pendingProfileLink.value = null
@@ -570,6 +565,7 @@ fun MainScreen(
     pendingRelease?.let { release ->
         AppUpdateDialog(
             release = release,
+            onClose = { pendingRelease = null },
             onPostpone = {
                 pendingRelease = null
                 Toast.makeText(context, "Обновление отложено на 24 часа.", Toast.LENGTH_SHORT).show()

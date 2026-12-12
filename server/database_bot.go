@@ -37,6 +37,7 @@ type ClientDevice struct {
 
 type PasswordEntry struct {
 	SubscriptionID     string      `json:"subscription_id,omitempty"`
+	SubscriptionAdded  int64       `json:"subscription_added,omitempty"`
 	SubscriptionSource string      `json:"subscription_source,omitempty"`
 	AppRouting         *appRouting `json:"app_routing,omitempty"`
 	Label              string      `json:"label,omitempty"` // понятное имя в боте
@@ -471,7 +472,7 @@ func (s *wrapKeyStore) Unwrap(raw, dst []byte) ([]byte, string, int, error) {
 func refreshWrapKeysFromDBLocked() error {
 	passwords := make([]string, 0, len(db.Passwords))
 	for password, entry := range db.Passwords {
-		if !isPasswordExpired(entry) && !entry.IsDeactivated {
+		if (entry.SubscriptionID != "" || !isPasswordExpired(entry)) && !entry.IsDeactivated {
 			passwords = append(passwords, password)
 		}
 	}
@@ -667,6 +668,13 @@ func saveDatabaseWithDirSync(database *Database, syncDir func(*os.File) error) e
 	return nil
 }
 
+func expiryAfterDays(days int) int64 {
+	if days == 0 {
+		return 0
+	}
+	return time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix()
+}
+
 func isPasswordExpired(entry *PasswordEntry) bool {
 	if entry == nil {
 		return true
@@ -707,6 +715,12 @@ func getNextRawIP() string {
 func cleanupExpiredPasswordsLocked() int {
 	removed := 0
 	for p, entry := range db.Passwords {
+		if entry != nil && entry.SubscriptionID != "" {
+			if accessExpiredLocked(entry) || accessDisabledLocked(entry) {
+				disconnectCredentialConnections(p)
+			}
+			continue
+		}
 		if isPasswordExpired(entry) {
 			disconnectCredentialConnections(p)
 			if entry != nil {

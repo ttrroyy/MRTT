@@ -3,18 +3,18 @@ package com.mrtt.client.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Update
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -22,17 +22,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import com.mrtt.client.DownloadState
 import com.mrtt.client.downloadUpdate
 import com.mrtt.client.installApk
@@ -47,16 +42,21 @@ import com.mrtt.client.AppReleaseInfo
 import com.mrtt.client.RemoteVersionSource
 
 @Composable
-fun AppUpdateDialog(
+internal fun AppUpdateDialog(
     release: AppReleaseInfo,
+    onClose: () -> Unit,
     onPostpone: () -> Unit,
     onUpdate: () -> Unit
 ) {
     val isTagOnly = release.source == RemoteVersionSource.Tag
     val title = if (isTagOnly) "Найден новый tag" else "Доступно обновление"
     
-    var downloadState by remember { mutableStateOf<DownloadState>(DownloadState.Idle) }
-    val scope = rememberCoroutineScope()
+    val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
+    val updateTitle = "Обновление ${release.versionTag}"
+    val currentDownload = downloads[DownloadTasks.UPDATE]
+    val downloadState = currentDownload?.takeIf {
+        it.title == updateTitle || it.state is DownloadState.Downloading || it.state == DownloadState.Cancelling
+    }?.state ?: DownloadState.Idle
     val context = LocalContext.current
     
     val description = if (isTagOnly) {
@@ -66,10 +66,10 @@ fun AppUpdateDialog(
     }
 
     Dialog(
-        onDismissRequest = {},
+        onDismissRequest = onClose,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnBackPress = false,
+            dismissOnBackPress = true,
             dismissOnClickOutside = false
         )
     ) {
@@ -93,8 +93,7 @@ fun AppUpdateDialog(
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp)
                     )
-                    Spacer(Modifier.width(10.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleMedium,
@@ -108,6 +107,7 @@ fun AppUpdateDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Закрыть окно") }
                 }
 
                 Text(
@@ -141,7 +141,8 @@ fun AppUpdateDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
                 when (val state = downloadState) {
-                    is DownloadState.Idle, is DownloadState.Error -> {
+                    DownloadState.Idle, DownloadState.Cancelled, is DownloadState.Error -> {
+                        if (state == DownloadState.Cancelled) Text("Загрузка отменена", style = MaterialTheme.typography.bodySmall)
                         if (state is DownloadState.Error) {
                             Text("Ошибка загрузки: ${state.message}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
@@ -162,18 +163,18 @@ fun AppUpdateDialog(
                             Button(
                                 onClick = {
                                     if (release.downloadUrl != null && !isTagOnly) {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                downloadUpdate(context, release.downloadUrl, release.versionTag).collect { newState ->
-                                                    withContext(Dispatchers.Main) {
-                                                        downloadState = newState
-                                                        if (newState is DownloadState.Finished) {
-                                                            installApk(context, newState.file)
-                                                            onPostpone() // Close dialog
-                                                        }
+                                        DownloadTasks.start(DownloadTasks.UPDATE, updateTitle) { progress ->
+                                            var file: java.io.File? = null
+                                            downloadUpdate(context.applicationContext, release.downloadUrl, release.versionTag)
+                                                .flowOn(Dispatchers.IO).collect { result ->
+                                                    when (result) {
+                                                        is DownloadState.Downloading -> progress(result.progress)
+                                                        is DownloadState.Finished -> file = result.file
+                                                        is DownloadState.Error -> error(result.message)
+                                                        else -> Unit
                                                     }
                                                 }
-                                            }
+                                            checkNotNull(file)
                                         }
                                     } else {
                                         onUpdate() // Fallback to browser
@@ -188,26 +189,15 @@ fun AppUpdateDialog(
                             }
                         }
                     }
-                    is DownloadState.Downloading -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            LinearProgressIndicator(
-                                progress = { state.progress },
-                                modifier = Modifier.fillMaxWidth().height(8.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.primaryContainer
-                            )
-                            Text(
-                                text = "Скачивание... ${(state.progress * 100).toInt()}%",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                    is DownloadState.Downloading -> DownloadProgress(currentDownload?.title ?: updateTitle, state.progress) {
+                        DownloadTasks.stop(DownloadTasks.UPDATE)
                     }
+                    DownloadState.Cancelling -> Text("Отмена загрузки…", style = MaterialTheme.typography.bodySmall)
                     is DownloadState.Finished -> {
-                        Text("Готово! Запуск установки...", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+                        Button(onClick = {
+                            state.file?.let { installApk(context, it) }
+                            onClose()
+                        }) { Text("Установить") }
                     }
                 }
             }

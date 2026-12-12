@@ -137,8 +137,11 @@ internal fun ServerForm(serverId: String?, onSave: (String) -> Unit, onClose: ()
                 val updated = form.copy(name = form.name.trim(), dtlsPort = ports[1], manualPortsEnabled = ports[1] != 56000, apiPort = ports[2], rawPort = ports[3])
                 scope.launch {
                     try {
-                        val id = if (serverId == null) store.addServer(updated).id else {
-                            store.updateServer(updated)
+                        val withRegion = if (updated.ip != server?.ip || updated.country.isBlank()) {
+                            updated.copy(country = lookupServerCountry(updated.ip))
+                        } else updated
+                        val id = if (serverId == null) store.addServer(withRegion).id else {
+                            store.updateServer(withRegion)
                             serverId
                         }
                         onSave(id)

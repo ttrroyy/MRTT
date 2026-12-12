@@ -14,6 +14,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mrtt.client.DownloadState
+import com.mrtt.client.installApk
 import com.mrtt.client.DeployHostKeys
 import com.mrtt.client.DeployManager
 import com.mrtt.client.ManagedServer
@@ -117,6 +119,7 @@ internal object DeploymentQueue {
 @Composable
 internal fun DeploymentStatusButton() {
     val entries by DeploymentQueue.entries.collectAsStateWithLifecycle()
+    val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
     val active by DeploymentQueue.activeId.collectAsStateWithLifecycle()
     val show by DeploymentQueue.showStatus.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -124,18 +127,42 @@ internal fun DeploymentStatusButton() {
     val close = { DeploymentQueue.showStatus.value = false }
     IconButton(onClick = { DeploymentQueue.showStatus.value = true }, modifier = Modifier.size(38.dp)) {
         Box(contentAlignment = Alignment.Center) {
-            if (running) CircularProgressIndicator(Modifier.size(28.dp), color = MaterialTheme.colorScheme.onSurface, strokeWidth = 1.5.dp)
-            Icon(Icons.Filled.CloudUpload, "Деплои MRTT", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurface)
+            if (running || downloads.values.any { it.state is DownloadState.Downloading || it.state == DownloadState.Cancelling }) CircularProgressIndicator(Modifier.size(28.dp), color = MaterialTheme.colorScheme.onSurface, strokeWidth = 1.5.dp)
+            Icon(Icons.Filled.CloudUpload, "Загрузки и деплои", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurface)
         }
     }
     if (show) MrttDialog(onDismissRequest = close, title = {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Деплои MRTT", Modifier.weight(1f))
+            Text("Загрузки и деплои", Modifier.weight(1f))
             IconButton(onClick = close) { Icon(Icons.Filled.Close, "Закрыть") }
         }
     }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (entries.isEmpty()) Text("История деплоев пуста")
+            if (entries.isEmpty() && downloads.isEmpty()) Text("Загрузок и деплоев пока нет")
+            downloads.forEach { (key, entry) ->
+                when (val state = entry.state) {
+                    is DownloadState.Downloading -> DownloadProgress(entry.title, state.progress) { DownloadTasks.stop(key) }
+                    else -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.title)
+                            when (state) {
+                                is DownloadState.Finished -> Text("Загрузка завершена", style = MaterialTheme.typography.bodySmall)
+                                is DownloadState.Error -> Text(state.message, color = MaterialTheme.colorScheme.error)
+                                DownloadState.Cancelling -> Text("Отмена загрузки…", style = MaterialTheme.typography.bodySmall)
+                                DownloadState.Cancelled -> Text("Загрузка отменена", style = MaterialTheme.typography.bodySmall)
+                                else -> Unit
+                            }
+                            if (state is DownloadState.Finished && state.file != null) {
+                                TextButton(onClick = { installApk(context, state.file) }) { Text("Установить") }
+                            }
+                        }
+                        IconButton(onClick = { DownloadTasks.clear(key) }) {
+                            Icon(Icons.Filled.DeleteOutline, "Убрать из истории")
+                        }
+                    }
+                }
+            }
+            if (downloads.isNotEmpty() && entries.isNotEmpty()) HorizontalDivider()
             entries.forEach { entry ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {

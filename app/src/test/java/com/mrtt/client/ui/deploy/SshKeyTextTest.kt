@@ -30,7 +30,8 @@ class SshKeyTextTest {
         File(file.path + ".pub").delete()
         // Ввод закрыт: ssh-keygen ничего не должен спрашивать, иначе тест повиснет.
         val ok = runCatching {
-            val process = ProcessBuilder(cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(File("/dev/null"))).start()
+            val emptyInput = File(dir, "stdin").apply { writeText("") }
+            val process = ProcessBuilder(cmd).redirectErrorStream(true).redirectInput(emptyInput).start()
             process.inputStream.readBytes()
             process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS) && process.exitValue() == 0
         }.getOrDefault(false)

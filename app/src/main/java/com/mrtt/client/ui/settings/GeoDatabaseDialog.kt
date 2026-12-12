@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,7 +19,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.mrtt.client.DownloadState
 import com.mrtt.client.GeoDatabases
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.GeoKind
 import com.mrtt.client.GeoSource
 import kotlinx.coroutines.CancellationException
@@ -34,24 +37,42 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
     var sources by remember { mutableStateOf(databases.sources()) }
     var selected by remember { mutableStateOf<GeoSource?>(null) }
     var adding by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf(false) }
+    val downloads by DownloadTasks.entries.collectAsStateWithLifecycle()
+    val download = downloads[DownloadTasks.GEO]
+    val busy = removing || download?.state is DownloadState.Downloading || download?.state == DownloadState.Cancelling
+    LaunchedEffect(download?.state is DownloadState.Finished) { sources = databases.sources() }
     var message by remember { mutableStateOf("") }
 
     fun perform(block: suspend () -> Unit) {
         if (busy) return
-        busy = true
+        removing = true
         message = ""
         scope.launch {
             try { block(); sources = databases.sources().toList() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { message = e.message ?: "Не удалось обновить геобазу" }
-            finally { busy = false }
+            finally { removing = false }
         }
     }
 
-    MrttDialog(onDismissRequest = { if (!busy) onClose() }, title = { Text("Базы GeoIP и GeoSite") }, text = {
+    MrttDialog(onDismissRequest = onClose, title = {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Базы GeoIP и GeoSite", Modifier.weight(1f))
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Закрыть окно") }
+        }
+    }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.error)
+            when (val state = download?.state) {
+                is DownloadState.Downloading -> DownloadProgress(download.title, state.progress) {
+                    DownloadTasks.stop(DownloadTasks.GEO)
+                }
+                is DownloadState.Error -> Text(state.message, color = MaterialTheme.colorScheme.error)
+                DownloadState.Cancelling -> Text("Отмена загрузки…", style = MaterialTheme.typography.bodySmall)
+                DownloadState.Cancelled -> Text("Загрузка отменена", style = MaterialTheme.typography.bodySmall)
+                else -> Unit
+            }
             for (source in sources) {
                 val installed = databases.installed(source)
                 key(source.id) {
@@ -62,7 +83,12 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                                 Text(if (installed) "Категории" else "Не установлена")
                             }
                         }
-                        TextButton(enabled = !busy, onClick = { perform { databases.update(source) } }) {
+                        TextButton(enabled = !busy, onClick = {
+                            DownloadTasks.start(DownloadTasks.GEO, source.name) { progress ->
+                                databases.update(source, progress)
+                                null
+                            }
+                        }) {
                             Text(if (installed) "Обновить" else "Установить")
                         }
                         if (!source.builtIn) IconButton(enabled = !busy, onClick = { perform { databases.remove(source) } }) {
@@ -72,8 +98,7 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                 }
             }
         }
-    }, confirmButton = { Button(enabled = !busy, onClick = { adding = true }) { Text("Добавить") } },
-        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Закрыть") } })
+    }, confirmButton = { Button(enabled = !busy, onClick = { adding = true }) { Text("Добавить") } })
 
     selected?.let { source ->
         val tags by produceState<List<String>>(emptyList(), source) {
@@ -98,7 +123,14 @@ internal fun GeoDatabaseDialog(onClose: () -> Unit) {
                 }
             }, confirmButton = {
                 Button(enabled = !busy && name.isNotBlank() && link.isNotBlank(), onClick = {
-                    perform { databases.add(name, kind, link); adding = false }
+                    val sourceName = name
+                    val sourceKind = kind
+                    val sourceLink = link
+                    DownloadTasks.start(DownloadTasks.GEO, sourceName) { progress ->
+                        databases.add(sourceName, sourceKind, sourceLink, progress)
+                        null
+                    }
+                    adding = false
                 }) { Text("Установить") }
             }, dismissButton = { TextButton(enabled = !busy, onClick = { adding = false }) { Text("Отмена") } })
     }

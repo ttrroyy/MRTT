@@ -163,7 +163,7 @@ cat > "$dir/up" <<UP
 set -e
 ip -4 route del default dev $iface metric 10 table $table 2>/dev/null || true
 case "\$2" in *[!0-9.]*|"") echo "bad exit address" >&2; exit 1 ;; esac
-sysctl -qw net.ipv4.conf.$iface.rp_filter=2
+sysctl -qw net.ipv4.conf.$iface.rp_filter=2 net.ipv4.conf.$iface.src_valid_mark=1
 iptables -t nat -F MRTTX$id
 iptables -t nat -A MRTTX$id -j SNAT --to-source "\$2"
 ip -4 route replace default dev $iface metric 10 table $table

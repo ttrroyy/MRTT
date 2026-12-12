@@ -3,6 +3,8 @@ package com.mrtt.client
 import android.content.Context
 import android.util.AtomicFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,7 +45,7 @@ internal class GeoDatabases(context: Context) {
 
     fun installed(source: GeoSource) = file(source).isFile
 
-    suspend fun add(name: String, kind: GeoKind, url: String): GeoSource = withContext(Dispatchers.IO) {
+    suspend fun add(name: String, kind: GeoKind, url: String, progress: (Float?) -> Unit): GeoSource = withContext(Dispatchers.IO) {
         val address = URL(url.trim())
         require(address.protocol == "https" && address.userInfo == null &&
             address.host.lowercase() in setOf("github.com", "raw.githubusercontent.com")) {
@@ -52,16 +54,16 @@ internal class GeoDatabases(context: Context) {
         check(name.isNotBlank())
         val source = GeoSource(UUID.randomUUID().toString(), name.trim(), kind, address.toExternalForm())
         mutations.withLock {
-            download(source)
+            download(source, progress)
             writeCustom(sources().filterNot { it.builtIn } + source)
         }
         source
     }
 
-    suspend fun update(source: GeoSource) = withContext(Dispatchers.IO) {
+    suspend fun update(source: GeoSource, progress: (Float?) -> Unit = {}) = withContext(Dispatchers.IO) {
         mutations.withLock {
             check(sources().any { it.id == source.id })
-            download(source)
+            download(source, progress)
         }
     }
 
@@ -80,17 +82,20 @@ internal class GeoDatabases(context: Context) {
         check(preferences.edit().putString("custom", arr.toString()).commit())
     }
 
-    suspend fun installMissingDefaults() = withContext(Dispatchers.IO) {
+    suspend fun installMissingDefaults(progress: (Float?) -> Unit = {}) = withContext(Dispatchers.IO) {
+        val failures = mutableListOf<String>()
         for (source in defaults) {
             if (installed(source)) continue
             try {
-                mutations.withLock { if (!installed(source)) download(source) }
+                mutations.withLock { if (!installed(source)) download(source, progress) }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { /* Settings offers an explicit retry. */ }
+            catch (_: Exception) { failures += "${source.name} ${source.kind.label}" }
         }
+        check(failures.isEmpty()) { "Не удалось загрузить: ${failures.joinToString()}" }
     }
 
-    private fun download(source: GeoSource) {
+    private suspend fun download(source: GeoSource, progress: (Float?) -> Unit) {
+        progress(null)
         root.mkdirs()
         var target = URL(source.url)
         val connect = TunnelHttpConnection.route(MAX_BYTES)
@@ -114,23 +119,32 @@ internal class GeoDatabases(context: Context) {
                     } else {
                         check(status in 200..299) { "HTTP $status" }
                         check(connection.contentLengthLong <= MAX_BYTES) { "Геобаза слишком большая" }
+                        val expected = connection.contentLengthLong
+                        var lastProgress = 0L
                         val copied = temp.outputStream().use { output ->
                             connection.inputStream.use { input ->
                                 val buffer = ByteArray(16384)
                                 var total = 0L
                                 while (true) {
+                                    currentCoroutineContext().ensureActive()
                                     val count = input.read(buffer)
                                     if (count < 0) break
                                     total += count
                                     check(total <= MAX_BYTES) { "Геобаза слишком большая" }
                                     output.write(buffer, 0, count)
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (expected > 0 && now - lastProgress >= 100) {
+                                        lastProgress = now
+                                        progress((total.toFloat() / expected).coerceIn(0f, 1f))
+                                    }
                                 }
                                 total
                             }
                         }
-                        val expected = connection.contentLengthLong
+                        currentCoroutineContext().ensureActive()
                         check(expected < 0 || expected == copied) { "Геобаза загрузилась не полностью" }
                         check(temp.mapGeo { GeoDat.tags(it) }.isNotEmpty()) { "Файл не содержит геокатегорий" }
+                        currentCoroutineContext().ensureActive()
                         val output = atomic.startWrite()
                         try {
                             temp.inputStream().use { it.copyTo(output) }

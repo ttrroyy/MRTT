@@ -114,7 +114,7 @@ func authenticateProfileRequest(r *http.Request, action string) (string, string,
 	}
 	password, found := db.profileKeys[keyID]
 	entry := db.Passwords[password]
-	if !found || isPasswordExpired(entry) || entry.IsDeactivated {
+	if !found || accessExpiredLocked(entry) || accessDisabledLocked(entry) {
 		return "", "", false
 	}
 	mac := hmac.New(sha256.New, []byte(password))
@@ -138,7 +138,7 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	entry, exists := db.Passwords[password]
-	if !exists || isPasswordExpired(entry) || entry.IsDeactivated {
+	if !exists || accessExpiredLocked(entry) || accessDisabledLocked(entry) {
 		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
@@ -179,10 +179,10 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]interface{}{
 		"max_devices":      maxDevs,
-		"bound_devices":    boundDevices,
+		"bound_devices":    boundDevices + len(subscriptionSourceSlots(entry, password)),
 		"active_devices":   activeCount,
 		"is_current_bound": isCurrentBound,
-		"expires_at":       entry.ExpiresAt,
+		"expires_at":       effectiveExpiryLocked(entry),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -202,7 +202,7 @@ func handleAPIProfileUnbind(w http.ResponseWriter, r *http.Request) {
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	entry, exists := db.Passwords[password]
-	if !exists || isPasswordExpired(entry) || entry.IsDeactivated {
+	if !exists || accessExpiredLocked(entry) || accessDisabledLocked(entry) {
 		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
 		return
 	}

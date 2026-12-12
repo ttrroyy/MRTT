@@ -103,18 +103,19 @@ func setAdminCORSHeaders(w http.ResponseWriter, methods string) {
 }
 
 type adminPasswordView struct {
-	Password      string   `json:"password"`
-	Label         string   `json:"label"`
-	VkHash        string   `json:"vk_hash"`
-	Ports         string   `json:"ports"`
-	MaxDevices    int      `json:"max_devices"`
-	DeviceIDs     []string `json:"device_ids"`
-	ExpiresAt     int64    `json:"expires_at"`
-	IsDeactivated bool     `json:"is_deactivated"`
-	DownBytes     int64    `json:"down_bytes"`
-	UpBytes       int64    `json:"up_bytes"`
-	ActiveDevices int      `json:"active_devices"`
-	GroupID       string   `json:"group_id,omitempty"`
+	Password          string   `json:"password"`
+	Label             string   `json:"label"`
+	VkHash            string   `json:"vk_hash"`
+	Ports             string   `json:"ports"`
+	MaxDevices        int      `json:"max_devices"`
+	DeviceIDs         []string `json:"device_ids"`
+	ExpiresAt         int64    `json:"expires_at"`
+	IsDeactivated     bool     `json:"is_deactivated"`
+	DownBytes         int64    `json:"down_bytes"`
+	UpBytes           int64    `json:"up_bytes"`
+	ActiveDevices     int      `json:"active_devices"`
+	SubscriptionSlots []string `json:"subscription_slots,omitempty"`
+	GroupID           string   `json:"group_id,omitempty"`
 	// Старые версии приложения эти поля игнорируют.
 	DiagKey    string `json:"diag_key,omitempty"`
 	RawPort    int    `json:"raw_port,omitempty"`
@@ -127,6 +128,14 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 		deviceIDs = []string{entry.DeviceID}
 	}
 	maxDevs := entry.deviceLimit()
+	var slots []string
+	if entry.SubscriptionID != "" {
+		maxDevs = db.Subscriptions[entry.SubscriptionID].MaxDevices
+	} else {
+		for _, member := range subscriptionSourceSlots(entry, pass) {
+			slots = append(slots, db.Subscriptions[member.SubscriptionID].Name)
+		}
+	}
 
 	activeDevicesMu.Lock()
 	active := 0
@@ -138,21 +147,22 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 	activeDevicesMu.Unlock()
 
 	return adminPasswordView{
-		Password:      pass,
-		Label:         entry.Label,
-		VkHash:        entry.VkHash,
-		Ports:         entry.Ports,
-		MaxDevices:    maxDevs,
-		DeviceIDs:     deviceIDs,
-		ExpiresAt:     entry.ExpiresAt,
-		IsDeactivated: entry.IsDeactivated,
-		DownBytes:     entry.DownBytes,
-		UpBytes:       entry.UpBytes,
-		ActiveDevices: active,
-		GroupID:       entry.GroupID,
-		DiagKey:       serverDiag.Token(),
-		RawPort:       serverDiag.Port("raw"),
-		DirectPort:    serverDiag.Port("direct"),
+		Password:          pass,
+		Label:             entry.Label,
+		VkHash:            entry.VkHash,
+		Ports:             entry.Ports,
+		MaxDevices:        maxDevs,
+		DeviceIDs:         deviceIDs,
+		ExpiresAt:         effectiveExpiryLocked(entry),
+		SubscriptionSlots: slots,
+		IsDeactivated:     entry.IsDeactivated,
+		DownBytes:         entry.DownBytes,
+		UpBytes:           entry.UpBytes,
+		ActiveDevices:     active,
+		GroupID:           entry.GroupID,
+		DiagKey:           serverDiag.Token(),
+		RawPort:           serverDiag.Port("raw"),
+		DirectPort:        serverDiag.Port("direct"),
 	}
 }
 
@@ -206,8 +216,8 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	days := 30
 	if v := r.FormValue("days"); v != "" {
 		parsed, err := strconv.Atoi(v)
-		if err != nil || parsed < 1 || parsed > 365 {
-			writeAdminError(w, http.StatusBadRequest, "days must be between 1 and 365")
+		if err != nil || parsed < 0 || parsed > 365 {
+			writeAdminError(w, http.StatusBadRequest, "days must be between 0 and 365")
 			return
 		}
 		days = parsed
@@ -261,7 +271,7 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := &PasswordEntry{
 		Label:      label,
-		ExpiresAt:  time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix(),
+		ExpiresAt:  expiryAfterDays(days),
 		MaxDevices: maxDevices,
 		VkHash:     vkHash,
 		Ports:      ports,
@@ -334,12 +344,12 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Form.Has("days") {
 		parsed, err := strconv.Atoi(r.FormValue("days"))
-		if err != nil || parsed < 1 || parsed > 365 {
+		if err != nil || parsed < 0 || parsed > 365 {
 			dbMutex.Unlock()
-			writeAdminError(w, http.StatusBadRequest, "days must be between 1 and 365")
+			writeAdminError(w, http.StatusBadRequest, "days must be between 0 and 365")
 			return
 		}
-		updated.ExpiresAt = time.Now().Add(time.Duration(parsed) * 24 * time.Hour).Unix()
+		updated.ExpiresAt = expiryAfterDays(parsed)
 	}
 
 	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {

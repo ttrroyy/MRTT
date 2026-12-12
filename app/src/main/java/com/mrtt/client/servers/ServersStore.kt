@@ -54,6 +54,7 @@ data class ManagedServer(
     val dnsDomain: String = "",
     /** Ключ DNS-туннеля, его выдаёт установка. */
     val dnsKey: String = "",
+    val country: String = "",
 )
 
 /**
@@ -76,6 +77,7 @@ class ServersStore(context: Context) {
 
         private fun nameKey(id: String) = stringPreferencesKey("server_name_$id")
         private fun ipKey(id: String) = stringPreferencesKey("server_ip_$id")
+        private fun countryKey(id: String) = stringPreferencesKey("server_country_$id")
         private fun sshLoginKey(id: String) = stringPreferencesKey("server_ssh_login_$id")
         private fun sshPasswordEncKey(id: String) = stringPreferencesKey("server_ssh_password_enc_$id")
         private fun sshUseKeyKey(id: String) = booleanPreferencesKey("server_ssh_use_key_$id")
@@ -120,6 +122,7 @@ class ServersStore(context: Context) {
             id = id,
             name = prefs[nameKey(id)] ?: "",
             ip = prefs[ipKey(id)] ?: "",
+            country = prefs[countryKey(id)].orEmpty(),
             sshLogin = prefs[sshLoginKey(id)] ?: "",
             sshPassword = secureStore.decrypt(prefs[sshPasswordEncKey(id)]) ?: "",
             sshUseKey = prefs[sshUseKeyKey(id)] ?: false,
@@ -169,6 +172,7 @@ class ServersStore(context: Context) {
 
             prefs[nameKey(server.id)] = server.name
             prefs[ipKey(server.id)] = server.ip
+            prefs[countryKey(server.id)] = server.country
             prefs[sshLoginKey(server.id)] = server.sshLogin
             prefs[sshPasswordEncKey(server.id)] = secureStore.encrypt(server.sshPassword)
             prefs[sshUseKeyKey(server.id)] = server.sshUseKey
@@ -200,6 +204,7 @@ class ServersStore(context: Context) {
             prefs[idsKey()] = ids.joinToString(",")
             prefs.remove(nameKey(id))
             prefs.remove(ipKey(id))
+            prefs.remove(countryKey(id))
             prefs.remove(sshLoginKey(id))
             prefs.remove(sshPasswordEncKey(id))
             prefs.remove(sshUseKeyKey(id))

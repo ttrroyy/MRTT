@@ -41,6 +41,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -201,6 +202,9 @@ private fun ServerOverviewHost(
     val scope = rememberCoroutineScope()
     var showActions by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    var deleteError by remember { mutableStateOf("") }
+    val context = LocalContext.current
     var showRename by remember { mutableStateOf(false) }
     var showInstall by remember { mutableStateOf(false) }
     var showUninstall by remember { mutableStateOf(false) }
@@ -225,7 +229,7 @@ private fun ServerOverviewHost(
             showActions = showActions,
             onShowActions = { showActions = it },
             onRename = { showRename = true },
-            onDelete = { showDeleteConfirm = true },
+            onDelete = { deleteError = ""; showDeleteConfirm = true },
         )
         if (showInstall) ServerInstallDialog(server) { showInstall = false }
         if (showUninstall) ServerInstallDialog(server, uninstall = true) { showUninstall = false }
@@ -241,20 +245,37 @@ private fun ServerOverviewHost(
         }
         if (showDeleteConfirm) {
             MrttDialog(
-                onDismissRequest = { showDeleteConfirm = false },
-                title = { Text("Удалить сервер?") },
-                text = { Text("Из приложения будут удалены только данные подключения. Сервер и созданные на нём доступы останутся без изменений.") },
+                onDismissRequest = { if (!deleting) showDeleteConfirm = false },
+                title = { Text("Удалить VPS?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Каскады с этим VPS будут удалены, а его профили исчезнут из подписок. Связанные правила серверной маршрутизации переключатся на «Напрямую».")
+                        if (deleting) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (deleteError.isNotBlank()) Text(deleteError, color = MaterialTheme.colorScheme.error)
+                    }
+                },
                 confirmButton = {
                     Button(
+                        enabled = !deleting,
                         onClick = {
-                            scope.launch { serversStore.deleteServer(server.id) }
-                            showDeleteConfirm = false
-                            onBack()
+                            deleting = true
+                            deleteError = ""
+                            scope.launch {
+                                try {
+                                    removeServerCascades(context, server, servers.orEmpty())
+                                    removeServerSubscriptions(server, servers.orEmpty())
+                                    serversStore.deleteServer(server.id)
+                                    onBack()
+                                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (e: Exception) {
+                                    deleteError = e.message ?: "Не удалось проверить каскады на VPS"
+                                } finally { deleting = false }
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     ) { Text("Удалить") }
                 },
-                dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Отмена") } },
+                dismissButton = { TextButton(enabled = !deleting, onClick = { showDeleteConfirm = false }) { Text("Отмена") } },
             )
         }
     }
@@ -308,7 +329,10 @@ private fun ServerOverviewScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (server.name.isNotBlank() && server.name != server.ip) {
-                    Text(server.ip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ServerCountryFlag(server.country)
+                        Text(server.ip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             Box {
@@ -386,7 +410,7 @@ private fun ServerOverviewScreen(
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (section == 3) ServerCascadeSection(server, servers)
-            else if (section == 4) ServerRoutingSection(server)
+            else if (section == 4) ServerRoutingSection(server, servers)
             else if (section == 5) ServerProxySection(server)
             else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
@@ -626,13 +650,16 @@ private fun ServerCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    "${server.ip} · SSH ${server.sshPort} · UDP ${server.dtlsPort}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ServerCountryFlag(server.country)
+                    Text(
+                        "${server.ip} · SSH ${server.sshPort} · UDP ${server.dtlsPort}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

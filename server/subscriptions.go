@@ -5,19 +5,23 @@ import (
 	"encoding/hex"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
 
 type managedSubscription struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	Enabled    bool              `json:"enabled"`
-	Accounts   map[string]string `json:"accounts,omitempty"`
-	Provider   string            `json:"provider,omitempty"`
-	GroupID    string            `json:"group_id,omitempty"`
-	MaxDevices int               `json:"max_devices,omitempty"`
-	ExpiresAt  *int64            `json:"expires_at,omitempty"`
+	ID         string                 `json:"id"`
+	Name       string                 `json:"name"`
+	Enabled    bool                   `json:"enabled"`
+	Accounts   map[string]string      `json:"accounts,omitempty"`
+	Provider   string                 `json:"provider,omitempty"`
+	GroupID    string                 `json:"group_id,omitempty"`
+	MaxDevices int                    `json:"max_devices,omitempty"`
+	ExpiresAt  *int64                 `json:"expires_at,omitempty"`
+	Admission  *subscriptionAdmission `json:"admission,omitempty"`
+	Nodes      []string               `json:"nodes,omitempty"`
+	Admitted   []string               `json:"admitted_devices,omitempty"`
 }
 
 func subscriptionDeviceID(subscriptionID, wireDeviceID string) string {
@@ -27,6 +31,9 @@ func subscriptionDeviceID(subscriptionID, wireDeviceID string) string {
 
 func subscriptionDevices(database *Database, subscriptionID string) map[string]struct{} {
 	seen := make(map[string]struct{})
+	for _, device := range database.Subscriptions[subscriptionID].Admitted {
+		seen[device] = struct{}{}
+	}
 	for _, entry := range database.Passwords {
 		if entry == nil || entry.SubscriptionID != subscriptionID {
 			continue
@@ -43,6 +50,83 @@ func subscriptionDevices(database *Database, subscriptionID string) map[string]s
 		}
 	}
 	return seen
+}
+
+// subscriptionSourceSlots returns subscribers in allocation order. Legacy
+// members with no order get a stable position ahead of newly created members.
+func subscriptionSourceSlots(source *PasswordEntry, password string) []*PasswordEntry {
+	if source == nil || source.IsDeactivated || isPasswordExpired(source) {
+		return nil
+	}
+	var slots []*PasswordEntry
+	for _, entry := range db.Passwords {
+		if entry != nil && entry.SubscriptionSource == password && !subscriptionExpiredLocked(entry) {
+			slots = append(slots, entry)
+		}
+	}
+	slices.SortFunc(slots, func(a, b *PasswordEntry) int {
+		if a.SubscriptionAdded < b.SubscriptionAdded {
+			return -1
+		}
+		if a.SubscriptionAdded > b.SubscriptionAdded {
+			return 1
+		}
+		return strings.Compare(a.SubscriptionID, b.SubscriptionID)
+	})
+	if limit := source.deviceLimit(); limit > 0 {
+		return slots[:min(len(slots), max(0, limit-len(entryDeviceIDs(source))))]
+	}
+	return slots
+}
+
+func effectiveExpiryLocked(entry *PasswordEntry) int64 {
+	if entry.SubscriptionID == "" {
+		return entry.ExpiresAt
+	}
+	source := db.Passwords[entry.SubscriptionSource]
+	sub := db.Subscriptions[entry.SubscriptionID]
+	var expiry int64
+	if source != nil {
+		expiry = source.ExpiresAt
+	}
+	if sub.ExpiresAt != nil && *sub.ExpiresAt > 0 && (expiry == 0 || *sub.ExpiresAt < expiry) {
+		expiry = *sub.ExpiresAt
+	}
+	return expiry
+}
+
+func subscriptionExpiredLocked(entry *PasswordEntry) bool {
+	expires := effectiveExpiryLocked(entry)
+	return expires != 0 && time.Now().Unix() >= expires
+}
+
+func accessExpiredLocked(entry *PasswordEntry) bool {
+	return entry == nil || subscriptionExpiredLocked(entry)
+}
+
+func accessDisabledLocked(entry *PasswordEntry) bool {
+	if entry.IsDeactivated {
+		return true
+	}
+	if entry.SubscriptionID == "" {
+		return false
+	}
+	source := db.Passwords[entry.SubscriptionSource]
+	return !db.Subscriptions[entry.SubscriptionID].Enabled || source == nil || source.IsDeactivated
+}
+
+func accessAllowsDeviceLocked(password string, entry *PasswordEntry, deviceID, wireDeviceID string) bool {
+	if entry.SubscriptionID == "" {
+		if passwordEntryHasDevice(entry, deviceID) || entry.deviceLimit() < 0 {
+			return true
+		}
+		return len(entryDeviceIDs(entry))+len(subscriptionSourceSlots(entry, password)) < entry.deviceLimit()
+	}
+	source := db.Passwords[entry.SubscriptionSource]
+	if !slices.Contains(subscriptionSourceSlots(source, entry.SubscriptionSource), entry) {
+		return false
+	}
+	return subscriptionAllowsDeviceLocked(entry, deviceID, wireDeviceID)
 }
 
 func subscriptionAllowsDeviceLocked(entry *PasswordEntry, deviceID, wireDeviceID string) bool {
@@ -63,6 +147,7 @@ type managedSubscriptionMember struct {
 type managedSubscriptionView struct {
 	managedSubscription
 	Members []managedSubscriptionMember `json:"members"`
+	Devices []string                    `json:"devices"`
 }
 
 func countStandalonePasswordsLocked() int {
@@ -84,6 +169,10 @@ func subscriptionViewsLocked() []managedSubscriptionView {
 				view.Members = append(view.Members, managedSubscriptionMember{toAdminPasswordView(pass, entry), entry.SubscriptionSource})
 			}
 		}
+		view.Devices = slices.Sorted(maps.Keys(subscriptionDevices(db, sub.ID)))
+		if view.Devices == nil {
+			view.Devices = []string{}
+		}
 		views = append(views, view)
 	}
 	return views
@@ -92,10 +181,11 @@ func subscriptionViewsLocked() []managedSubscriptionView {
 func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		managedSubscription
-		Op          string   `json:"op"`
-		Sources     []string `json:"sources"`
-		DeviceLimit *int     `json:"max_devices"`
-		Days        *int     `json:"days"`
+		Op           string   `json:"op"`
+		Sources      []string `json:"sources"`
+		DeviceLimit  *int     `json:"max_devices"`
+		Days         *int     `json:"days"`
+		SharedExpiry *int64   `json:"shared_expiry"`
 	}
 	if !adminJSON(w, r, &in) {
 		return
@@ -128,7 +218,19 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 
 	switch in.Op {
 	case "save":
-		if !validName(in.Name) || len(in.Sources) == 0 || len(in.Sources) > maxGeneratedPasswords {
+		if !in.Admission.valid() {
+			writeAdminError(w, http.StatusBadRequest, "invalid subscription admission settings")
+			return
+		}
+		if in.Admission == nil {
+			in.Admission = current.Admission
+		}
+		in.Admitted = current.Admitted
+		if in.Nodes == nil {
+			in.Nodes = current.Nodes
+		}
+		if !validName(in.Name) || len(in.Sources) > maxGeneratedPasswords ||
+			len(in.Sources) == 0 && (in.Admission == nil || in.Admission.Endpoint != "") {
 			writeAdminError(w, http.StatusBadRequest, "invalid subscription name or members")
 			return
 		}
@@ -143,7 +245,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		in.Enabled = exists && current.Enabled
 		in.MaxDevices, in.ExpiresAt = current.MaxDevices, current.ExpiresAt
 		if in.DeviceLimit != nil {
-			if *in.DeviceLimit < -1 || *in.DeviceLimit > 10000 {
+			if *in.DeviceLimit < 0 || *in.DeviceLimit > 10000 {
 				writeAdminError(w, http.StatusBadRequest, "invalid subscription device limit")
 				return
 			}
@@ -154,11 +256,15 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 				writeAdminError(w, http.StatusBadRequest, "subscription days must be between 0 and 365")
 				return
 			}
-			var expires int64
-			if *in.Days > 0 {
-				expires = time.Now().Add(time.Duration(*in.Days) * 24 * time.Hour).Unix()
-			}
+			expires := expiryAfterDays(*in.Days)
 			in.ExpiresAt = &expires
+		}
+		if in.SharedExpiry != nil {
+			if *in.SharedExpiry < 0 || in.Admission == nil || in.Admission.Endpoint == "" {
+				writeAdminError(w, http.StatusBadRequest, "invalid shared subscription expiry")
+				return
+			}
+			in.ExpiresAt = in.SharedExpiry
 		}
 		next.Subscriptions[in.ID] = in.managedSubscription
 		seen := make(map[string]bool)
@@ -188,17 +294,14 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			updated := *entry
 			updated.SubscriptionID, updated.SubscriptionSource = in.ID, source
 			updated.IsDeactivated = !in.Enabled
-			if in.MaxDevices != 0 {
-				updated.MaxDevices = in.MaxDevices
-			}
-			if in.ExpiresAt != nil {
-				updated.ExpiresAt = *in.ExpiresAt
-			}
+			updated.MaxDevices, updated.ExpiresAt = -1, 0
+			updated.SubscriptionAdded = time.Now().UnixNano()
 			if in.GroupID != "" {
 				updated.GroupID, updated.AppRouting = in.GroupID, nil
 			}
 			updated.DeviceID, updated.DeviceIDs, updated.DownBytes, updated.UpBytes = "", nil, 0, 0
 			if previous := db.Passwords[pass]; previous != nil {
+				updated.SubscriptionAdded = previous.SubscriptionAdded
 				updated.DeviceID, updated.DeviceIDs = previous.DeviceID, previous.DeviceIDs
 				updated.DownBytes, updated.UpBytes = previous.DownBytes, previous.UpBytes
 			}
@@ -211,6 +314,29 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		current.Accounts, current.Provider = in.Accounts, in.Provider
+		next.Subscriptions[in.ID] = current
+		clear(existing)
+	case "admission":
+		if in.Admission == nil || !in.Admission.valid() || len(in.Admitted) > 25000 {
+			writeAdminError(w, http.StatusBadRequest, "invalid subscription admission settings")
+			return
+		}
+		current.Admission = in.Admission
+		current.Nodes = in.Nodes
+		if in.Admission.Endpoint == "" {
+			devices := subscriptionDevices(db, current.ID)
+			for _, id := range in.Admitted {
+				hash, err := hex.DecodeString(id)
+				if err != nil || len(hash) != 32 {
+					writeAdminError(w, http.StatusBadRequest, "invalid subscription device")
+					return
+				}
+				devices[id] = struct{}{}
+			}
+			current.Admitted = slices.Sorted(maps.Keys(devices))
+		} else {
+			current.Admitted = nil
+		}
 		next.Subscriptions[in.ID] = current
 		clear(existing)
 	case "enable":
@@ -244,11 +370,11 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 
 	added := make([]string, 0)
 	for pass, entry := range next.Passwords {
-		if entry == nil || entry.SubscriptionID != in.ID || entry.IsDeactivated || isPasswordExpired(entry) {
+		if entry == nil || entry.SubscriptionID != in.ID || entry.IsDeactivated {
 			continue
 		}
 		old := db.Passwords[pass]
-		if old != nil && !old.IsDeactivated && !isPasswordExpired(old) {
+		if old != nil && !old.IsDeactivated {
 			continue
 		}
 		if err := serverWrapKeys.AddPassword(pass); err != nil {
@@ -271,7 +397,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		if entry == nil || entry.SubscriptionID != in.ID {
 			continue
 		}
-		if updated := db.Passwords[pass]; updated == nil || updated.IsDeactivated || isPasswordExpired(updated) {
+		if updated := db.Passwords[pass]; updated == nil || updated.IsDeactivated {
 			disconnectCredentialConnections(pass)
 			serverWrapKeys.RemovePassword(pass)
 		}

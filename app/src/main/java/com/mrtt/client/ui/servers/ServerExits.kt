@@ -27,6 +27,8 @@ internal data class ExitState(
     val priority: String = "",
     /** Пароль конфига → его выход: "" как на сервере, "direct" этот сервер, иначе ID выхода. */
     val configs: Map<String, String> = emptyMap(),
+    val routingProfiles: List<NodeRoutingProfile> = emptyList(),
+    val routingConfigs: Map<String, String> = emptyMap(),
 )
 
 internal const val EXIT_DIRECT = "direct"
@@ -47,6 +49,7 @@ internal suspend fun loadExits(context: Context, server: ManagedServer, password
     val reply = JSONObject(exitsRequest(context, server, JSONObject().put("op", "get").put("passwords", JSONArray(passwords))))
     val exits = reply.optJSONArray("exits") ?: JSONArray()
     val configs = reply.optJSONArray("configs") ?: JSONArray()
+    val routingConfigs = reply.optJSONArray("routing_configs") ?: JSONArray()
     return ExitState(
         exits = List(exits.length()) { i ->
             exits.getJSONObject(i).let {
@@ -56,7 +59,37 @@ internal suspend fun loadExits(context: Context, server: ManagedServer, password
         defaultExit = reply.optString("default_exit"),
         priority = reply.optString("exit_priority"),
         configs = passwords.indices.associate { passwords[it] to configs.optString(it) },
+        routingProfiles = parseNodeRouting(reply.optJSONArray("routing_profiles")),
+        routingConfigs = passwords.indices.associate { passwords[it] to routingConfigs.optString(it) },
     )
+}
+
+internal suspend fun saveNodeRouting(context: Context, server: ManagedServer, profile: JSONObject) {
+    exitsRequest(context, server, JSONObject().put("op", "routing-save").put("routing", profile))
+}
+
+internal suspend fun deleteNodeRouting(context: Context, server: ManagedServer, id: String) {
+    exitsRequest(context, server, JSONObject().put("op", "routing-delete").put("routing_id", id))
+}
+
+internal suspend fun setNodeRouting(context: Context, server: ManagedServer, password: String, id: String) {
+    exitsRequest(context, server, JSONObject().put("op", "routing-config").put("password", password).put("routing_id", id))
+}
+
+internal suspend fun removeServerCascades(context: Context, deleted: ManagedServer, servers: List<ManagedServer>) {
+    fun host(server: ManagedServer) = PeerAddress.host(server.ip).removeSurrounding("[", "]")
+    val installed = servers.filter { it.adminApiToken.isNotBlank() }
+    val states = installed.associateWith { loadExits(context, it, emptyList()) }
+    for ((entry, state) in states) {
+        for (exit in state.exits) {
+            val target = when {
+                entry.id == deleted.id -> installed.firstOrNull { host(it).equals(exit.host, true) }
+                host(deleted).equals(exit.host, true) -> deleted
+                else -> null
+            }
+            if (target != null) removeExit(context, entry, target, exit)
+        }
+    }
 }
 
 internal suspend fun saveExitSettings(context: Context, server: ManagedServer, exits: List<ServerExit>, defaultExit: String, priority: String) {

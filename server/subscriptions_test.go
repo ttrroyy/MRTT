@@ -2,7 +2,9 @@ package main
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,7 +74,7 @@ func TestSubscriptionSharesDeviceLimitAndExpiryAcrossMembers(t *testing.T) {
 	})
 	dbFile = filepath.Join(t.TempDir(), "passwords.json")
 	db = &Database{
-		Passwords: map[string]*PasswordEntry{"source-a": {MaxDevices: 3}, "source-b": {MaxDevices: 3}},
+		Passwords: map[string]*PasswordEntry{"source-a": {MaxDevices: 1}, "source-b": {MaxDevices: 3}},
 		Devices:   make(map[string]*ClientDevice),
 	}
 	serverWrapKeys = newWrapKeyStore()
@@ -93,8 +95,8 @@ func TestSubscriptionSharesDeviceLimitAndExpiryAcrossMembers(t *testing.T) {
 	for pass, entry := range db.Passwords {
 		if entry.SubscriptionID == "sub" {
 			aliases = append(aliases, pass)
-			if entry.ExpiresAt != *expiry {
-				t.Fatal("member did not receive subscription expiry")
+			if entry.ExpiresAt != 0 || effectiveExpiryLocked(entry) != *expiry {
+				t.Fatal("subscription expiry was not enforced independently")
 			}
 		}
 	}
@@ -110,13 +112,74 @@ func TestSubscriptionSharesDeviceLimitAndExpiryAcrossMembers(t *testing.T) {
 	if _, _, denial := authorizeRawLocked("phone-a", aliases[1], true); denial != "" {
 		t.Fatalf("same device denied a second member: %s", denial)
 	}
+	if _, _, denial := authorizeRawLocked("phone-b", "source-a", true); denial != "DENIED:device_limit" {
+		t.Fatalf("the subscription did not reserve the only profile device slot: %q", denial)
+	}
+	if slots := toAdminPasswordView("source-a", db.Passwords["source-a"]).SubscriptionSlots; len(slots) != 1 || slots[0] != "Family" {
+		t.Fatalf("expected the subscription to be listed as a profile device: %v", slots)
+	}
+	adminCall(t, mux, path, map[string]any{
+		"id": "sub", "op": "save", "name": "Family", "provider": "max",
+		"sources": []string{"source-a", "source-b"}, "max_devices": 0, "days": 0,
+	})
 	for _, alias := range aliases {
-		db.Passwords[alias].ExpiresAt = time.Now().Unix() - 1
-		if _, _, denial := authorizeRawLocked("phone-a", alias, true); denial != "DENIED:expired" {
-			t.Fatalf("expired member was not denied: %q", denial)
+		if _, _, denial := authorizeRawLocked("phone-b", alias, true); denial != "" {
+			t.Fatalf("an unlimited subscription exhausted its profile's existing reservation: %q", denial)
 		}
 	}
-	if _, _, denial := authorizeRawLocked("phone-b", "source-a", true); denial != "" {
-		t.Fatalf("subscription limits affected its source config: %s", denial)
+	now := time.Now().Unix()
+	for _, alias := range aliases {
+		source := db.Passwords[db.Passwords[alias].SubscriptionSource]
+		source.ExpiresAt = now - 1
+		if _, _, denial := authorizeRawLocked("phone-a", alias, true); denial != "DENIED:expired" {
+			t.Fatalf("an unlimited subscription extended an expired source: %q", denial)
+		}
+		source.ExpiresAt = 0
+	}
+	db.Passwords["source-a"].DeviceID = "standalone-phone"
+	for _, alias := range aliases {
+		if db.Passwords[alias].SubscriptionSource != "source-a" {
+			continue
+		}
+		if _, _, denial := authorizeRawLocked("phone-a", alias, true); denial != "DENIED:device_limit" {
+			t.Fatalf("an already full profile accepted a subscription device: %q", denial)
+		}
+	}
+}
+
+func TestSharedSubscriptionAdmissionReservesOneDeviceAcrossNodes(t *testing.T) {
+	oldDB, oldFile := db, dbFile
+	t.Cleanup(func() { db, dbFile = oldDB, oldFile })
+	dbFile = filepath.Join(t.TempDir(), "passwords.json")
+	token := strings.Repeat("a", 64)
+	db = &Database{
+		Subscriptions: map[string]managedSubscription{
+			"shared": {ID: "shared", Enabled: true, MaxDevices: 1, Admission: &subscriptionAdmission{Token: token}},
+		},
+	}
+	admit := func(label string, secret string) int {
+		t.Helper()
+		digest := subscriptionDeviceID("shared", label)
+		request := httptest.NewRequest(http.MethodPost, "/admin/subscriptions/admit",
+			strings.NewReader(`{"id":"shared","device":"`+digest+`"}`))
+		request.Header.Set("Authorization", "Bearer "+secret)
+		reply := httptest.NewRecorder()
+		admitSubscriptionDevice(reply, request)
+		return reply.Code
+	}
+	if got := admit("phone", "wrong-token"); got != http.StatusForbidden {
+		t.Fatalf("wrong bearer: HTTP %d", got)
+	}
+	if got := admit("phone", token); got != http.StatusNoContent {
+		t.Fatalf("first node refused the device: HTTP %d", got)
+	}
+	if got := admit("phone", token); got != http.StatusNoContent {
+		t.Fatalf("another node refused the same device: HTTP %d", got)
+	}
+	if got := admit("other-phone", token); got != http.StatusConflict {
+		t.Fatalf("a second device bypassed the global limit: HTTP %d", got)
+	}
+	if len(subscriptionDevices(db, "shared")) != 1 {
+		t.Fatal("expected one persisted subscriber device")
 	}
 }

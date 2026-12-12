@@ -305,6 +305,7 @@ func (r *rawRouter) downlinkLoop() {
 			}
 			continue
 		}
+		nodeRoutes.observeDNS(pkt, true)
 		if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
 			log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, len(pkt))
 		}
@@ -417,9 +418,9 @@ func authorizeRawLocked(wireDeviceID, password string, getConfig bool) (string, 
 		switch {
 		case entry == nil:
 			return "", routing, "DENIED:wrong_password"
-		case isPasswordExpired(entry):
+		case accessExpiredLocked(entry):
 			return "", routing, "DENIED:expired"
-		case entry.IsDeactivated:
+		case accessDisabledLocked(entry):
 			return "", routing, "DENIED:deactivated"
 		}
 	}
@@ -443,7 +444,7 @@ func authorizeRawLocked(wireDeviceID, password string, getConfig bool) (string, 
 	var updatedEntry PasswordEntry
 	changedBinding := false
 	if !isMain {
-		if !entry.wouldBindDevice(deviceID) || !subscriptionAllowsDeviceLocked(entry, deviceID, wireDeviceID) {
+		if !accessAllowsDeviceLocked(password, entry, deviceID, wireDeviceID) {
 			return "", routing, "DENIED:device_limit"
 		}
 		if !getConfig && !passwordEntryHasDevice(entry, deviceID) {
@@ -452,6 +453,9 @@ func authorizeRawLocked(wireDeviceID, password string, getConfig bool) (string, 
 		updatedEntry = *entry
 		if getConfig && !passwordEntryHasDevice(entry, deviceID) {
 			updatedEntry.DeviceIDs = append([]string(nil), entry.DeviceIDs...)
+			if entry.SubscriptionID != "" {
+				updatedEntry.MaxDevices = -1
+			}
 			updatedEntry.canConnectAndBind(deviceID)
 			changedBinding = true
 		}
@@ -545,6 +549,12 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		return
 	}
 
+	if isGetConf {
+		if denial := remoteSubscriptionAdmission(ctx, password, deviceID); denial != "" {
+			clientConn.Write([]byte(denial))
+			return
+		}
+	}
 	dbMutex.Lock()
 	wireDeviceID := deviceID
 	assignedIP, routing, denial := authorizeRawLocked(wireDeviceID, password, isGetConf)

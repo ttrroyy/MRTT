@@ -380,13 +380,15 @@ private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
 
 sealed class DownloadState {
     object Idle : DownloadState()
-    data class Downloading(val progress: Float) : DownloadState()
-    data class Finished(val file: File) : DownloadState()
+    object Cancelling : DownloadState()
+    object Cancelled : DownloadState()
+    data class Downloading(val progress: Float?) : DownloadState()
+    data class Finished(val file: File?) : DownloadState()
     data class Error(val message: String) : DownloadState()
 }
 
 fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): Flow<DownloadState> = flow {
-    emit(DownloadState.Downloading(0f))
+    emit(DownloadState.Downloading(null))
     var conn: HttpURLConnection? = null
     var partial: File? = null
     try {
