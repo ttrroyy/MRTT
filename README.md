@@ -7,10 +7,10 @@
 **Туннель через TURN-серверы звонков VK и MAX**
 
 <p>
-<a href="https://www.android.com"><img src="docs/badges/android.svg?v=4" alt="Android"></a>
-<a href="https://kotlinlang.org"><img src="docs/badges/kotlin.svg?v=4" alt="Kotlin"></a>
-<a href="https://go.dev"><img src="docs/badges/go.svg?v=4" alt="Go"></a>
-<a href="https://t.me/raw_comm"><img src="docs/badges/telegram.svg?v=4" alt="Telegram"></a>
+<a href="https://www.android.com"><img src="docs/badges/android.svg" alt="Android"></a>
+<a href="https://kotlinlang.org"><img src="docs/badges/kotlin.svg" alt="Kotlin"></a>
+<a href="https://go.dev"><img src="docs/badges/go.svg" alt="Go"></a>
+<a href="https://t.me/raw_comm"><img src="docs/badges/telegram.svg" alt="Telegram"></a>
 </p>
 
 </div>
