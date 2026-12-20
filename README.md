@@ -9,7 +9,7 @@
 ![Android](https://img.shields.io/badge/Android-24292f?style=flat-square&logo=android&logoColor=3DDC84)
 ![Kotlin](https://img.shields.io/badge/Kotlin-24292f?style=flat-square&logo=kotlin&logoColor=7F52FF)
 ![Go](https://img.shields.io/badge/Go-24292f?style=flat-square&logo=go&logoColor=00ADD8)
-[![Telegram](https://img.shields.io/badge/Telegram-24292f?style=flat-square&logo=telegram&logoColor=26A5E4)](https://t.me/raw_comm)
+[![Telegram](https://img.shields.io/badge/Telegram-%40raw__comm-30363d?style=flat-square&logo=telegram&logoColor=26A5E4&labelColor=24292f)](https://t.me/raw_comm)
 
 </div>
 
