@@ -2,7 +2,7 @@
 
 <img src="docs/icon.svg" width="128" alt="MRTT">
 
-# MRTT
+# MRTT <sub><sub>(Multi-relay TURN Tunnel)</sub></sub>
 
 **Туннель через TURN-серверы звонков VK и MAX**
 
