@@ -6,6 +6,10 @@
 
 **Туннель через TURN-серверы звонков VK и MAX**
 
+![Android](https://img.shields.io/badge/Android-24292f?style=flat-square&logo=android&logoColor=3DDC84)
+![Kotlin](https://img.shields.io/badge/Kotlin-24292f?style=flat-square&logo=kotlin&logoColor=7F52FF)
+![Go](https://img.shields.io/badge/Go-24292f?style=flat-square&logo=go&logoColor=00ADD8)
+
 </div>
 
 Android-клиент и сервер для туннеля через звонки. Клиент поднимает VPN на устройстве и передаёт трафик через TURN-серверы звонков VK или MAX, а сервер на VPS принимает его и выпускает в интернет. Для провайдера соединение выглядит как обычный звонок.
