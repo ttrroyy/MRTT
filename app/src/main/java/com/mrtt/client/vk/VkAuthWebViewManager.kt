@@ -1316,8 +1316,8 @@ class VkAuthActivity : ComponentActivity() {
                                                 view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?
                                             ) {
                                                 super.onReceivedHttpError(view, request, errorResponse)
-                                                if (request?.isForMainFrame == true && request.url.host == "oauth.vk.ru" &&
-                                                    request.url.path == "/authorize") openReserveToken(view)
+                                                if (request?.isForMainFrame == true && VkAuthBridge.isRuAccessFailure(
+                                                        request.url.toString(), errorResponse?.statusCode ?: 0)) openReserveToken(view)
                                             }
 
                                         }

@@ -43,5 +43,11 @@ class VkAuthBridgeTest {
         assertFalse(VkAuthBridge.isEmptyRuCallback("https://oauth.vk.ru/blank.html#access_token=tok"))
         assertFalse(VkAuthBridge.isEmptyRuCallback("https://oauth.vk.ru/blank.html#error=access_denied"))
         assertFalse(VkAuthBridge.isEmptyRuCallback("https://oauth.vk.com/blank.html"))
+
+        assertTrue(VkAuthBridge.isRuAccessFailure("https://oauth.vk.ru/authorize?client_id=1", 401))
+        assertTrue(VkAuthBridge.isRuAccessFailure("https://id.vk.ru/auth?app_id=1", 405))
+        assertFalse(VkAuthBridge.isRuAccessFailure("https://id.vk.ru/auth?app_id=1", 404))
+        assertFalse(VkAuthBridge.isRuAccessFailure("https://oauth.vk.ru/blank.html", 405))
+        assertFalse(VkAuthBridge.isRuAccessFailure("https://id.vk.com/auth", 405))
     }
 }

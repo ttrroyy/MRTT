@@ -29,6 +29,13 @@ internal object VkAuthBridge {
         it.host.lowercase() in setOf("oauth.vk.ru", "oauth.vk.com") && it.path == "/blank.html"
     } == true
 
+    /** Ошибка .ru, после которой доступа не будет. blank.html не в счёт: доступ бывает в адресе и при 405. */
+    fun isRuAccessFailure(url: String?, status: Int): Boolean = !isTokenCallback(url) && isVkPage(url) &&
+        httpsUri(url)?.let {
+            it.host.lowercase().endsWith(".vk.ru") &&
+                (status == 405 || it.host.equals("oauth.vk.ru", ignoreCase = true) && it.path == "/authorize")
+        } == true
+
     /** Страница .ru открылась без доступа, и это не отказ пользователя: пора пробовать .com. */
     fun isEmptyRuCallback(url: String?): Boolean = isTokenCallback(url) &&
         httpsUri(url)?.host.equals("oauth.vk.ru", ignoreCase = true) &&
