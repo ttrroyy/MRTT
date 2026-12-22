@@ -18,7 +18,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -840,17 +842,8 @@ object VkAuthWebViewManager {
         else -> "https://vk.ru/login"
     }
 
-    fun oauthTokenStartUrl(): String {
-        val redirect = java.net.URLEncoder.encode("https://oauth.vk.com/blank.html", Charsets.UTF_8.name())
-        return "https://oauth.vk.com/authorize" +
-            "?client_id=6287487" +
-            "&display=mobile" +
-            "&redirect_uri=$redirect" +
-            "&response_type=token" +
-            "&scope=messages" +
-            "&state=wdtt" +
-            "&v=5.199"
-    }
+    fun oauthTokenStartUrl(reserve: Boolean = false): String =
+        VkCallHashGenerator.authorizeUrl(if (reserve) "oauth.vk.com" else "oauth.vk.ru")
 
     fun authUserAgent(context: Context, attempt: Int): String {
         if (attempt >= 2) {
@@ -1264,6 +1257,8 @@ class VkAuthActivity : ComponentActivity() {
                                             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                                 super.onPageStarted(view, url, favicon)
                                                 loginRetryInProgress = false
+                                                // Доступ уже в адресе, даже если сама страница ответит ошибкой.
+                                                checkTokenAndClose(url)
                                                 if (screenMode == VkAuthScreenMode.JOIN_CALL) {
                                                     resetAutoJoinForNewPage(view)
                                                     if (VkAuthBridge.isCallPage(url)) view?.evaluateJavascript(interceptorJSCode, null)
@@ -1275,7 +1270,10 @@ class VkAuthActivity : ComponentActivity() {
                                                 if (!VkAuthBridge.isVkPage(url)) return
                                                 if (screenMode == VkAuthScreenMode.TOKEN) {
                                                     if (awaitingLoginBeforeToken) checkLoginThenOpenToken(view, url)
-                                                    else checkTokenAndClose(url)
+                                                    else {
+                                                        checkTokenAndClose(url)
+                                                        if (VkAuthBridge.isEmptyRuCallback(url)) openReserveToken(view)
+                                                    }
                                                     injectLoginErrorWatcher(view)
                                                     return
                                                 }
@@ -1304,6 +1302,22 @@ class VkAuthActivity : ComponentActivity() {
                                                     return tokenHandled
                                                 }
                                                 return false
+                                            }
+
+                                            override fun onReceivedError(
+                                                view: WebView?, request: WebResourceRequest?, error: WebResourceError?
+                                            ) {
+                                                super.onReceivedError(view, request, error)
+                                                if (request?.isForMainFrame == true &&
+                                                    request.url.host?.endsWith(".vk.ru") == true) openReserveToken(view)
+                                            }
+
+                                            override fun onReceivedHttpError(
+                                                view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?
+                                            ) {
+                                                super.onReceivedHttpError(view, request, errorResponse)
+                                                if (request?.isForMainFrame == true && request.url.host == "oauth.vk.ru" &&
+                                                    request.url.path == "/authorize") openReserveToken(view)
                                             }
 
                                         }
@@ -1356,6 +1370,15 @@ class VkAuthActivity : ComponentActivity() {
     }
 
     private var tokenHandled = false
+    private var reserveTokenOpened = false
+
+    /** oauth.vk.ru не выдал доступ: один раз пробуем oauth.vk.com. */
+    private fun openReserveToken(view: WebView?) {
+        if (screenMode != VkAuthScreenMode.TOKEN || awaitingLoginBeforeToken || tokenHandled || reserveTokenOpened) return
+        reserveTokenOpened = true
+        VkAuthWebViewManager.logAuth("oauth.vk.ru не выдал доступ, пробуем oauth.vk.com", verbose = true)
+        view?.post { view.loadUrl(VkAuthWebViewManager.oauthTokenStartUrl(reserve = true), VkAuthWebViewManager.authLoadHeaders()) }
+    }
 
     private fun isOnVkLoginFlow(pageUrl: String?): Boolean {
         val url = pageUrl.orEmpty().lowercase()
@@ -1416,6 +1439,7 @@ class VkAuthActivity : ComponentActivity() {
         if (!awaitingLoginBeforeToken || screenMode != VkAuthScreenMode.TOKEN) return
         if (VkAuthWebViewManager.vkRemixSid().length < 8 || isOnVkLoginFlow(pageUrl)) return
         awaitingLoginBeforeToken = false
+        reserveTokenOpened = false
         VkAuthWebViewManager.logAuth("Вход VK OK, запрашиваем доступ", verbose = true)
         view?.loadUrl(VkAuthWebViewManager.oauthTokenStartUrl(), VkAuthWebViewManager.authLoadHeaders())
     }

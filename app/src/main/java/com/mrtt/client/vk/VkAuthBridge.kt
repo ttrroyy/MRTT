@@ -24,9 +24,15 @@ internal object VkAuthBridge {
         it.host.lowercase() in callHosts && (it.path == "/call" || it.path.startsWith("/call/"))
     } == true
 
+    // VK сам возвращает на blank.html того домена, где запросили доступ.
     fun isTokenCallback(url: String?): Boolean = httpsUri(url)?.let {
-        it.host.equals("oauth.vk.com", ignoreCase = true) && it.path == "/blank.html"
+        it.host.lowercase() in setOf("oauth.vk.ru", "oauth.vk.com") && it.path == "/blank.html"
     } == true
+
+    /** Страница .ru открылась без доступа, и это не отказ пользователя: пора пробовать .com. */
+    fun isEmptyRuCallback(url: String?): Boolean = isTokenCallback(url) &&
+        httpsUri(url)?.host.equals("oauth.vk.ru", ignoreCase = true) &&
+        !url.orEmpty().contains("access_token=") && !url.orEmpty().contains("access_denied")
 
     fun canReceive(source: String, currentUrl: String?, isMainFrame: Boolean): Boolean =
         isMainFrame && isVkPage(source) &&

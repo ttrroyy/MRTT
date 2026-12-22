@@ -22,7 +22,6 @@ class VkTokenRejected(message: String) : IllegalStateException(message)
 object VkCallHashGenerator {
     private const val VK_CLIENT_ID = "6287487"
     private const val API_VERSION = "5.199"
-    private const val REDIRECT_URI = "https://oauth.vk.com/blank.html"
     private const val CALLS_CACHE_MS = 6 * 60 * 60 * 1000L
 
     private val callsMutex = Mutex()
@@ -248,7 +247,16 @@ object VkCallHashGenerator {
     private data class HttpHop(val token: String? = null, val nextUrl: String? = null)
 
     private fun obtainAccessTokenViaHttp(context: Context): String? {
-        val cookieHeader = VkAuthWebViewManager.buildVkCookieHeader()
+        val ruCookies = android.webkit.CookieManager.getInstance().getCookie("https://oauth.vk.ru/").orEmpty()
+        val token = try {
+            obtainAccessTokenViaHttp(context, "oauth.vk.ru", ruCookies)
+        } catch (_: IOException) {
+            null // .ru недоступен: остаётся .com
+        }
+        return token ?: obtainAccessTokenViaHttp(context, "oauth.vk.com", VkAuthWebViewManager.buildVkCookieHeader())
+    }
+
+    private fun obtainAccessTokenViaHttp(context: Context, oauthHost: String, cookieHeader: String): String? {
         if (cookieHeader.isBlank()) return null
 
         val client = OkHttpClient.Builder()
@@ -257,13 +265,13 @@ object VkCallHashGenerator {
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
         val ua = WebSettings.getDefaultUserAgent(context)
-        var url = buildAuthorizeUrl().toHttpUrl()
+        var url = authorizeUrl(oauthHost).toHttpUrl()
 
         // Без non-local return из use/let/repeat — иначе ART VerifyError на части устройств.
         for (step in 0 until 12) {
             val request = Request.Builder()
                 .url(url)
-                .header("Cookie", cookieHeader.takeIf { url.host == "oauth.vk.com" }
+                .header("Cookie", cookieHeader.takeIf { url.host == oauthHost }
                     ?: android.webkit.CookieManager.getInstance().getCookie(url.toString()).orEmpty())
                 .header("User-Agent", ua)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
@@ -288,9 +296,9 @@ object VkCallHashGenerator {
             url.host in setOf("oauth.vk.com", "oauth.vk.ru", "login.vk.com", "login.vk.ru", "id.vk.com", "id.vk.ru",
                 "vk.com", "vk.ru", "m.vk.com", "m.vk.ru")
 
-    private fun extractRedirectToken(base: HttpUrl, target: String): String? {
+    internal fun extractRedirectToken(base: HttpUrl, target: String): String? {
         val url = base.resolve(target) ?: return null
-        if (!isVkAuthUrl(url) || url.host != "oauth.vk.com" || url.encodedPath != "/blank.html") return null
+        if (!isVkAuthUrl(url) || !VkAuthBridge.isTokenCallback(url.toString())) return null
         return extractAccessToken(url.toString())
     }
 
@@ -309,15 +317,15 @@ object VkCallHashGenerator {
         val fromHref = extractRedirectToken(response.request.url, href)
         if (fromHref != null) return HttpHop(token = fromHref)
 
-        val grantUrl = Regex("""(https://login\.vk\.com/\?act=grant_access[^"'\\s<]+)""")
+        val grantUrl = Regex("""(https://login\.vk\.(?:ru|com)/\?act=grant_access[^"'\\s<]+)""")
             .find(body)?.groupValues?.getOrNull(1)
             ?.replace("&amp;", "&")
         return HttpHop(nextUrl = grantUrl)
     }
 
-    private fun buildAuthorizeUrl(): String {
-        val redirect = URLEncoder.encode(REDIRECT_URI, Charsets.UTF_8.name())
-        return "https://oauth.vk.com/authorize" +
+    internal fun authorizeUrl(oauthHost: String): String {
+        val redirect = URLEncoder.encode("https://$oauthHost/blank.html", Charsets.UTF_8.name())
+        return "https://$oauthHost/authorize" +
             "?client_id=$VK_CLIENT_ID" +
             "&display=mobile" +
             "&redirect_uri=$redirect" +
