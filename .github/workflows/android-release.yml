@@ -55,6 +55,8 @@ jobs:
       - name: Test Go server, transport and MDTT
         run: |
           go test ./server
+          command -v nft >/dev/null || sudo apt-get install -y -q nftables
+          MRTT_NFT_TEST=1 go test ./server -run TestNodeRoutesLoadInKernel -count=1 -v
           (cd go_client && go test -ldflags=-checklinkname=0 ./...)
           (cd mdtt && go test ./...)
           bash -n app/src/main/assets/deploy.sh

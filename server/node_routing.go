@@ -89,6 +89,28 @@ func (s *exitSettings) resetRoutingExit(exit string) {
 	}
 }
 
+// ruleTable is the routing table of a rule's exit; 0 has no table of its own.
+func (s exitSettings) ruleTable(exit string) int {
+	if exit == nodeRoutingEntry {
+		return 254
+	}
+	return s.table(exit)
+}
+
+// domainMarks lists the marks that the profile's domain rules can set.
+func (s exitSettings) domainMarks(profile nodeRoutingProfile) []string {
+	var marks []string
+	for _, rule := range profile.Rules {
+		if table := s.ruleTable(rule.Exit); len(rule.Domains) != 0 && table != 0 && !slices.Contains(marks, routeMark(table)) {
+			marks = append(marks, routeMark(table))
+		}
+	}
+	return marks
+}
+
+// directMark is kept on a connection only: its packets take the ordinary exit.
+const directMark = "0x4fff0000"
+
 func routeMark(table int) string {
 	return fmt.Sprintf("0x%x", (0x5000+table)<<16)
 }
@@ -127,6 +149,10 @@ func nftNodeRoutingContext(ctx context.Context, body string) error {
 	}
 	return nil
 }
+
+// minRouteTTL: a resolver counting a cached TTL down may answer with a second
+// left, less than a client needs to open its connections.
+const minRouteTTL = 60
 
 type routingDNSQuery struct {
 	client, resolver netip.Addr
@@ -237,21 +263,15 @@ func buildNodeRoutes(settings exitSettings, sourceProfiles map[netip.Addr]string
 		fmt.Fprintf(&body, "add chain ip %s %s\n", nodeRoutingTable, chain)
 		fmt.Fprintf(&body, "add rule ip %s prerouting iifname %q ip saddr { %s } jump %s\n",
 			nodeRoutingTable, rawIfaceName, strings.Join(sources, ", "), chain)
+		sticky := false
 		for index, rule := range profile.Rules {
-			table := settings.table(rule.Exit)
-			if rule.Exit == nodeRoutingEntry {
-				table = 254
-			}
+			table := settings.ruleTable(rule.Exit)
 			action := "return"
 			if rule.Exit == nodeRoutingBlock {
 				action = "drop"
 			}
 			if table != 0 {
-				action = "meta mark set " + routeMark(table)
-				if table != 254 {
-					action += " ct mark set meta mark"
-				}
-				action += " return"
+				action = "meta mark set " + routeMark(table) + " ct mark set meta mark return"
 				if !slices.Contains(tables, table) {
 					tables = append(tables, table)
 				}
@@ -264,6 +284,20 @@ func buildNodeRoutes(settings exitSettings, sourceProfiles map[netip.Addr]string
 					nodeRoutingTable, chain, set, action)
 			}
 			if len(rule.Domains) != 0 {
+				if !sticky {
+					sticky = true
+					// A learned address expires, a connection does not: it keeps the
+					// exit it was opened through (its NAT belongs to that exit).
+					for _, mark := range settings.domainMarks(profile) {
+						fmt.Fprintf(&body, "add rule ip %s %s ct mark & 0xffff0000 == %s meta mark set ct mark return\n",
+							nodeRoutingTable, chain, mark)
+					}
+					fmt.Fprintf(&body, "add rule ip %s %s ct mark & 0xffff0000 == %s return\n",
+						nodeRoutingTable, chain, directMark)
+				}
+				if rule.Exit == exitDirect {
+					action = "ct mark set " + directMark + " return"
+				}
 				fmt.Fprintf(&body, "# Domains %x\n", sha256.Sum256([]byte(strings.Join(rule.Domains, "\x00"))))
 				set := routeSet(profile.ID, index)
 				fmt.Fprintf(&body, "add set ip %s %s { type ipv4_addr . ipv4_addr; flags timeout; size 16384; }\n",
@@ -565,7 +599,11 @@ func (r *nodeRoutingRuntime) dnsBatchLocked(client netip.Addr, host string, answ
 				continue
 			}
 			key := routingDNSAnswer{client, address, set}
-			if r.answers[key].After(now) {
+			ttl := min(max(answer.Header.TTL, minRouteTTL), 1800)
+			until, listed := r.answers[key]
+			// The client may use this reply for its whole TTL. An element that
+			// ends sooner is renewed, or connections would leave the rule's exit.
+			if !until.Before(now.Add(time.Duration(ttl) * time.Second)) {
 				continue
 			}
 			if len(r.answers) >= 16384 {
@@ -581,10 +619,17 @@ func (r *nodeRoutingRuntime) dnsBatchLocked(client netip.Addr, host string, answ
 			if _, dup := added[key]; dup {
 				continue
 			}
-			ttl := min(max(answer.Header.TTL, 1), 1800)
+			// Twice the TTL, so a client that asks again on time needs no nft run.
+			lifetime := 2 * ttl
+			if listed {
+				// Adding a listed element keeps its old timeout; deleting a missing
+				// one fails the batch, hence the first add.
+				fmt.Fprintf(&batch, "add element ip %[1]s %[2]s { %[3]s . %[4]s }\ndelete element ip %[1]s %[2]s { %[3]s . %[4]s }\n",
+					nodeRoutingTable, set, key.client, key.address)
+			}
 			fmt.Fprintf(&batch, "add element ip %s %s { %s . %s timeout %ds }\n",
-				nodeRoutingTable, set, key.client, key.address, ttl)
-			added[key] = now.Add(time.Duration(ttl) * time.Second)
+				nodeRoutingTable, set, key.client, key.address, lifetime)
+			added[key] = now.Add(time.Duration(lifetime) * time.Second)
 		}
 		break // The first matching domain rule has priority over the rules below it.
 	}

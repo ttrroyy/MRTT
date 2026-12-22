@@ -92,7 +92,7 @@ func TestNodeRoutingProfileTargetsAndOrderAfterRemovingExit(t *testing.T) {
 	owner := wrapKeyID("p")
 	source := netip.MustParseAddr("10.77.0.2")
 	script, _, _ := buildNodeRoutes(settings, map[netip.Addr]string{source: settings.RoutingConfigs[owner]})
-	direct := strings.Index(script, "meta mark set "+routeMark(254)+" return")
+	direct := strings.Index(script, "meta mark set "+routeMark(254)+" ct mark set meta mark return")
 	cascade := strings.Index(script, "meta mark set "+routeMark(2001)+" ct mark set meta mark return")
 	reply := strings.Contains(script, "iifname \"mrtxaaaaaaaa\" ct direction reply ct mark & 0xffff0000 == "+routeMark(2001)+" meta mark set ct mark")
 	if direct < 0 || cascade <= direct || !reply || settings.exitFor(owner, "") != exitDirect {
