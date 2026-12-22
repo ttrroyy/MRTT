@@ -360,6 +360,7 @@ func WorkerGroup(
 	var credsMu sync.RWMutex
 	var refreshMu sync.Mutex
 	var lastCredRefresh atomic.Int64
+	var lastRefreshFailure time.Time // под refreshMu
 	var lastQuotaRefresh atomic.Int64
 	var quotaStuck atomic.Int32 // потоки группы, у которых сейчас серия отказов по квоте
 
@@ -371,6 +372,11 @@ func WorkerGroup(
 		last := lastCredRefresh.Load()
 		if last > 0 && now-last < 15 {
 			return true
+		}
+		// Неудача тоже общая: иначе все потоки группы по очереди повторяли бы
+		// тот же запрос, а в режиме аккаунта это вход в аккаунт на каждый поток.
+		if !lastRefreshFailure.IsZero() && time.Since(lastRefreshFailure) < 15*time.Second {
+			return false
 		}
 
 		getStreamCache(credStreamID).invalidate(credStreamID)
@@ -386,6 +392,9 @@ func WorkerGroup(
 			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
 		}
 		if refreshErr != nil {
+			if ctx.Err() == nil {
+				lastRefreshFailure = time.Now()
+			}
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
 		}
@@ -394,6 +403,7 @@ func WorkerGroup(
 		creds = &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: credStreamID}
 		credsMu.Unlock()
 		lastCredRefresh.Store(time.Now().Unix())
+		lastRefreshFailure = time.Time{}
 		if reason != "TURN quota" {
 			log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
 		}
@@ -543,7 +553,7 @@ func WorkerGroup(
 
 					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
 						strings.Contains(errStrLower, "attribute not found")
-					isTurnQuota := strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486")
+					isTurnQuota := strings.Contains(errStrLower, "quota") || hasErrorCode(errStr, "486")
 					quotaRetry = isTurnQuota
 					turnCredRefreshNeeded := !isTurnQuota && (turnAllocAttrMissing ||
 						strings.Contains(errStrLower, "turn allocate auth") ||

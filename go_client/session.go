@@ -260,7 +260,7 @@ func RunSession(
 			handleAuthError(creds.CacheStreamID)
 		}
 		errStr := err.Error()
-		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
+		if strings.Contains(errStr, "Quota") || hasErrorCode(errStr, "486") {
 			return false, fmt.Errorf("TURN квота: %w", err)
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)

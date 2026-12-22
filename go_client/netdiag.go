@@ -745,7 +745,7 @@ func isQuotaErr(err error) bool {
 		return false
 	}
 	s := err.Error()
-	return strings.Contains(s, "Quota") || strings.Contains(s, "486")
+	return strings.Contains(s, "Quota") || hasErrorCode(s, "486")
 }
 
 func shortErr(err error) string {

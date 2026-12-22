@@ -178,12 +178,46 @@ func cloneStringSlice(in []string) []string {
 	return out
 }
 
+// hasErrorCode ищет код ошибки отдельным числом: локальный порт или адрес в
+// тексте сетевой ошибки («10.0.0.2:48612») не должен сойти за код 486.
+func hasErrorCode(text, code string) bool {
+	digit := func(i int) bool { return i >= 0 && i < len(text) && text[i] >= '0' && text[i] <= '9' }
+	for from := 0; ; {
+		at := strings.Index(text[from:], code)
+		if at < 0 {
+			return false
+		}
+		at += from
+		if !digit(at-1) && !digit(at+len(code)) {
+			return true
+		}
+		from = at + len(code)
+	}
+}
+
+// hasVKErrorCode ищет код рядом с error_code в обоих видах печати: «=9000» и
+// «:9000». Само число бывает и портом, и номером потока.
+func hasVKErrorCode(text, code string) bool {
+	for {
+		at := strings.Index(text, "error_code")
+		if at < 0 {
+			return false
+		}
+		text = text[at+len("error_code"):]
+		value := strings.TrimLeft(text, "=: ")
+		if rest, ok := strings.CutPrefix(value, code); ok && value != text &&
+			(rest == "" || rest[0] < '0' || rest[0] > '9') {
+			return true
+		}
+	}
+}
+
 func isAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
 	errStr := err.Error()
-	return strings.Contains(errStr, "401") ||
+	return hasErrorCode(errStr, "401") ||
 		strings.Contains(errStr, "Unauthorized") ||
 		strings.Contains(errStr, "authentication") ||
 		strings.Contains(errStr, "invalid credential") ||
@@ -378,7 +412,7 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 			return "", "", nil, err
 		}
 
-		if strings.Contains(err.Error(), "error_code:29") || strings.Contains(err.Error(), "error_code: 29") || strings.Contains(err.Error(), "Rate limit") {
+		if hasVKErrorCode(err.Error(), "29") || strings.Contains(err.Error(), "Rate limit") {
 			log.Printf("[STREAM %d] [VK Auth] Rate limit detected, trying next credentials...", streamID)
 		}
 

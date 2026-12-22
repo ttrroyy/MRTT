@@ -39,6 +39,9 @@ const (
 	dnsTCPTimeout   = 2500 * time.Millisecond
 	dnsDoHTimeout   = 4 * time.Second
 	dnsFailCooldown = 30 * time.Second
+	// Столько молчания хватает, чтобы пропускать сервер, даже если его доля
+	// общего срока короче собственного таймаута (при 4 серверах — 1,25 с).
+	dnsSilentEnough = time.Second
 )
 
 type dnsUpstream struct {
@@ -138,6 +141,7 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 		if deadline, ok := ctx.Deadline(); ok && position+1 < len(order) {
 			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(order)-position))
 		}
+		started := time.Now()
 		resp, err := c.exchangeFn(attemptCtx, c.upstreams[i], query)
 		attemptExpired := attemptCtx.Err() != nil
 		cancel()
@@ -149,7 +153,7 @@ func (c *dnsChain) resolve(ctx context.Context, query []byte) ([]byte, error) {
 		}
 		if err != nil {
 			lastErr = err
-			if !attemptExpired {
+			if !attemptExpired || time.Since(started) >= dnsSilentEnough {
 				c.markFailed(i, err)
 			}
 			continue

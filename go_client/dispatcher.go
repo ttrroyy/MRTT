@@ -164,6 +164,9 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 		ctx:              dctx,
 		cancel:           dcancel,
 		stats:            stats,
+		// Без точки отсчёта time.Since упирается в предел Duration, и время в
+		// dispatchPacket стоит на месте: бюджет UDP-потоков не восстанавливается.
+		started: time.Now(),
 	}
 
 	d.wg.Add(2)

@@ -84,10 +84,10 @@ func classifyHashCheckError(err error) (string, string) {
 	case strings.Contains(text, "call not found") ||
 		strings.Contains(text, "joinconversationbylink") ||
 		strings.Contains(text, "missing turn_server") ||
-		strings.Contains(text, "9000") ||
+		hasVKErrorCode(text, "9000") ||
 		strings.Contains(text, "callunavailable"):
 		return "dead", "Звонок не найден или закрыт"
-	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
+	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || hasVKErrorCode(text, "29"):
 		return "limited", "VK временно ограничил запросы"
 	case strings.Contains(text, "timeout") || strings.Contains(text, "deadline") || strings.Contains(text, "lookup") || strings.Contains(text, "network"):
 		return "network", "Сетевая ошибка"
@@ -101,7 +101,7 @@ func sanitizeHashCheckMessage(message string) string {
 	message = strings.ReplaceAll(message, "\r", " ")
 	message = strings.ReplaceAll(message, "|", "/")
 	if len(message) > 180 {
-		return message[:180]
+		return strings.ToValidUTF8(message[:180], "")
 	}
 	return message
 }
