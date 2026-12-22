@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,6 +189,100 @@ func TestMAXBindingUsesAssignedAccountAndRotatesEncryptedSession(t *testing.T) {
 	}
 	if _, err := store.load("other"); err == nil {
 		t.Fatal("encrypted record accepted under a different account ID")
+	}
+}
+
+// One sign-in serves the leases of all groups, and a client that disconnects in
+// the middle of it does not lose the session token MAX renewed.
+func TestMAXSignInIsReusedAndSurvivesClientDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openMAXAccountStore(dir, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.save("owner", maxAccount{
+		Transport: "app", Token: "first-token", DeviceID: "device", UserAgent: map[string]string{"deviceType": "ANDROID"},
+		ConversationID: "0e99a16f-d56b-403e-ad5e-a5387514bc58",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stale atomic.Bool
+	calls := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.Form.Get("method") == "auth.anonymLogin" {
+			if stale.Load() && strings.Contains(r.Form.Get("session_data"), "call-token-1") {
+				io.WriteString(w, `{"error_code":401,"error_msg":"expired"}`)
+				return
+			}
+			io.WriteString(w, `{"session_key":"key"}`)
+			return
+		}
+		io.WriteString(w, `{"turn_server":{"urls":["turn:relay.example.test:3478"],"username":"u","credential":"p"}}`)
+	}))
+	defer calls.Close()
+	provider := newAccountBindingProvider(store)
+	provider.calls = calls.URL
+
+	clientCtx, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	var logins atomic.Int32
+	provider.auth.dialApp = func(context.Context) (net.Conn, error) {
+		client, server := net.Pipe()
+		login := logins.Add(1)
+		go func() {
+			defer server.Close()
+			for {
+				var header [10]byte
+				if _, err := io.ReadFull(server, header[:]); err != nil {
+					return
+				}
+				io.CopyN(io.Discard, server, int64(binary.BigEndian.Uint32(header[6:])))
+				reply := map[string]any{}
+				switch binary.BigEndian.Uint16(header[4:6]) {
+				case 19:
+					if login == 1 {
+						disconnect() // the phone goes away while MAX renews the token
+						time.Sleep(20 * time.Millisecond)
+					}
+					reply["token"] = "renewed-token"
+				case 158:
+					reply["token"] = fmt.Sprintf("call-token-%d", login)
+				}
+				body, _ := msgpack.Marshal(reply)
+				header[1] = 1
+				binary.BigEndian.PutUint32(header[6:], uint32(len(body)))
+				if _, err := server.Write(append(header[:], body...)); err != nil {
+					return
+				}
+			}
+		}()
+		return client, nil
+	}
+	grant := bindingGrant{Provider: "max", Account: "owner", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	if _, err := provider.lease(clientCtx, grant); err != nil {
+		t.Fatal("the exchange must finish without its client:", err)
+	}
+	if account, err := store.load("owner"); err != nil || account.Token != "renewed-token" {
+		t.Fatalf("renewed token lost: %v", err)
+	}
+	for range 3 {
+		if _, err := provider.lease(context.Background(), grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := logins.Load(); n != 1 {
+		t.Fatalf("expected one MAX sign-in for all leases, got %d", n)
+	}
+	stale.Store(true)
+	if _, err := provider.lease(context.Background(), grant); err != nil || logins.Load() != 2 {
+		t.Fatalf("an expired call token must lead to a new sign-in: %v, logins %d", err, logins.Load())
 	}
 }
 

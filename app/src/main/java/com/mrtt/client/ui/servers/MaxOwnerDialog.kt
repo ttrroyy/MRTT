@@ -106,10 +106,15 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                     if (session.optBoolean("ready")) pageReady = true
                     val token = session.optString("token")
                     val device = session.optString("device")
-                    val group = maxGroupFromUrl(session.optString("url"))
+                    val chat = maxGroupFromUrl(session.optString("url"))
+                    // Группы MAX имеют отрицательный ID, личные чаты — положительный.
+                    // Раньше привязывался первый открытый чат: написал кому-то в этом
+                    // окне — и привязка указывала на личную переписку вместо группы.
+                    val group = chat?.takeIf { it.startsWith("-") }
                     if (token.length in 32..8192 && token.none(Char::isWhitespace)) {
                          status = if (existingId != null) "Откройте группу в MAX, чтобы обновить привязку."
                          else "Вход выполнен. Создайте группу в MAX или откройте существующую."
+                        if (chat != null && group == null) status = "Это личный чат. Для привязки откройте группу."
                         if (group != null && device.length in 4..128 && device.none(Char::isWhitespace)) {
                             busy = true
                             status = "Группа найдена — сохраняем привязку…"
@@ -129,6 +134,10 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                                 }
                                 currentOnSaved(account)
                                 saved = true
+                                // Страница — живой клиент MAX с той же сессией: оставленная
+                                // открытой, она спорила бы с привязкой за токен, а переписка
+                                // в ней шла бы уже в сессии туннеля.
+                                browser.loadUrl("about:blank")
                                 status = "Токен и группа привязаны. MAX готов к подключению."
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) {

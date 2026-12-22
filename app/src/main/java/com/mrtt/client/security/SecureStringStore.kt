@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -19,6 +20,7 @@ class SecureStringStore(context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val VERSION_PREFIX = "v1:"
+        private const val DECRYPT_ATTEMPTS = 3
     }
 
     private val keyStore: KeyStore by lazy {
@@ -41,18 +43,31 @@ class SecureStringStore(context: Context) {
         val parts = payload.split(":", limit = 2)
         if (parts.size != 2) return null
 
-        return runCatching {
-            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-            val encrypted = Base64.decode(parts[1], Base64.NO_WRAP)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(encrypted).toString(Charsets.UTF_8)
-        }.getOrNull()
+        // Хранилище ключей Android иногда отказывает на мгновение (занято, только
+        // что проснулось). Одна попытка выглядела как пропавшая привязка.
+        repeat(DECRYPT_ATTEMPTS) { attempt ->
+            runCatching {
+                val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+                val encrypted = Base64.decode(parts[1], Base64.NO_WRAP)
+                // Новый ключ здесь не создаём: он не расшифрует ничего, зато заменил
+                // бы прежний, и все сохранённые секреты пропали бы насовсем.
+                val key = checkNotNull(existingKey())
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.doFinal(encrypted).toString(Charsets.UTF_8)
+            }.onSuccess { return it }
+                // Данные зашифрованы другим ключом или испорчены: повтор не поможет.
+                .onFailure { if (it is AEADBadTagException || it is IllegalArgumentException) return null }
+            if (attempt < DECRYPT_ATTEMPTS - 1) Thread.sleep(40)
+        }
+        return null
     }
+
+    private fun existingKey(): SecretKey? = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
 
     private fun getOrCreateKey(): SecretKey {
         synchronized(appContext) {
-            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            val existing = existingKey()
             if (existing != null) return existing
 
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)

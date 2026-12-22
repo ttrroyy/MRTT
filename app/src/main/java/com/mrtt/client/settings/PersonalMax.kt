@@ -1,11 +1,14 @@
 package com.mrtt.client
 
 import android.content.Context
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
 import okio.ByteString
@@ -35,53 +38,74 @@ internal class PersonalMax(context: Context) {
         check(values.edit().putString("session", secrets.encrypt(account.toString())).commit()) { "Не удалось сохранить MAX" }
     }
 
-    suspend fun credentials(): VkTurnCreds = mutex.withLock {
-        withContext(Dispatchers.IO) {
+    /**
+     * Обмен идёт до конца и без того, кто его ждёт (отключение, смена профиля,
+     * новое подключение): MAX может продлить токен сессии ответом на вход, и
+     * прерванный в этот момент обмен оставлял привязку со старым токеном.
+     */
+    suspend fun credentials(): VkTurnCreds = exchanges.async {
+        mutex.withLock {
             val account = checkNotNull(load()) { "Привяжите свой аккаунт MAX" }
-            val authorization = authorize(account)
-            val device = account.getString("device_id")
-            val data = JSONObject().put("auth_token", authorization).put("client_type", "SDK_JS")
-                .put("client_version", "1.1").put("device_id", device).put("version", 3)
-            val key = retry { calls("auth.anonymLogin", "session_data" to data.toString()) }.getString("session_key")
-            var conversation = account.optString("conversation_id")
-            fun createCall(): String {
-                val id = UUID.randomUUID().toString()
-                val payload = JSONObject().put("chat_id", account.getString("group_id")).put("is_video", false)
-                // MAX часто отвечает на startConversation ошибкой (1114), но TURN по своему id выдаёт.
-                val started = runCatching {
-                    calls("vchat.startConversation", "session_key" to key, "conversationId" to id,
-                        "isVideo" to "false", "protocolVersion" to "5", "payload" to payload.toString())
-                }.getOrNull() ?: return id
-                return started.optString("id").takeIf { it.length == 36 }
-                    ?: started.optString("conversationId").takeIf { it.length == 36 } ?: id
-            }
-            if (conversation.isBlank()) conversation = createCall()
-            val response = try {
-                calls("vchat.getConversationParams", "session_key" to key, "conversationId" to conversation)
-            } catch (_: CallGone) {
-                conversation = createCall()
-                calls("vchat.getConversationParams", "session_key" to key, "conversationId" to conversation)
-            }
-            val candidates = buildList {
-                response.optJSONObject("turn_server")?.let(::add)
-                for (field in listOf("turn_servers", "iceServers")) {
-                    val array = response.optJSONArray(field) ?: continue
-                    for (i in 0 until array.length()) array.optJSONObject(i)?.let(::add)
+            // Каждая группа потоков раньше входила в MAX заново — до десяти входов
+            // подряд в одну сессию. Токен звонков общий, пока он действует.
+            val cached = callToken?.takeIf { it.matches(account) }
+            if (cached != null) {
+                try {
+                    return@withLock turn(account, cached.value)
+                } catch (_: Exception) {
+                    callToken = null // токен мог истечь: входим заново
                 }
             }
-            val result = checkNotNull(candidates.firstNotNullOfOrNull { turn ->
-                val user = turn.optString("username")
-                val password = turn.optString("credential").ifBlank { turn.optString("password") }
-                val urls = when (val value = turn.opt("urls")) {
-                    is JSONArray -> (0 until value.length()).map { value.optString(it) }
-                    is String -> listOf(value)
-                    else -> listOf(turn.optString("url"))
-                }.map(String::trim).filter { it.startsWith("turn:") || it.startsWith("turns:") }.take(8)
-                VkTurnCreds(user, password, urls).takeIf { user.isNotBlank() && password.isNotBlank() && urls.isNotEmpty() }
-            }) { "MAX не выдал TURN" }
-            if (account.optString("conversation_id") != conversation) save(account.put("conversation_id", conversation))
-            result
+            val authorization = authorize(account)
+            callToken = CallToken(account.getString("token"), account.getString("device_id"), authorization,
+                SystemClock.elapsedRealtime() + CALL_TOKEN_REUSE_MS)
+            turn(account, authorization)
         }
+    }.await()
+
+    private fun turn(account: JSONObject, authorization: String): VkTurnCreds {
+        val device = account.getString("device_id")
+        val data = JSONObject().put("auth_token", authorization).put("client_type", "SDK_JS")
+            .put("client_version", "1.1").put("device_id", device).put("version", 3)
+        val key = retry { calls("auth.anonymLogin", "session_data" to data.toString()) }.getString("session_key")
+        var conversation = account.optString("conversation_id")
+        fun createCall(): String {
+            val id = UUID.randomUUID().toString()
+            val payload = JSONObject().put("chat_id", account.getString("group_id")).put("is_video", false)
+            // MAX часто отвечает на startConversation ошибкой (1114), но TURN по своему id выдаёт.
+            val started = runCatching {
+                calls("vchat.startConversation", "session_key" to key, "conversationId" to id,
+                    "isVideo" to "false", "protocolVersion" to "5", "payload" to payload.toString())
+            }.getOrNull() ?: return id
+            return started.optString("id").takeIf { it.length == 36 }
+                ?: started.optString("conversationId").takeIf { it.length == 36 } ?: id
+        }
+        if (conversation.isBlank()) conversation = createCall()
+        val response = try {
+            calls("vchat.getConversationParams", "session_key" to key, "conversationId" to conversation)
+        } catch (_: CallGone) {
+            conversation = createCall()
+            calls("vchat.getConversationParams", "session_key" to key, "conversationId" to conversation)
+        }
+        val candidates = buildList {
+            response.optJSONObject("turn_server")?.let(::add)
+            for (field in listOf("turn_servers", "iceServers")) {
+                val array = response.optJSONArray(field) ?: continue
+                for (i in 0 until array.length()) array.optJSONObject(i)?.let(::add)
+            }
+        }
+        val result = checkNotNull(candidates.firstNotNullOfOrNull { turn ->
+            val user = turn.optString("username")
+            val password = turn.optString("credential").ifBlank { turn.optString("password") }
+            val urls = when (val value = turn.opt("urls")) {
+                is JSONArray -> (0 until value.length()).map { value.optString(it) }
+                is String -> listOf(value)
+                else -> listOf(turn.optString("url"))
+            }.map(String::trim).filter { it.startsWith("turn:") || it.startsWith("turns:") }.take(8)
+            VkTurnCreds(user, password, urls).takeIf { user.isNotBlank() && password.isNotBlank() && urls.isNotEmpty() }
+        }) { "MAX не выдал TURN" }
+        if (account.optString("conversation_id") != conversation) save(account.put("conversation_id", conversation))
+        return result
     }
 
     /**
@@ -106,6 +130,12 @@ internal class PersonalMax(context: Context) {
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     messages.close(IllegalStateException("MAX недоступен"))
                 }
+                // onClosed приходит только после ответного закрытия: без этого закрытая
+                // сервером MAX сессия выглядела как молчание до конца срока.
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    messages.close(IllegalStateException("MAX закрыл соединение"))
+                    webSocket.close(1000, null)
+                }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { messages.close() }
             })
         try {
@@ -122,8 +152,10 @@ internal class PersonalMax(context: Context) {
                     val answer = MaxFrames.decode(raw)
                     if (answer.cmd == 3) {
                         val name = answer.payload["error"]?.toString().orEmpty()
-                        check(name.isNotBlank() && !name.startsWith("login.")) { "MAX отклонил сессию. Привяжите аккаунт повторно." }
-                        error("MAX отказал: $name")
+                        // Привязку просим обновить только на отказ самой сессии (login.*),
+                        // как и сервер: безымянный отказ — временный.
+                        check(!name.startsWith("login.")) { "MAX отклонил сессию. Привяжите аккаунт повторно." }
+                        error("MAX отказал: ${name.ifBlank { "запрос $op" }}")
                     }
                     if (answer.cmd == 1) return answer.payload
                 }
@@ -171,7 +203,17 @@ internal class PersonalMax(context: Context) {
     }
 
     private class CallGone : Exception()
+
+    /** Токен звонков (158) и запись аккаунта, для которой он выдан. */
+    private class CallToken(val session: String, val device: String, val value: String, val until: Long) {
+        fun matches(account: JSONObject) = session == account.optString("token") &&
+            device == account.optString("device_id") && SystemClock.elapsedRealtime() < until
+    }
+
     companion object {
+        private const val CALL_TOKEN_REUSE_MS = 10 * 60_000L
+        private val exchanges = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        @Volatile private var callToken: CallToken? = null
         const val TURN_KEY = "personal-max"
         private const val DESKTOP_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"

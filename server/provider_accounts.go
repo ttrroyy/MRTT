@@ -202,6 +202,45 @@ type accountBindingProvider struct {
 	vkTokens  vkSessionTokens
 	vkCallsMu sync.Mutex
 	vkCalls   map[string]*vkSessionCalls
+	// Call tokens of MAX accounts, see maxCallToken.
+	maxTokensMu sync.Mutex
+	maxTokens   map[string]maxCallToken
+}
+
+// maxCallTokenReuse — how long one MAX call token serves the account's leases.
+const maxCallTokenReuse = 10 * time.Minute
+
+// maxCallToken is the last call token of an account. Every group of every client
+// used to sign in to MAX anew, up to ten times per connection: a burst of logins
+// into one session, each of which could break on the account's live traffic.
+type maxCallToken struct {
+	session, device string // the account record the token was issued to
+	value           string
+	until           time.Time
+}
+
+func (p *accountBindingProvider) cachedMAXToken(id string, account maxAccount) string {
+	p.maxTokensMu.Lock()
+	defer p.maxTokensMu.Unlock()
+	cached := p.maxTokens[id]
+	// The owner may have bound another session meanwhile (a separate process).
+	if cached.session != account.Token || cached.device != account.DeviceID || !time.Now().Before(cached.until) {
+		return ""
+	}
+	return cached.value
+}
+
+func (p *accountBindingProvider) keepMAXToken(id string, account maxAccount, value string) {
+	p.maxTokensMu.Lock()
+	defer p.maxTokensMu.Unlock()
+	if value == "" {
+		delete(p.maxTokens, id)
+		return
+	}
+	if p.maxTokens == nil {
+		p.maxTokens = make(map[string]maxCallToken)
+	}
+	p.maxTokens[id] = maxCallToken{account.Token, account.DeviceID, value, time.Now().Add(maxCallTokenReuse)}
 }
 
 type vkSessionCalls struct {
@@ -277,11 +316,36 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	// the cleared conversation before the provider confirms a new call.
 	persisted := account
 	persisted.VKCalls = slices.Clone(account.VKCalls)
+	repairPause := int64(300)
 	var fetch func(maxAccount) (bindingLease, error)
 	if grant.Provider == "vk" {
 		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
 	} else {
+		// MAX ends an empty call by itself: five minutes without a repair left
+		// the binding refusing every client after the second such end.
+		repairPause = 60
+		// MAX may renew the session token in its LOGIN reply. A client that gave
+		// up meanwhile (network change, timeout) must not cancel the exchange:
+		// the renewed token would be lost and the binding left with a stale one.
+		if err := ctx.Err(); err != nil {
+			return lease, err
+		}
+		deadline, _ := ctx.Deadline()
+		if floor := time.Now().Add(12 * time.Second); deadline.Before(floor) {
+			deadline = floor
+		}
+		detached, stop := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer stop()
+		ctx = detached
 		fetch = func(a maxAccount) (bindingLease, error) {
+			if token := p.cachedMAXToken(grant.Account, a); token != "" {
+				lease, err := p.callLease(ctx, grant, a, token)
+				if err == nil || errors.Is(err, errCallsGone) || ctx.Err() != nil {
+					return lease, err
+				}
+				// The token may have expired: sign in and take a new one.
+				p.keepMAXToken(grant.Account, a, "")
+			}
 			token, err := p.auth.callToken(ctx, a, func(rotated string) error {
 				account.Token, persisted.Token = rotated, rotated
 				return p.store.save(grant.Account, persisted)
@@ -290,13 +354,14 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 				return lease, fmt.Errorf("%w: %w", errMAXAuthorize, err)
 			}
 			a.Token = account.Token
+			p.keepMAXToken(grant.Account, a, token)
 			return p.callLease(ctx, grant, a, token)
 		}
 	}
 	call := account.callState(grant.callSlot)
 	lease, err = fetch(account)
 	if !errors.Is(err, errCallsGone) || call.ID == "" ||
-		(account.Transport != "vk" && account.GroupID == "") || time.Now().Unix()-call.LastRepair < 300 {
+		(account.Transport != "vk" && account.GroupID == "") || time.Now().Unix()-call.LastRepair < repairPause {
 		return lease, err
 	}
 	// Retain the old configuration until the provider confirms a new call.
