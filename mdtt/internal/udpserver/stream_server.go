@@ -21,6 +21,7 @@ import (
 type Stream_server struct {
 	mu        sync.RWMutex
 	txQueueMu sync.Mutex
+	txClosed  bool // guarded by txQueueMu; nobody reads the queue of a closed stream
 	cleanupMu sync.Once
 	rxQueueMu sync.Mutex
 
@@ -98,6 +99,11 @@ func (s *Stream_server) PushTXPacket(priority int, packetType uint8, sequenceNum
 	pkt.TTL = ttl
 
 	s.txQueueMu.Lock()
+	if s.txClosed {
+		s.txQueueMu.Unlock()
+		putTXPacketToPool(pkt)
+		return false
+	}
 
 	switch packetType {
 	case Enums.PACKET_STREAM_DATA:
@@ -283,6 +289,9 @@ func (s *Stream_server) cleanupResources() {
 	if upstream != nil {
 		_ = upstream.Close()
 	}
+	s.txQueueMu.Lock()
+	s.txClosed = true
+	s.txQueueMu.Unlock()
 	s.ClearTXQueue()
 }
 
