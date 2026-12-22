@@ -147,6 +147,7 @@ func newDoHBootstrapDialer() *net.Dialer {
 func newDoHHTTPClient() *http.Client {
 	bootstrap := newDoHBootstrapDialer()
 	transport := &http2.Transport{
+		IdleConnTimeout: 90 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {

@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,9 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
+	"github.com/bogdanfinn/fhttp/httptrace"
 	tlsclient "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	"github.com/google/uuid"
@@ -55,6 +58,10 @@ const (
 // teamsPost отправляет один POST и возвращает разобранный JSON и значение
 // заголовка Date (для поправки на часы устройства).
 type teamsPost func(ctx context.Context, url, contentType, body string, headers map[string]string) (map[string]interface{}, string, error)
+
+// errTeamsNotSent: запрос точно не ушёл — не было соединения с сервером (DNS,
+// TCP или TLS). Если соединение было, но ответа нет, гость мог быть создан.
+var errTeamsNotSent = errors.New("нет соединения с сервером")
 
 var (
 	teamsMu          sync.Mutex
@@ -92,7 +99,11 @@ func fetchTeamsCredentials(ctx context.Context, _ string, streamID int) (TurnCre
 		log.Printf("[STREAM %d] [VK Teams] Регистрирую гостя и создаю звонок (попытка %d/%d)...", streamID, attempt, teamsAttempts)
 		creds, err := mintTeamsCredentials(ctx, post, time.Now)
 		teamsLastFetch = time.Now()
-		teamsRecent = append(teamsRecent, teamsLastFetch)
+		// Обрывы связи (сон, смена сети) гостей не создают и лимит не тратят:
+		// иначе после них потоки ждали бы TURN до 10 минут.
+		if !errors.Is(err, errTeamsNotSent) {
+			teamsRecent = append(teamsRecent, teamsLastFetch)
+		}
 		if err == nil {
 			log.Printf("[STREAM %d] [VK Teams] Креды получены: TURN %s, живут ещё %v",
 				streamID, strings.Join(creds.ServerAddrs, ", "), time.Until(creds.ExpiresAt).Truncate(time.Minute))
@@ -145,17 +156,23 @@ func teamsWait(ctx context.Context, attempt int) error {
 	}
 }
 
-func newTeamsPost() (teamsPost, error) {
-	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
+func newTeamsPost() (teamsPost, error) { return newTeamsPostWith() }
+
+func newTeamsPostWith(extra ...tlsclient.HttpClientOption) (teamsPost, error) {
+	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), append([]tlsclient.HttpClientOption{
 		tlsclient.WithTimeoutSeconds(20),
 		tlsclient.WithClientProfile(profiles.Chrome_146),
 		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
-	)
+	}, extra...)...)
 	if err != nil {
 		return nil, fmt.Errorf("VK Teams: create tls client: %w", err)
 	}
 
 	return func(ctx context.Context, url, contentType, body string, headers map[string]string) (map[string]interface{}, string, error) {
+		var connected atomic.Bool
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		})
 		req, err := fhttp.NewRequestWithContext(ctx, "POST", url, strings.NewReader(body))
 		if err != nil {
 			return nil, "", err
@@ -171,6 +188,9 @@ func newTeamsPost() (teamsPost, error) {
 
 		resp, err := client.Do(req)
 		if err != nil {
+			if !connected.Load() {
+				err = fmt.Errorf("%w: %w", errTeamsNotSent, err)
+			}
 			return nil, "", err
 		}
 		defer resp.Body.Close()
@@ -196,6 +216,10 @@ func mintTeamsCredentials(ctx context.Context, post teamsPost, now func() time.T
 	call := func(step, url, contentType, body string, headers map[string]string) (map[string]interface{}, error) {
 		resp, date, err := post(ctx, url, contentType, body, headers)
 		if err != nil {
+			if step != "guest" && errors.Is(err, errTeamsNotSent) {
+				// Гость уже создан: попытка идёт в лимит.
+				return nil, fmt.Errorf("VK Teams %s: %v", step, err)
+			}
 			return nil, fmt.Errorf("VK Teams %s: %w", step, err)
 		}
 		serverDate = date
