@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cbeuw/connutil"
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/logging"
@@ -319,7 +318,7 @@ func RunSession(
 		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
 	} else {
 		// ─── Классический режим: DTLS поверх RTP-obfs (обратная совместимость) ───
-		pipeA, pipeB := connutil.AsyncPacketPipe()
+		pipeA, pipeB := dtlsPipe()
 		defer pipeA.Close()
 		defer pipeB.Close()
 
@@ -385,6 +384,9 @@ func RunSession(
 		// pipeA → relay (WRAP: add RTP header + encrypt)
 		go func() {
 			defer relayWg.Done()
+			// Nobody reads the queue after this; a full one would hold the
+			// DTLS close_notify forever.
+			defer pipeA.Close()
 			defer sessCancel()
 			b := make([]byte, readBufSize)
 			wire := make([]byte, readBufSize+obfsMaxOverhead)
@@ -862,7 +864,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		return time.Since(startPing).Milliseconds(), nil
 	}
 
-	pipeA, pipeB := connutil.AsyncPacketPipe()
+	pipeA, pipeB := dtlsPipe()
 	defer pipeA.Close()
 	defer pipeB.Close()
 
@@ -919,6 +921,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 	// pipeA → relay
 	go func() {
 		defer relayWg.Done()
+		defer pipeA.Close()
 		defer sessCancel()
 		b := make([]byte, readBufSize)
 		wire := make([]byte, readBufSize+obfsMaxOverhead)

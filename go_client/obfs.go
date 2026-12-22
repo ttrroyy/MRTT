@@ -33,12 +33,17 @@ import (
 var aeadCache sync.Map
 
 const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
 
+// Every packet of the time window fits: the slowest RTP clock step is 960.
+const replayWindowPackets = 8192
+
+// replayWindow rejects repeated packets. The RTP time says whether a packet is
+// too old, the sequence number is its bit in the ring.
 type replayWindow struct {
 	mu          sync.Mutex
-	seen        map[[12]byte]uint64
+	seen        [replayWindowPackets / 64]uint64
 	ssrc        uint32
+	highestSeq  uint64
 	highestTime uint64
 	initialized bool
 }
@@ -50,46 +55,40 @@ func (w *replayWindow) accept(wire []byte) bool {
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
 	seq := binary.BigEndian.Uint16(wire[2:4])
 	ts := binary.BigEndian.Uint32(wire[4:8])
-	var nonce [12]byte
-	copy(nonce[:], obfsBuildNonce(ssrc, seq, ts))
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.initialized {
 		w.ssrc = ssrc
 		w.highestTime = (uint64(1) << 32) | uint64(ts)
-		w.seen = make(map[[12]byte]uint64)
+		w.highestSeq = (uint64(1) << 32) | uint64(seq)
 		w.initialized = true
 	} else if w.ssrc != ssrc {
 		return false
 	}
-	if _, exists := w.seen[nonce]; exists {
-		return false
-	}
-	base := w.highestTime &^ uint64(0xffffffff)
-	extended := base | uint64(ts)
-	if extended+(1<<31) < w.highestTime {
-		extended += 1 << 32
-	} else if extended > w.highestTime+(1<<31) && extended >= 1<<32 {
-		extended -= 1 << 32
-	}
+	extended := w.highestTime + uint64(int64(int32(ts-uint32(w.highestTime))))
 	if extended+replayWindowSpan < w.highestTime {
 		return false
 	}
-	if extended > w.highestTime {
-		w.highestTime = extended
+	index := w.highestSeq + uint64(int64(int16(seq-uint16(w.highestSeq))))
+	if extended > w.highestTime+replayWindowSpan {
+		// Everything seen before is now too old by time, and after a long loss
+		// the 16-bit number no longer tells how far the sender has moved.
+		clear(w.seen[:])
+		w.highestSeq = index
 	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
-				delete(w.seen, value)
-			}
-		}
-		if len(w.seen) >= replayWindowMaxEntries {
-			return false
-		}
+	for w.highestSeq < index {
+		w.highestSeq++
+		w.seen[w.highestSeq%replayWindowPackets/64] &^= 1 << (w.highestSeq % 64)
 	}
-	w.seen[nonce] = extended
+	if index+replayWindowPackets <= w.highestSeq {
+		return false
+	}
+	word, bit := index%replayWindowPackets/64, uint64(1)<<(index%64)
+	if w.seen[word]&bit != 0 {
+		return false
+	}
+	w.seen[word] |= bit
+	w.highestTime = max(w.highestTime, extended)
 	return true
 }
 
