@@ -65,7 +65,8 @@ object RawTunEngine {
 
                 currentCoroutineContext().ensureActive()
                 val existingTun = vpn.currentTunFd()
-                val canReuseTun = reuseTunOnNextStart &&
+                val transportRestart = reuseTunOnNextStart
+                val canReuseTun = transportRestart &&
                     existingTun?.fileDescriptor?.valid() == true &&
                     activeIp == ip &&
                     activeDnsCsv == dnsCsv &&
@@ -100,10 +101,16 @@ object RawTunEngine {
                 } catch (e: Exception) {
                     diag("TunFdBridge.sendOnce() THREW: ${e.javaClass.simpleName}: ${e.message}", isError = true)
                     running = false
-                    activeIp = ""
-                    activeDnsCsv = ""
-                    activeMtu = 0
-                    vpn.closeTun()
+                    if (transportRestart) {
+                        // Мягкий перезапуск повторится: TUN остаётся, иначе до
+                        // следующей попытки трафик шёл бы мимо VPN.
+                        reuseTunOnNextStart = true
+                    } else {
+                        activeIp = ""
+                        activeDnsCsv = ""
+                        activeMtu = 0
+                        vpn.closeTun()
+                    }
                     throw e
                 }
             }

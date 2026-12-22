@@ -329,7 +329,9 @@ object AdminApiClient {
                 else builder.post(body.toString().toRequestBody("application/json".toMediaType()))
                 clientForHost(host, port).newCall(builder.build()).execute().use { resp ->
                     val text = resp.body?.string()
-                    if (resp.code == 404) return@withContext Result.Failure("Обновите MRTT на сервере: эта функция появилась в новой версии")
+                    // Свой 404 сервер объясняет сам («группа не найдена»); без JSON — неизвестный путь.
+                    if (resp.code == 404) return@withContext Result.Failure(
+                        errorMessage(text, "Обновите MRTT на сервере: эта функция появилась в новой версии"))
                     if (!resp.isSuccessful) return@withContext Result.Failure(errorMessage(text, "HTTP ${resp.code}"))
                     Result.Success(JSONObject(text ?: "{}"))
                 }

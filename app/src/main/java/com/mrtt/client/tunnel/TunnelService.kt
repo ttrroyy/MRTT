@@ -172,7 +172,9 @@ class TunnelService : Service() {
                     }, 0, startId)
                 }
             }
-            "STOP" -> stopTunnel()
+            // Нажатие «Отключить» действует и в первые секунды подключения: сервис
+            // остановится в любом случае, и туннель не должен остаться без него.
+            "STOP" -> stopTunnel(force = true)
             "DEPLOY_START", "UNINSTALL_START" -> {
                 // Удаление MRTT идёт отдельным SSH-сеансом вне очереди установки и
                 // прервать его нельзя: кнопка «Отменить» лишь писала в журнал об
@@ -315,7 +317,7 @@ class TunnelService : Service() {
         }
     }
 
-    private fun stopTunnel() {
+    private fun stopTunnel(force: Boolean = false) {
         networkRecoveryJob?.cancel()
         wakeRecoveryJob?.cancel()
         wifiStopJob?.cancel()
@@ -324,7 +326,7 @@ class TunnelService : Service() {
         // Уничтожаем текущий WebView (если капча решается) и чистим контекст
         CaptchaWebViewManager.onTunnelStop()
 
-        TunnelManager.stop()
+        TunnelManager.stop(force = force)
         releaseWakeLock()
         releaseWifiLock()
         stopForeground(STOP_FOREGROUND_REMOVE)

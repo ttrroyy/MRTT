@@ -1622,14 +1622,15 @@ fun ProfilesTab(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    val isFull = status.boundDevices >= status.maxDevices && !status.isCurrentBound
+                                                    val isFull = !status.unlimited && status.boundDevices >= status.maxDevices && !status.isCurrentBound
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
                                                         color = if (isFull) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
                                                         contentColor = if (isFull) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
                                                     ) {
                                                         Text(
-                                                            text = "Устройства: ${status.boundDevices} из ${status.maxDevices}",
+                                                            text = if (status.unlimited) "Устройства: ${status.boundDevices}, без лимита"
+                                                                else "Устройства: ${status.boundDevices} из ${status.maxDevices}",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                         )
@@ -2071,6 +2072,7 @@ private fun parseMultipleConfigs(rawText: String): ParsedSubscription? {
 
 data class ProfileDeviceStatus(
     val maxDevices: Int = 1,
+    val unlimited: Boolean = false,
     val boundDevices: Int = 0,
     val activeDevices: Int = 0,
     val isCurrentBound: Boolean = false,
@@ -2086,6 +2088,7 @@ private suspend fun fetchProfileStatus(
     val json = profileDeviceRequest(profile, "status", deviceId) ?: return@withContext null
     ProfileDeviceStatus(
         maxDevices = json.optInt("max_devices", 1),
+        unlimited = json.optBoolean("unlimited", false),
         boundDevices = json.optInt("bound_devices", 0),
         activeDevices = json.optInt("active_devices", 0),
         isCurrentBound = json.optBoolean("is_current_bound", false),

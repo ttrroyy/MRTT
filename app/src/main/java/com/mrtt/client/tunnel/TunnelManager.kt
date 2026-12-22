@@ -296,6 +296,23 @@ object TunnelManager {
         )
     }
 
+    /**
+     * Лимит 100 записей. Ошибки стоят в конце списка и при простом take(100)
+     * пропадали первыми — ровно те строки, ради которых журнал открывают.
+     */
+    internal fun limitLogEntries(sorted: List<LogEntry>): List<LogEntry> {
+        if (sorted.size <= 100) return sorted
+        var errorsLeft = minOf(40, sorted.count { it.isError })
+        var othersLeft = 100 - errorsLeft
+        return sorted.filter { if (it.isError) errorsLeft-- > 0 else othersLeft-- > 0 }
+    }
+
+    private val vkCallGoneCode = Regex("""error_code\s*[=:]\s*9000\b""")
+
+    /** Код 9000 только рядом с error_code: порты вида 9000 и 59000 есть в обычных сетевых ошибках. */
+    internal fun isVkCallGone(line: String): Boolean =
+        vkCallGoneCode.containsMatchIn(line) || line.contains("Call not found", true)
+
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
         if (isError) {
             val list = logs.value
@@ -320,8 +337,7 @@ object TunnelManager {
             // Приоритеты: Основной=1, Капча=5, Готов=10, Статы=100, Ошибки=200
             val sorted = current.sortedWith(compareBy({ it.priority }, { if (it.isError) 1 else 0 }, { it.key }))
 
-            // Лимит 100 записей
-            if (sorted.size > 100) sorted.take(100) else sorted
+            limitLogEntries(sorted)
         }
     }
 
@@ -763,6 +779,8 @@ object TunnelManager {
                     processStartedAtMs = System.currentTimeMillis()
                     wrapAuthTimeoutCount = 0
                     lastActiveAtMs = 0L
+                    // Новый go_client считает трафик с нуля.
+                    if (isSwitching) flushSessionTraffic()
                     lastStatsReceivedAtMs = System.currentTimeMillis()
                     if (!isSwitching) {
                         transportRestartInProgress = false
@@ -842,6 +860,11 @@ object TunnelManager {
     /** Вызывается из RawTunVpnService.onRevoke() — система сама отозвала VPN-разрешение. */
     fun onRawTunRevoked() {
         RawTunEngine.onVpnRevoked()
+        // Без разрешения VPN перезапуски бесполезны, а go_client держал бы звонок
+        // и показывал «Подключено» без туннеля.
+        if (currentParams?.isRawTunMode != true) return
+        updateLog("vpn_revoked", "[СТОП] VPN отключён системой или другим VPN-приложением.", -1, true)
+        stop(force = true)
     }
 
     private fun handleReconnectFailed(reason: String) {
@@ -1112,12 +1135,13 @@ object TunnelManager {
                             lineTrim.contains("connection refused", true) || lineTrim.contains("timeout", true) -> {
                                 // Огромный лимит, потому что каждый воркер кидает эту ошибку при смене сети
                                 refusedCount++
-                                if (refusedCount >= 400) {
+                                // После рабочей сессии сеть восстановит watchdog: выключать VPN нельзя.
+                                if (refusedCount >= 400 && !sessionEverActive) {
                                     handleCriticalError("Критическое отсутствие сети (400+ таймаутов). Отключение.")
                                     return@forEachLine
                                 }
                             }
-                            !teamsActive && (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
+                            !teamsActive && binding == null && isVkCallGone(lineTrim) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -1636,6 +1660,8 @@ object TunnelManager {
                     if (zeroWorkersSince == 0L) {
                         zeroWorkersSince = System.currentTimeMillis()
                     } else if (
+                        // Пароль уже подходил в этой сессии: сейчас дело в сети.
+                        !sessionEverActive &&
                         wrapAuthTimeoutCount >= 3 &&
                         processStartedAtMs > 0L &&
                         System.currentTimeMillis() - processStartedAtMs > 30_000 &&
@@ -1655,7 +1681,7 @@ object TunnelManager {
                     } else if (System.currentTimeMillis() - zeroWorkersSince > 90_000 && !ManlCaptchaWebViewManager.isCaptchaPending) {
                         updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
                         forceRegenerateUA = true
-                        reconnectAll("зомби-процесс")
+                        reconnectAll("зомби-процесс", preserveVpn = sessionEverActive)
                         return@launch
                     }
                 } else {
@@ -1677,7 +1703,7 @@ object TunnelManager {
                             50,
                             true
                         )
-                        reconnectAll("зависшее соединение")
+                        reconnectAll("зависшее соединение", preserveVpn = sessionEverActive)
                         return@launch
                     }
                 }
@@ -1894,6 +1920,12 @@ object TunnelManager {
     }
 
     private fun saveRemainingTraffic() {
+        flushSessionTraffic()
+        activeProfileId = ""
+    }
+
+    /** Дописывает в профиль несохранённый остаток и начинает счёт заново. */
+    private fun flushSessionTraffic() {
         val id = activeProfileId
         val total = lastSessionTrafficMb
         val saved = lastSavedTrafficMb
@@ -1907,7 +1939,6 @@ object TunnelManager {
                 } catch (_: Exception) {}
             }
         }
-        activeProfileId = ""
         lastSavedTrafficMb = 0.0
         lastSessionTrafficMb = 0.0
     }

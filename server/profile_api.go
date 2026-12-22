@@ -179,6 +179,7 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]interface{}{
 		"max_devices":      maxDevs,
+		"unlimited":        entry.deviceLimit() < 0,
 		"bound_devices":    boundDevices + len(subscriptionSourceSlots(entry, password)),
 		"active_devices":   activeCount,
 		"is_current_bound": isCurrentBound,
