@@ -30,7 +30,7 @@ func setupRawNAT(rawIface string) error {
 	case commandExists("iptables"):
 		for i := 0; i < 5; i++ {
 			for _, comment := range []string{"MRTT_RAW_MANAGED", "WDTT_RAW_MANAGED"} {
-				exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", comment, "-j", "MASQUERADE").Run()
+				exec.Command("iptables", "-w", "-t", "nat", "-D", "POSTROUTING", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", comment, "-j", "MASQUERADE").Run()
 			}
 		}
 		if out, err := runCmd("iptables", "-w", "-t", "nat", "-I", "POSTROUTING", "1", "-s", rawServerCIDR, "-o", extIface, "-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "MASQUERADE"); err != nil {
@@ -60,12 +60,12 @@ func setupRawMSSClamping() {
 	if commandExists("iptables") {
 		for _, dir := range []string{"-s", "-d"} {
 			for _, comment := range []string{"MRTT_RAW_MANAGED", "WDTT_RAW_MANAGED"} {
-				exec.Command("iptables", "-t", "mangle", "-D", "FORWARD", dir, rawServerCIDR,
+				exec.Command("iptables", "-w", "-t", "mangle", "-D", "FORWARD", dir, rawServerCIDR,
 					"-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN",
 					"-m", "comment", "--comment", comment,
 					"-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
 			}
-			exec.Command("iptables", "-t", "mangle", "-I", "FORWARD", dir, rawServerCIDR,
+			exec.Command("iptables", "-w", "-t", "mangle", "-I", "FORWARD", dir, rawServerCIDR,
 				"-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN",
 				"-m", "comment", "--comment", "MRTT_RAW_MANAGED",
 				"-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
@@ -93,8 +93,8 @@ func setupForwardRules(iface string) error {
 	if commandExists("iptables") {
 		for i := 0; i < 5; i++ {
 			for _, comment := range []string{"MRTT_MANAGED", "WDTT_MANAGED"} {
-				exec.Command("iptables", "-D", "FORWARD", "-i", iface, "-m", "comment", "--comment", comment, "-j", "ACCEPT").Run()
-				exec.Command("iptables", "-D", "FORWARD", "-o", iface, "-m", "comment", "--comment", comment, "-j", "ACCEPT").Run()
+				exec.Command("iptables", "-w", "-D", "FORWARD", "-i", iface, "-m", "comment", "--comment", comment, "-j", "ACCEPT").Run()
+				exec.Command("iptables", "-w", "-D", "FORWARD", "-o", iface, "-m", "comment", "--comment", comment, "-j", "ACCEPT").Run()
 			}
 		}
 		for _, direction := range []string{"-i", "-o"} {

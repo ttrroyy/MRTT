@@ -257,8 +257,8 @@ fw_add_input_udp() {
     local port="$1"
     case "$FW_BACKEND" in
         iptables)
-            iptables -C INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables -w -C INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w -I INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             ;;
         nft)
             ensure_nft_mrtt
@@ -272,8 +272,8 @@ fw_add_input_tcp() {
     local port="$1"
     case "$FW_BACKEND" in
         iptables)
-            iptables -C INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables -w -C INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w -I INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             ;;
         nft)
             ensure_nft_mrtt
@@ -295,10 +295,10 @@ fw_add_forward() {
     local tunnel_iface="$1"
     case "$FW_BACKEND" in
         iptables)
-            iptables -C FORWARD -i "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD -i "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
-            iptables -C FORWARD -o "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD -o "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables -w -C FORWARD -i "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w -I FORWARD -i "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables -w -C FORWARD -o "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w -I FORWARD -o "$tunnel_iface" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             ;;
         nft)
             ensure_nft_mrtt
@@ -313,8 +313,8 @@ fw_add_masquerade() {
     local iface="$1" subnet="$2"
     case "$FW_BACKEND" in
         iptables)
-            iptables -t nat -C POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || \
-                iptables -t nat -A POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || true
+            iptables -w -t nat -C POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || \
+                iptables -w -t nat -A POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || true
             ;;
         nft)
             nft add table ip mrtt 2>/dev/null || true
@@ -330,10 +330,10 @@ fw_add_mss_clamping() {
     case "$FW_BACKEND" in
         iptables)
             # Только для подсети MRTT
-            iptables -t mangle -C FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-                iptables -t mangle -I FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-            iptables -t mangle -C FORWARD -d "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-                iptables -t mangle -I FORWARD -d "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+            iptables -w -t mangle -C FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+                iptables -w -t mangle -I FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+            iptables -w -t mangle -C FORWARD -d "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+                iptables -w -t mangle -I FORWARD -d "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
             ;;
         nft)
             nft add table inet mrtt_mangle 2>/dev/null || true
@@ -583,7 +583,12 @@ save_upgrade_firewall() {
     fi
     if command -v iptables >/dev/null 2>&1; then
         for table in filter nat mangle; do
-            rules=$(iptables -w -t "$table" -S) || return 1
+            if ! rules=$(iptables -w -t "$table" -S 2>&1); then
+                # Таблицы нет в ядре (LXC/OpenVZ) — сохранять в ней нечего.
+                grep -qiE "table does not exist|can't initialize iptables table" <<<"$rules" && continue
+                echo "$rules" >&2
+                return 1
+            fi
             printf '*%s\n' "$table"
             awk -v tags="$markers" '$1 == "-A" {
                 chain=$2; index_in_chain[chain]++
@@ -594,7 +599,8 @@ save_upgrade_firewall() {
         done >"$upgrade_backup/iptables.restore"
     fi
     if command -v nft >/dev/null 2>&1; then
-        rules=$(nft list tables) || return 1
+        # Без nf_tables в ядре список не читается — таблиц MRTT там тогда нет.
+        rules=$(nft list tables 2>/dev/null) || rules=""
         while read -r family name; do
             if grep -Fxq "table $family $name" <<<"$rules"; then
                 nft list table "$family" "$name" || return 1
@@ -978,7 +984,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/etc/mdtt
-ExecStartPre=-/usr/bin/env bash -c "for proto in udp tcp; do iptables -C INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT; done"
+ExecStartPre=-/usr/bin/env bash -c "for proto in udp tcp; do iptables -w -C INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p \$\$proto --dport 53 -m comment --comment ${IPT_COMMENT} -j ACCEPT; done"
 ExecStart=/usr/local/bin/mdtt-server -config /etc/mdtt/server_config.toml -nowait
 Restart=always
 RestartSec=5
@@ -1016,7 +1022,7 @@ setup_mrtt_service() {
     local raw_fw_rule=""
     if [ -n "$RAW_PORT" ]; then
         raw_exec_arg="-listen-raw 0.0.0.0:${RAW_PORT}"
-        raw_fw_rule="iptables -C INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; "
+        raw_fw_rule="iptables -w -C INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; "
     fi
 
     local binding_exec_arg=""
@@ -1051,7 +1057,7 @@ Wants=network-online.target${unit_deps}
 
 [Service]
 Type=simple${docker_lines}
-ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
+ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -w -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -w -C INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p tcp --dport ${ADMIN_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -w -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -w -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; ${raw_fw_rule}fi"
 ExecStart=${exec_start}
 Restart=always
 RestartSec=5
@@ -1122,6 +1128,35 @@ start_mrtt() {
 }
 
 # ─── Команда: uninstall ──────────────────────────────────────────────────────
+# Сеть выходов и маршрутов по узлам: сервис её не снимает, чтобы при его
+# перезапуске трафик не ушёл мимо выхода. Удаляем только помеченное MRTT.
+remove_exit_network() {
+    local pref id table file failed=0
+    for pref in 10596 10597 10598 10599; do
+        ip -4 rule flush protocol 242 pref "$pref" 2>/dev/null || true
+    done
+    ip -4 rule flush protocol 241 pref 10602 2>/dev/null || true
+    ip -4 route flush table 19794 proto 241 2>/dev/null || true
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table ip mrtt_node_routes 2>/dev/null || true
+    fi
+    for file in /etc/mrtt-exit/*/table; do
+        [ -r "$file" ] || continue
+        id=$(basename "$(dirname "$file")")
+        table=$(cat "$file")
+        [[ $id =~ ^[a-f0-9]{8}$ ]] || continue
+        if [[ $table =~ ^2[0-9]{3}$ ]]; then
+            ip -4 route del blackhole default metric 32767 table "$table" 2>/dev/null || true
+        fi
+        delete_marked_rules_everywhere "MRTT_EXIT_$id" || failed=1
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -w -t nat -F "MRTTX$id" 2>/dev/null || true
+            iptables -w -t nat -X "MRTTX$id" 2>/dev/null || true
+        fi
+    done
+    return "$failed"
+}
+
 do_uninstall() {
     local cleanup_failed=0
     log_step "Удаление MRTT..."
@@ -1159,6 +1194,7 @@ do_uninstall() {
         ip -4 rule del pref 10560 iif "$ingress" table 56010 2>/dev/null || true
     done
     ip -4 route del blackhole default metric 32767 table 56010 2>/dev/null || true
+    remove_exit_network || cleanup_failed=1
     rm -rf /etc/mrtt-exit /etc/mrtt-cascade
     # Drop-in каскада (ExecStartPre=/etc/mrtt-cascade/route ...) иначе ломает следующую установку.
     rm -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf

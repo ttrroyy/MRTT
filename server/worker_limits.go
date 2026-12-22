@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const maxBindingWorkers = 100
@@ -22,7 +23,7 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 	if json.NewDecoder(io.LimitReader(input, 1<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid provider defaults request")
 	}
-	lock, err := lockServerFile(path + ".lock")
+	lock, err := lockServerFileWait(path+".lock", 5*time.Second)
 	if err != nil {
 		return nil, err
 	}

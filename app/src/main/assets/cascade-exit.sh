@@ -46,7 +46,7 @@ state() {
     table=$(table_of)
     if [[ -n $table ]] && systemctl is-active --quiet "$unit" &&
         ip -4 route show table "$table" | grep -Fq "default dev $iface" &&
-        { [[ -s "$dir/outbound.json" ]] || iptables -t nat -S "MRTTX$id" | grep -Fq -- "-j SNAT --to-source "; }; then
+        { [[ -s "$dir/outbound.json" ]] || iptables -w -t nat -S "MRTTX$id" | grep -Fq -- "-j SNAT --to-source "; }; then
         echo active
     elif [[ -f /etc/systemd/system/$unit ]]; then
         echo blocked
@@ -69,12 +69,12 @@ remove_exit() {
         ip -4 route del default dev "$iface" metric 10 table "$table" 2>/dev/null || true
         ip -4 route del blackhole default metric 32767 table "$table" 2>/dev/null || true
     fi
-    iptables -t nat -D POSTROUTING -o "$iface" -m comment --comment "MRTT_EXIT_$id" -j "MRTTX$id" 2>/dev/null || true
-    iptables -t nat -F "MRTTX$id" 2>/dev/null || true
-    iptables -t nat -X "MRTTX$id" 2>/dev/null || true
-    iptables -D FORWARD -o "$iface" -m comment --comment "MRTT_EXIT_$id" -j ACCEPT 2>/dev/null || true
-    iptables -D FORWARD -i "$iface" -m comment --comment "MRTT_EXIT_$id" -j ACCEPT 2>/dev/null || true
-    iptables -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "MRTT_EXIT_$id" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    iptables -w -t nat -D POSTROUTING -o "$iface" -m comment --comment "MRTT_EXIT_$id" -j "MRTTX$id" 2>/dev/null || true
+    iptables -w -t nat -F "MRTTX$id" 2>/dev/null || true
+    iptables -w -t nat -X "MRTTX$id" 2>/dev/null || true
+    iptables -w -D FORWARD -o "$iface" -m comment --comment "MRTT_EXIT_$id" -j ACCEPT 2>/dev/null || true
+    iptables -w -D FORWARD -i "$iface" -m comment --comment "MRTT_EXIT_$id" -j ACCEPT 2>/dev/null || true
+    iptables -w -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "MRTT_EXIT_$id" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
     revoke_warp "$dir/warp-registration.json"
     rm -rf -- "$dir"
     systemctl daemon-reload
@@ -252,15 +252,15 @@ cat > "$dir/pre" <<PRE
 set -e
 sysctl -qw net.ipv4.ip_forward=1
 ip -4 route replace blackhole default metric 32767 table $table
-iptables -t nat -N MRTTX$id 2>/dev/null || true
-iptables -t nat -C POSTROUTING -o $iface -m comment --comment MRTT_EXIT_$id -j MRTTX$id 2>/dev/null ||
-    iptables -t nat -I POSTROUTING 1 -o $iface -m comment --comment MRTT_EXIT_$id -j MRTTX$id
-iptables -C FORWARD -o $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT 2>/dev/null ||
-    iptables -I FORWARD -o $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT
-iptables -C FORWARD -i $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT 2>/dev/null ||
-    iptables -I FORWARD -i $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT
-iptables -t mangle -C FORWARD -o $iface -p tcp --tcp-flags SYN,RST SYN -m comment --comment MRTT_EXIT_$id -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null ||
-    iptables -t mangle -A FORWARD -o $iface -p tcp --tcp-flags SYN,RST SYN -m comment --comment MRTT_EXIT_$id -j TCPMSS --clamp-mss-to-pmtu
+iptables -w -t nat -N MRTTX$id 2>/dev/null || true
+iptables -w -t nat -C POSTROUTING -o $iface -m comment --comment MRTT_EXIT_$id -j MRTTX$id 2>/dev/null ||
+    iptables -w -t nat -I POSTROUTING 1 -o $iface -m comment --comment MRTT_EXIT_$id -j MRTTX$id
+iptables -w -C FORWARD -o $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT 2>/dev/null ||
+    iptables -w -I FORWARD -o $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT
+iptables -w -C FORWARD -i $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT 2>/dev/null ||
+    iptables -w -I FORWARD -i $iface -m comment --comment MRTT_EXIT_$id -j ACCEPT
+iptables -w -t mangle -C FORWARD -o $iface -p tcp --tcp-flags SYN,RST SYN -m comment --comment MRTT_EXIT_$id -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null ||
+    iptables -w -t mangle -A FORWARD -o $iface -p tcp --tcp-flags SYN,RST SYN -m comment --comment MRTT_EXIT_$id -j TCPMSS --clamp-mss-to-pmtu
 PRE
 # \$2 is the address the exit assigned; it is never put on the interface
 # (it may equal a client of this server), traffic is SNATed to it instead.
@@ -270,8 +270,8 @@ set -e
 ip -4 route del default dev $iface metric 10 table $table 2>/dev/null || true
 case "\$2" in *[!0-9.]*|"") echo "bad exit address" >&2; exit 1 ;; esac
 sysctl -qw net.ipv4.conf.$iface.rp_filter=2 net.ipv4.conf.$iface.src_valid_mark=1
-iptables -t nat -F MRTTX$id
-iptables -t nat -A MRTTX$id -j SNAT --to-source "\$2"
+iptables -w -t nat -F MRTTX$id
+iptables -w -t nat -A MRTTX$id -j SNAT --to-source "\$2"
 ip -4 route replace default dev $iface metric 10 table $table
 UP
 cat > "$dir/down" <<DOWN

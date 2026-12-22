@@ -63,12 +63,12 @@ case "$action" in
             echo "The cascade exit address is missing or invalid" >&2
             exit 1
         }
-        iptables -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j MASQUERADE 2>/dev/null || true
-        iptables -t nat -N "$chain" 2>/dev/null || true
-        iptables -t nat -C POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain" 2>/dev/null ||
-            iptables -t nat -I POSTROUTING 1 -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain"
-        iptables -t nat -F "$chain"
-        iptables -t nat -A "$chain" -j SNAT --to-source "$address"
+        iptables -w -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j MASQUERADE 2>/dev/null || true
+        iptables -w -t nat -N "$chain" 2>/dev/null || true
+        iptables -w -t nat -C POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain" 2>/dev/null ||
+            iptables -w -t nat -I POSTROUTING 1 -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain"
+        iptables -w -t nat -F "$chain"
+        iptables -w -t nat -A "$chain" -j SNAT --to-source "$address"
         sysctl -qw "net.ipv4.conf.$egress.rp_filter=2"
         ip -4 route replace default dev "$egress" metric 10 table "$table"
         ;;
@@ -76,10 +76,10 @@ case "$action" in
         ip -4 route del default dev "$egress" metric 10 table "$table" 2>/dev/null || true
         ;;
     remove)
-        iptables -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j MASQUERADE 2>/dev/null || true
-        iptables -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain" 2>/dev/null || true
-        iptables -t nat -F "$chain" 2>/dev/null || true
-        iptables -t nat -X "$chain" 2>/dev/null || true
+        iptables -w -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j MASQUERADE 2>/dev/null || true
+        iptables -w -t nat -D POSTROUTING -o "$egress" -m comment --comment MRTT_CASCADE -j "$chain" 2>/dev/null || true
+        iptables -w -t nat -F "$chain" 2>/dev/null || true
+        iptables -w -t nat -X "$chain" 2>/dev/null || true
         ip -4 rule del pref "$priority" iif "$ingress" table "$table" 2>/dev/null || true
         ip -4 route del default dev "$egress" metric 10 table "$table" 2>/dev/null || true
         ip -4 route del blackhole default metric 32767 table "$table" 2>/dev/null || true

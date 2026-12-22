@@ -206,14 +206,14 @@ func runLocalProxyCommand(args ...string) error {
 
 func removeLocalProxyRules() {
 	for i := 0; i < 5; i++ {
-		if exec.Command("iptables", "-t", "mangle", "-D", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain).Run() != nil {
+		if exec.Command("iptables", "-w", "-t", "mangle", "-D", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain).Run() != nil {
 			break
 		}
 	}
-	exec.Command("iptables", "-t", "mangle", "-F", localProxyChain).Run()
-	exec.Command("iptables", "-t", "mangle", "-X", localProxyChain).Run()
-	exec.Command("iptables", "-t", "mangle", "-F", localProxyCascadeChain).Run()
-	exec.Command("iptables", "-t", "mangle", "-X", localProxyCascadeChain).Run()
+	exec.Command("iptables", "-w", "-t", "mangle", "-F", localProxyChain).Run()
+	exec.Command("iptables", "-w", "-t", "mangle", "-X", localProxyChain).Run()
+	exec.Command("iptables", "-w", "-t", "mangle", "-F", localProxyCascadeChain).Run()
+	exec.Command("iptables", "-w", "-t", "mangle", "-X", localProxyCascadeChain).Run()
 	mark := localProxyMark + "/" + localProxyMark
 	// Remove the table route only if the owned rule was present.
 	if exec.Command("ip", "-4", "rule", "del", "pref", localProxyPref,
@@ -244,19 +244,19 @@ func installLocalProxyRules(sources []string) error {
 	}
 	port, mark := strconv.Itoa(localProxyPort), localProxyMark+"/"+localProxyMark
 	commands := [][]string{
-		{"iptables", "-t", "mangle", "-N", localProxyCascadeChain},
-		{"iptables", "-t", "mangle", "-N", localProxyChain},
-		{"iptables", "-t", "mangle", "-A", localProxyChain, "-j", localProxyCascadeChain},
+		{"iptables", "-w", "-t", "mangle", "-N", localProxyCascadeChain},
+		{"iptables", "-w", "-t", "mangle", "-N", localProxyChain},
+		{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-j", localProxyCascadeChain},
 		// node_routing (nft, priority -160) already chose a cascade exit or the
 		// entry node for this packet: TPROXY here would take it into the local
 		// SOCKS5 and drop the client's per-domain route.
-		{"iptables", "-t", "mangle", "-A", localProxyChain, "-m", "mark", "!", "--mark", "0x0/0xffff0000", "-j", "RETURN"},
+		{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-m", "mark", "!", "--mark", "0x0/0xffff0000", "-j", "RETURN"},
 	}
 	for _, cidr := range localProxyBypass {
-		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})
+		commands = append(commands, []string{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})
 	}
 	for _, proto := range []string{"tcp", "udp"} {
-		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-p", proto,
+		commands = append(commands, []string{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-p", proto,
 			"-j", "TPROXY", "--on-port", port, "--tproxy-mark", mark})
 	}
 	commands = append(commands,
@@ -272,7 +272,7 @@ func installLocalProxyRules(sources []string) error {
 	if err := writeProxyCascadeSources(sources); err != nil {
 		return err
 	}
-	return runLocalProxyCommand("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain)
+	return runLocalProxyCommand("iptables", "-w", "-t", "mangle", "-I", "PREROUTING", "-i", rawIfaceName, "-j", localProxyChain)
 }
 
 // fromClient: only the clients' raw subnet may use the interceptor (it listens on 0.0.0.0).

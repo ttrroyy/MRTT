@@ -168,7 +168,7 @@ func manageExits(path string, input io.Reader) (any, error) {
 	if json.NewDecoder(io.LimitReader(input, 2<<20)).Decode(&request) != nil || len(request.Passwords) > 4096 {
 		return nil, errors.New("invalid exits request")
 	}
-	lock, err := lockServerFile(path + ".lock")
+	lock, err := lockServerFileWait(path+".lock", 5*time.Second)
 	if err != nil {
 		return nil, err
 	}

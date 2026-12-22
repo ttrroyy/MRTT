@@ -342,11 +342,12 @@ func main() {
 					}
 					continue
 				}
-				cancel()
+				// Save first: cancel lets main return and end the process.
 				dbMutex.Lock()
 				flushRawDeviceTrafficLocked()
 				saveDB()
 				dbMutex.Unlock()
+				cancel()
 				time.Sleep(2 * time.Second)
 				os.Exit(0)
 			}
