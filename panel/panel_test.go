@@ -201,7 +201,15 @@ func (v *fakeVPS) serve(w http.ResponseWriter, r *http.Request) {
 		if path == "local-proxy/activate" {
 			v.activeProxy = in.ID
 		} else if r.Method == http.MethodPost {
+			known := len(v.proxies)
 			v.proxies = slices.DeleteFunc(v.proxies, func(p localProxyProfile) bool { return p.ID == in.ID })
+			if in.ID != "" && known == len(v.proxies) {
+				refuse(404, "профиль не найден")
+				return
+			}
+			if in.ID == "" {
+				in.ID = randomHex(8)
+			}
 			if path == "local-proxy" {
 				v.proxies = append(v.proxies, in)
 			}
@@ -700,6 +708,10 @@ func TestLocalProxyAndAccounts(t *testing.T) {
 	p.must("POST", base+"/local-proxy/active", map[string]string{"id": profile})
 	if vps.activeProxy != profile {
 		t.Fatal("not active")
+	}
+	reply = p.must("PUT", base+"/local-proxy/"+profile, map[string]any{"name": "xray", "port": 1081})
+	if changed := items(reply, "profiles"); len(changed) != 1 || changed[0]["port"] != 1081.0 {
+		t.Fatalf("changed: %v", changed)
 	}
 	p.must("DELETE", base+"/local-proxy/"+profile, nil)
 	session := map[string]any{"id": "max-owner", "provider": "max", "token": strings.Repeat("t", 40), "device_id": "device", "group_id": "-100"}

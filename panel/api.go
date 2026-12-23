@@ -779,9 +779,7 @@ func (a *api) networkRoutes() {
 		return reply, err
 	}))
 	save := with(a, func(ctx context.Context, r *http.Request, server managedServer, in localProxyProfile) (any, error) {
-		if in.ID = r.PathValue("profile"); in.ID == "" {
-			in.ID = newUUID()
-		}
+		in.ID = r.PathValue("profile") // empty: the server creates a profile and its ID
 		reply, err := a.localProxy(ctx, server, "", in)
 		return reply, err
 	})
