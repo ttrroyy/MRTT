@@ -240,6 +240,9 @@ internal suspend fun configBindings(context: Context, server: ManagedServer, pas
         }
     }
 
+/** Аккаунты одного провайдера из записи «id1,id2». */
+internal fun String?.accountIds(): List<String> = orEmpty().split(',').filter(String::isNotEmpty)
+
 internal fun copyAccessLink(context: Context, link: String) {
     val clip = ClipData.newPlainText("MRTT", link)
     if (android.os.Build.VERSION.SDK_INT >= 24) clip.description.extras = PersistableBundle().apply {
@@ -270,7 +273,8 @@ internal suspend fun listServerAccounts(context: Context, server: ManagedServer)
 
 /**
  * Два слота: аккаунт VK и аккаунт MAX, каждый можно оставить пустым, и сервис,
- * который выбирает ссылка конфига. [selected] — провайдер → ID аккаунта.
+ * который выбирает ссылка конфига. [selected] — провайдер → ID аккаунта; несколько
+ * аккаунтов одного провайдера записаны через запятую, так же их отдаёт и принимает сервер.
  */
 @Composable
 internal fun AccountSlots(
@@ -308,10 +312,25 @@ internal fun AccountSlotFields(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for ((provider, title) in listOf("vk" to "Аккаунт VK", "max" to "Аккаунт MAX")) {
-            val options = listOf("" to "Нет") + loaded.orEmpty().filterValues { it == provider }.keys.map { it to it }
-            MrttChoice(title, selected[provider].orEmpty(), options, enabled && loaded != null) { id ->
-                onSelected(if (id.isEmpty()) selected - provider else selected + (provider to id))
+            val chosen = selected[provider].accountIds()
+            val available = loaded.orEmpty().filterValues { it == provider }.keys
+            // Строка на каждый выбранный аккаунт и ещё одна, пока есть что добавить.
+            for (index in 0..chosen.size) {
+                val current = chosen.getOrNull(index).orEmpty()
+                val free = available.filter { it == current || it !in chosen }
+                if (index > 0 && current.isEmpty() && free.isEmpty()) break
+                val options = listOf("" to "Нет") + (free + current).filter(String::isNotEmpty).distinct().map { it to it }
+                MrttChoice(if (index == 0) title else "Ещё ${title.substringAfter(' ')}", current, options, enabled && loaded != null) { id ->
+                    val next = chosen.toMutableList().apply {
+                        if (index < size) set(index, id) else add(id)
+                    }.filter(String::isNotEmpty)
+                    onSelected(if (next.isEmpty()) selected - provider else selected + (provider to next.joinToString(",")))
+                }
             }
+        }
+        if (selected.values.any { ',' in it }) {
+            Text("Потоки делятся между аккаунтами. Если один не отвечает, сервер берёт следующий.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         MrttChoice("Сервис по умолчанию", defaultProvider, listOf("vk" to "VK", "max" to "MAX"), enabled, onSelect = onDefaultProvider)
         if (error != null || loaded?.isEmpty() == true) {

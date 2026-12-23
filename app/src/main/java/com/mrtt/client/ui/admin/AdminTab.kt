@@ -617,8 +617,8 @@ private fun AdminPasswordCard(
 
         // Настройки конфига отдельными строками на всю ширину: ничего не обрезается.
         Row(Modifier.fillMaxWidth()) {
-            InfoStat(label = "Аккаунт VK", value = accounts["vk"] ?: "нет", modifier = Modifier.weight(1f))
-            InfoStat(label = "Аккаунт MAX", value = accounts["max"] ?: "нет", modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт VK", value = accounts["vk"]?.replace(",", ", ") ?: "нет", modifier = Modifier.weight(1f))
+            InfoStat(label = "Аккаунт MAX", value = accounts["max"]?.replace(",", ", ") ?: "нет", modifier = Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth()) {
             InfoStat(label = "Выход по умолчанию", value = exit, modifier = Modifier.weight(1f))
@@ -1002,13 +1002,15 @@ private fun ApplyAccountsToAllCard(
     var message by remember { mutableStateOf("") }
     val available = accountList?.getOrNull()
     LaunchedEffect(available) {
-        if (available != null) accounts = accounts.filter { (provider, id) -> available[id] == provider }
+        if (available != null) accounts = accounts.mapValues { (provider, ids) ->
+            ids.accountIds().filter { available[it] == provider }.joinToString(",")
+        }.filterValues(String::isNotEmpty)
     }
     AppSectionCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Для всех конфигов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         val loadError = if (accountList?.isFailure == true) "Не удалось загрузить список аккаунтов VPS." else null
         AccountSlotFields(available, loadError, accounts, provider, !busy && available != null, { accounts = it }, { provider = it })
-        Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, id) -> available[id] == provider },
+        Button(enabled = !busy && configs.isNotEmpty() && available != null && accounts.all { (provider, ids) -> ids.accountIds().all { available[it] == provider } },
             shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
             busy = true
             scope.launch {

@@ -14,25 +14,75 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 type bindingGrant struct {
-	Provider    string `json:"provider"`
-	Account     string `json:"account"`
-	Peer        string `json:"peer"`
-	ExpiresAt   int64  `json:"expires_at"`
-	PasswordID  string `json:"password_id,omitempty"`
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+	// Accounts lists every account when the config has several of one provider;
+	// Account stays the first of them, so an older server still issues from it.
+	Accounts    []string `json:"accounts,omitempty"`
+	Peer        string   `json:"peer"`
+	ExpiresAt   int64    `json:"expires_at"`
+	PasswordID  string   `json:"password_id,omitempty"`
 	callSlot    int
 	callSession string
 }
 
 // sameBinding — the grant names the same binding, whatever its term.
 func (g bindingGrant) sameBinding(other bindingGrant) bool {
-	g.ExpiresAt, other.ExpiresAt = 0, 0
-	return g == other
+	return g.Provider == other.Provider && g.Peer == other.Peer && g.PasswordID == other.PasswordID &&
+		slices.Equal(g.accountList(), other.accountList())
+}
+
+func (g bindingGrant) accountList() []string {
+	if len(g.Accounts) != 0 {
+		return g.Accounts
+	}
+	return []string{g.Account}
+}
+
+// accountCooldowns remembers accounts that recently failed to issue a lease, so
+// the next requests start with a working one instead of waiting for them again.
+type accountCooldowns struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+const accountCooldown = time.Minute
+
+func (c *accountCooldowns) note(account string, failed bool, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !failed {
+		delete(c.until, account)
+		return
+	}
+	if c.until == nil {
+		c.until = make(map[string]time.Time)
+	}
+	c.until[account] = now.Add(accountCooldown)
+}
+
+// order spreads the call slots of one client over the accounts and puts the
+// accounts that failed lately last.
+func (c *accountCooldowns) order(provider string, accounts []string, slot int, now time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ready, failed []string
+	for i := range accounts {
+		id := accounts[(slot+i)%len(accounts)]
+		if now.Before(c.until[provider+":"+id]) {
+			failed = append(failed, id)
+		} else {
+			ready = append(ready, id)
+		}
+	}
+	return append(ready, failed...)
 }
 
 type bindingRegistry struct {
@@ -89,12 +139,18 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 	return registry, nil
 }
 
+var (
+	errAccountBusy  = errors.New("account is busy")
+	errInvalidLease = errors.New("unusable TURN parameters")
+)
+
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
 	requestAdmission := make(chan struct{}, 64)
 	requestSlots := make(chan struct{}, 16)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
 	var budgets bindingWorkerBudgets
+	var cooldowns accountCooldowns
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -156,7 +212,8 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				return
 			}
 		}
-		account := grant.Provider + ":" + grant.Account
+		// Configs with the same set of accounts share their worker budget.
+		account := grant.Provider + ":" + strings.Join(grant.accountList(), ",")
 		profile := hex.EncodeToString(digest[:])
 		report := request.bindingWorkerReport
 		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
@@ -185,39 +242,82 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		accountMu.Lock()
-		if inFlight[account] >= 4 {
-			accountMu.Unlock()
-			w.WriteHeader(http.StatusTooManyRequests)
+		if socket == "" && (grant.Provider != "max" && grant.Provider != "vk" || accountProvider == nil) {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		inFlight[account]++
-		accountMu.Unlock()
-		defer func() {
-			accountMu.Lock()
-			if inFlight[account]--; inFlight[account] == 0 {
-				delete(inFlight, account)
-			}
-			accountMu.Unlock()
-		}()
-
 		var lease bindingLease
-		switch {
-		case socket != "":
-			lease, err = requestBindingLease(r.Context(), socket, grant)
-		case (grant.Provider == "max" || grant.Provider == "vk") && accountProvider != nil:
+		issue := func(id string, last bool) error {
+			key := grant.Provider + ":" + id
+			accountMu.Lock()
+			if inFlight[key] >= 4 {
+				accountMu.Unlock()
+				return errAccountBusy
+			}
+			inFlight[key]++
+			accountMu.Unlock()
+			defer func() {
+				accountMu.Lock()
+				if inFlight[key]--; inFlight[key] == 0 {
+					delete(inFlight, key)
+				}
+				accountMu.Unlock()
+			}()
 			providerGrant := grant
+			providerGrant.Account = id
+			if socket != "" {
+				lease, err = requestBindingLease(r.Context(), socket, providerGrant)
+				return err
+			}
 			// MAX fetches a fresh lease per group for the same conversation.
 			if grant.Provider == "vk" {
 				providerGrant.callSlot = request.CallSlot
 			}
 			if request.CallSession != "" {
-				providerGrant.callSession = grant.Account + ":" + profile + ":" + request.CallSession
+				providerGrant.callSession = id + ":" + profile + ":" + request.CallSession
 			}
-			lease, err = accountProvider.lease(r.Context(), providerGrant)
-		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
+			ctx := r.Context()
+			if !last {
+				// The client waits 30 s in all: a silent account must leave time for the next one.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+			}
+			lease, err = accountProvider.lease(ctx, providerGrant)
+			if err == nil && !validBindingLease(lease, grant) {
+				err = errInvalidLease
+			}
+			return err
+		}
+		order := cooldowns.order(grant.Provider, grant.accountList(), request.CallSlot, time.Now())
+		var refusal error
+		for i, id := range order {
+			err = issue(id, i == len(order)-1)
+			if err == nil {
+				cooldowns.note(grant.Provider+":"+id, false, time.Now())
+				break
+			}
+			if r.Context().Err() != nil {
+				break
+			}
+			if errors.Is(err, errAccountBusy) {
+				continue
+			}
+			refusal = err
+			if len(order) > 1 {
+				cooldowns.note(grant.Provider+":"+id, true, time.Now())
+				fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
+			}
+		}
+		if errors.Is(err, errAccountBusy) && refusal == nil {
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
+		}
+		if err != nil && refusal != nil {
+			err = refusal
+		}
+		if errors.Is(err, errInvalidLease) {
+			err = nil // Reported below as the "turn" stage.
 		}
 		if errors.Is(err, errMAXLogin) {
 			w.WriteHeader(http.StatusConflict)

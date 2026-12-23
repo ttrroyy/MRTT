@@ -86,8 +86,8 @@ func TestIssueProfileWithBothProviders(t *testing.T) {
 		}
 	}
 	before, _ := os.ReadFile(path)
-	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["vk1","vk1"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
-		t.Fatal("accepted duplicate provider")
+	if _, err := store.issueBindings(path, strings.NewReader(`{"accounts":["vk1,vk1"],"peer":"example.test:56000","days":30,"password":"client-password"}`)); err == nil {
+		t.Fatal("accepted a repeated account")
 	}
 	after, _ := os.ReadFile(path)
 	if string(before) != string(after) {

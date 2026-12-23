@@ -10,7 +10,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -41,6 +43,11 @@ func (s *maxAccountStore) listAccounts() (map[string]string, error) {
 	return accounts, nil
 }
 
+const maxConfigAccounts = 64
+
+// issueBindings binds the config to the accounts, several per provider if given.
+// Clients keep one string per provider, so accounts of one provider may also
+// come joined with commas, the way listConfigBindings reports them.
 func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[string]string, error) {
 	var request struct {
 		Accounts []string `json:"accounts"`
@@ -48,8 +55,8 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		Days     int      `json:"days"`
 		Password string   `json:"password"`
 	}
-	if json.NewDecoder(io.LimitReader(input, 4096)).Decode(&request) != nil ||
-		len(request.Accounts) > 2 || request.Days < 1 || request.Days > 365 ||
+	if json.NewDecoder(io.LimitReader(input, 16<<10)).Decode(&request) != nil ||
+		len(request.Accounts) > maxConfigAccounts || request.Days < 1 || request.Days > 365 ||
 		len(request.Password) == 0 || len(request.Password) > 256 {
 		return nil, errors.New("invalid binding request")
 	}
@@ -76,7 +83,15 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 			delete(registry.Grants, key)
 		}
 	}
-	for _, id := range request.Accounts {
+	byProvider := make(map[string][]string)
+	requested := strings.Split(strings.Join(request.Accounts, ","), ",")
+	if len(request.Accounts) == 0 {
+		requested = nil
+	}
+	if len(requested) > maxConfigAccounts {
+		return nil, errors.New("too many accounts")
+	}
+	for _, id := range requested {
 		if !maxAccountID.MatchString(id) {
 			return nil, errors.New("invalid account ID")
 		}
@@ -88,15 +103,22 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		if account.Transport == "vk" {
 			provider = "vk"
 		}
-		if result[provider] != "" || registry.Sockets[provider] != "" {
-			return nil, errors.New("expected one built-in account per provider")
+		if slices.Contains(byProvider[provider], id) || registry.Sockets[provider] != "" {
+			return nil, errors.New("repeated account or external provider adapter")
 		}
+		byProvider[provider] = append(byProvider[provider], id)
+	}
+	for provider, ids := range byProvider {
 		secret := bindingSecret(provider, request.Password)
 		digest := sha256.Sum256(secret[:])
-		registry.Grants[hex.EncodeToString(digest[:])] = bindingGrant{
-			Provider: provider, Account: id, Peer: request.Peer,
+		grant := bindingGrant{
+			Provider: provider, Account: ids[0], Peer: request.Peer,
 			ExpiresAt: now.Add(time.Duration(request.Days) * 24 * time.Hour).Unix(), PasswordID: passwordID,
 		}
+		if len(ids) > 1 {
+			grant.Accounts = ids
+		}
+		registry.Grants[hex.EncodeToString(digest[:])] = grant
 		result[provider] = base64.RawURLEncoding.EncodeToString(secret[:])
 	}
 	if err := writeBindingRegistry(path, registry); err != nil {
@@ -261,7 +283,7 @@ func listConfigBindings(path string, input io.Reader) ([]map[string]string, erro
 	now := time.Now().Unix()
 	for _, grant := range registry.Grants {
 		if i, ok := index[grant.PasswordID]; ok && grant.PasswordID != "" && grant.ExpiresAt > now {
-			result[i][grant.Provider] = grant.Account
+			result[i][grant.Provider] = strings.Join(grant.accountList(), ",")
 		}
 	}
 	return result, nil
@@ -283,9 +305,19 @@ func (s *maxAccountStore) removeAccount(path, id string) error {
 		return err
 	}
 	for key, grant := range registry.Grants {
-		if grant.Account == id && registry.Sockets[grant.Provider] == "" {
-			delete(registry.Grants, key)
+		if registry.Sockets[grant.Provider] != "" || !slices.Contains(grant.accountList(), id) {
+			continue
 		}
+		left := slices.DeleteFunc(slices.Clone(grant.accountList()), func(other string) bool { return other == id })
+		if len(left) == 0 {
+			delete(registry.Grants, key)
+			continue
+		}
+		grant.Account, grant.Accounts = left[0], nil
+		if len(left) > 1 {
+			grant.Accounts = left
+		}
+		registry.Grants[key] = grant
 	}
 	if err := writeBindingRegistry(path, registry); err != nil {
 		return err
