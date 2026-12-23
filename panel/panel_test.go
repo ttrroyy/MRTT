@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -949,4 +950,25 @@ func TestDemo(t *testing.T) {
 		}
 		handler.ServeHTTP(w, r)
 	})))
+}
+
+// With pipefail, "cmd | grep -q" fails at random: grep exits on the first
+// match and cmd is killed by SIGPIPE.
+func TestScriptsReadWholePipes(t *testing.T) {
+	scripts, err := filepath.Glob("../app/src/main/assets/*.sh")
+	if err != nil || len(scripts) == 0 {
+		t.Fatal("no scripts", err)
+	}
+	early := regexp.MustCompile(`\|\s*grep\s+(-\S+\s+)*-[A-Za-z]*q`)
+	for _, name := range scripts {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			if early.MatchString(line) {
+				t.Errorf("%s:%d: %s", filepath.Base(name), i+1, strings.TrimSpace(line))
+			}
+		}
+	}
 }

@@ -45,8 +45,8 @@ state() {
     local table
     table=$(table_of)
     if [[ -n $table ]] && systemctl is-active --quiet "$unit" &&
-        ip -4 route show table "$table" | grep -Fq "default dev $iface" &&
-        { [[ -s "$dir/outbound.json" ]] || iptables -w -t nat -S "MRTTX$id" | grep -Fq -- "-j SNAT --to-source "; }; then
+        ip -4 route show table "$table" | grep -F "default dev $iface" >/dev/null &&
+        { [[ -s "$dir/outbound.json" ]] || iptables -w -t nat -S "MRTTX$id" | grep -F -- "-j SNAT --to-source " >/dev/null; }; then
         echo active
     elif [[ -f /etc/systemd/system/$unit ]]; then
         echo blocked
@@ -90,10 +90,10 @@ ping_exit() {
     local table="$1" target="$2" slot=$(( $1 - 2000 ))
     [[ $target == http://* || $target == https://* ]]
     ip -4 addr replace "169.254.$((slot / 250 + 1)).$((slot % 250 + 1))/32" dev "$iface" noprefixroute
-    if ! ip -4 -N rule show pref 10597 | grep -Fq "oif $iface "; then
+    if ! ip -4 -N rule show pref 10597 | grep -F "oif $iface " >/dev/null; then
         ip -4 rule add pref 10597 iif lo oif "$iface" unreachable protocol 242
     fi
-    if ! ip -4 -N rule show pref 10596 | grep -Fq "oif $iface "; then
+    if ! ip -4 -N rule show pref 10596 | grep -F "oif $iface " >/dev/null; then
         ip -4 rule add pref 10596 iif lo oif "$iface" lookup "$table" protocol 242
     fi
     curl -q --globoff --ipv4 --noproxy '*' --interface "if!$iface" --max-time 10 --fail --silent \

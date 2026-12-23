@@ -26,7 +26,7 @@ validate_peer() {
 case "$action" in
     status)
         if systemctl is-active --quiet "$service" &&
-           ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
+           ip -4 route show table 56010 | grep 'default dev mrttexit0' >/dev/null; then
             echo active
         elif [[ -f $unit ]]; then
             echo blocked
@@ -77,7 +77,7 @@ cascade_route_ready() {
     local _
     for _ in {1..25}; do
         if systemctl is-active --quiet "$service" &&
-           ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
+           ip -4 route show table 56010 | grep 'default dev mrttexit0' >/dev/null; then
             return 0
         fi
         sleep 1
@@ -87,7 +87,7 @@ cascade_route_ready() {
 if [[ -f $unit ]]; then
     backup=$(mktemp -d /etc/.mrtt-cascade-rollback.XXXXXXXX)
     if systemctl is-active --quiet "$service"; then previous_active=1; fi
-    if ip -4 route show table 56010 2>/dev/null | grep -q 'default dev mrttexit0'; then previous_route=1; fi
+    if ip -4 route show table 56010 2>/dev/null | grep 'default dev mrttexit0' >/dev/null; then previous_route=1; fi
     if systemctl is-enabled --quiet "$service"; then previous_enabled=1; fi
     cp -a -- "$dir" "$backup/state"
     cp -a -- "$unit" "$backup/unit"
@@ -175,7 +175,7 @@ systemctl enable "$service"
 systemctl restart "$service"
 for _ in {1..25}; do
     if systemctl is-active --quiet "$service" &&
-       ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
+       ip -4 route show table 56010 | grep 'default dev mrttexit0' >/dev/null; then
         committed=1
         echo active
         exit

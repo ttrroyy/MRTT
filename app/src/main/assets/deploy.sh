@@ -425,16 +425,16 @@ cleanup_config_dir_keep_access_db() {
 # Docker-контейнер, база /etc/mrtt/mrtt.db.
 is_mrtt10_installed() {
     # Служба текущей сборки (обычная или в Docker) запускает mrtt-server.
-    systemctl cat mrtt.service 2>/dev/null | grep -q 'mrtt-server' && return 1
+    systemctl cat mrtt.service 2>/dev/null | grep 'mrtt-server' >/dev/null && return 1
     [ -e /etc/mrtt/mrtt.db ] && return 0
-    systemctl cat mrtt.service 2>/dev/null | grep -Eq '^ExecStart=.*(/usr/local/bin/mrtt([[:space:]]|$)|/usr/local/lib/mrtt/|docker)' && return 0
+    systemctl cat mrtt.service 2>/dev/null | grep -E '^ExecStart=.*(/usr/local/bin/mrtt([[:space:]]|$)|/usr/local/lib/mrtt/|docker)' >/dev/null && return 0
     command -v docker >/dev/null 2>&1 && timeout 5 docker inspect mrtt >/dev/null 2>&1
 }
 
 # Прежние сборки 1.1 ставились службой wdtt с ключом -native-only. Служба
 # wdtt без него — это qWDTT, её не трогаем.
 is_old_mrtt_build() {
-    systemctl cat wdtt.service 2>/dev/null | grep -Eq '^ExecStart=/usr/local/bin/wdtt-server .*-native-only'
+    systemctl cat wdtt.service 2>/dev/null | grep -E '^ExecStart=/usr/local/bin/wdtt-server .*-native-only' >/dev/null
 }
 
 replace_mrtt10() {
@@ -532,7 +532,7 @@ setup_docker_runtime() {
     systemctl enable --now docker >>"$LOG_FILE" 2>&1 || die "Не удалось запустить Docker"
     # Правила NAT ставит сервер: iptables в контейнере должен совпадать с хостом.
     local ipt=nft
-    iptables -V 2>/dev/null | grep -q legacy && ipt=legacy
+    iptables -V 2>/dev/null | grep legacy >/dev/null && ipt=legacy
     install -d -m 0700 "$DOCKER_DIR"
     install -m 0755 "$UPLOAD_DIR/mrtt-server" "$DOCKER_DIR/mrtt-server" || die "Не удалось подготовить бинарник Docker"
     cat > "$DOCKER_DIR/Dockerfile" << DOCKERFILE
