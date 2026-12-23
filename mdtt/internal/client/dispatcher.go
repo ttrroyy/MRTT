@@ -149,6 +149,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 				}
 				selectedStreamID = p.StreamID
 				selectedID = -1
+				selected = nil // a ping of stream 0 may have been looked at before
 				peekedOK = true
 			} else {
 				s := streams[uint16(id)]

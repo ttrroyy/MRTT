@@ -2401,32 +2401,45 @@ func (a *ARQ) checkRetransmits() {
 			packetType = uint8(Enums.PACKET_STREAM_RESEND)
 		}
 
+		// Mark the packet as queued before it is: the sender may take it out at
+		// once, and a mark set afterwards would hide that it was sent, so it
+		// would never be retransmitted again.
+		a.mu.Lock()
+		info, exists := a.sndBuf[j.sn]
+		if !exists { // acknowledged meanwhile
+			a.mu.Unlock()
+			continue
+		}
+		before := *info
+		info.LastSentAt = now
+		info.Dispatched = false
+		info.Retries++
+		info.SampleEligible = false
+		grownRTO := time.Duration(float64(info.CurrentRTO) * dataRetransmitRTOGrowthFactor)
+		maxRTO := a.maxRTO
+		if draining && maxRTO > drainRTOCap {
+			maxRTO = drainRTOCap
+		}
+		info.CurrentRTO = clampDuration(grownRTO, a.currentDataBaseRTO(), maxRTO)
+		a.mu.Unlock()
+
 		ok := a.enqueuer.PushTXPacket(
 			priority,
 			packetType,
 			j.sn, 0, 0, j.compressionType, 0, j.data,
 		)
 		if !ok {
-			a.noteDrainQueueFailure(now)
-			continue
-		}
-
-		a.mu.Lock()
-		info, exists := a.sndBuf[j.sn]
-		if exists {
-			dataFloor := a.currentDataBaseRTO()
-			info.LastSentAt = now
-			info.Dispatched = false
-			info.Retries++
-			info.SampleEligible = false
-			grownRTO := time.Duration(float64(info.CurrentRTO) * dataRetransmitRTOGrowthFactor)
-			maxRTO := a.maxRTO
-			if draining && maxRTO > drainRTOCap {
-				maxRTO = drainRTOCap
+			a.mu.Lock()
+			if !info.Dispatched {
+				info.Dispatched = true
+				info.LastSentAt = before.LastSentAt
 			}
-			info.CurrentRTO = clampDuration(grownRTO, dataFloor, maxRTO)
+			info.Retries = before.Retries
+			info.SampleEligible = before.SampleEligible
+			info.CurrentRTO = before.CurrentRTO
+			a.mu.Unlock()
+			a.noteDrainQueueFailure(now)
 		}
-		a.mu.Unlock()
 	}
 
 	if a.enableControlReliability {
