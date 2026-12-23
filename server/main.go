@@ -357,6 +357,11 @@ func main() {
 	go statsLoop(ctx, *configDir)
 	go expiredPasswordJanitor(ctx, time.Minute)
 
+	var bindingHandler http.HandlerFunc
+	if *bindings != "" {
+		bindingHandler = turnBindingHandler(*bindings, accountProvider)
+		bindingAPI.Store(&bindingHandler)
+	}
 	if !*noWeb {
 		if *legacyProfileHTTP {
 			go func() {
@@ -404,8 +409,8 @@ func main() {
 				mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
 				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
 				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
-				if *bindings != "" {
-					mux.HandleFunc("/api/turn-binding", turnBindingHandler(*bindings, accountProvider))
+				if bindingHandler != nil {
+					mux.HandleFunc("/api/turn-binding", bindingHandler)
 				}
 				server := &http.Server{
 					Addr:              *adminListen,

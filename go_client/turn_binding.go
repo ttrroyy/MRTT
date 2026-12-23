@@ -31,6 +31,8 @@ type turnBinding struct {
 	// dns, when the config has a DNS tunnel, carries every binding request:
 	// on whitelisted networks the VPS is never reachable over HTTPS directly.
 	dns *dnsTunnel
+	// relay is the way around a blocked HTTPS API, nil when the tunnel has none.
+	relay *bindingRelay
 
 	requestSlot  chan struct{}
 	leases       [maxVKCallSlots]bindingLeaseCache
@@ -313,7 +315,7 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	return result.Username, result.Password, urls, nil
 }
 
-func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
+func (b *turnBinding) requestHTTPS(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
 	endpoint := b.endpoint
 	if b.dns != nil && payload.Only {
 		// Отчёт о потоках (раз в 5 с, срок 10 с) только пользуется уже

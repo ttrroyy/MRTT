@@ -555,6 +555,10 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		clientConn.Write([]byte("PONG"))
 		return
 	}
+	if strings.HasPrefix(first, bindingDatagramPrefix) {
+		serveBindingDatagram(ctx, clientConn, first)
+		return
+	}
 	// Как и в классическом handleConn: только ОДИН воркер в группе шлёт
 	// GETCONF_RAW (просит IP/DNS/MTU), остальные шлют просто AUTH — их тоже
 	// нужно принимать и регистрировать в роутере, иначе из 9 воркеров группы

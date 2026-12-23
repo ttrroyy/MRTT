@@ -342,6 +342,11 @@ func main() {
 		Transport:  activeTurnTransport,
 	}
 
+	if binding != nil && tp.RawMode {
+		setTeamsCacheFile(*teamsCache)
+		binding.relay = &bindingRelay{tp: tp, peer: peer, direct: binding.dns == nil}
+	}
+
 	diagCfg := &diagConfig{
 		TP:       tp,
 		Peer:     peer,
