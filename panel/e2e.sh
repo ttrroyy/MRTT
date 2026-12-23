@@ -7,12 +7,18 @@ set -euo pipefail
 
 dist="$(cd "$(dirname "$0")/../dist/panel" && pwd)"
 base=http://127.0.0.1:56010/api/v1
-trap 'code=$?; [ $code = 0 ] || { journalctl -u mrtt-panel -u mrtt -n 60 --no-pager; ls /var/log | grep -i mrtt; }; exit $code' EXIT
+insecure=""
+report() {
+  local code=$?
+  [ $code = 0 ] || journalctl -u mrtt-panel -u mrtt -n 60 --no-pager
+  exit $code
+}
+trap report EXIT
 
 step() { echo "== $*"; }
 call() { # method path [json]; prints the body, fails on an error status
   local reply status
-  reply="$(curl -sS -w '\n%{http_code}' -X "$1" -H "Authorization: Bearer $token" ${3:+-H 'Content-Type: application/json' --data "$3"} "$base$2")"
+  reply="$(curl -sS $insecure -w '\n%{http_code}' -X "$1" -H "Authorization: Bearer $token" ${3:+-H 'Content-Type: application/json' --data "$3"} "$base$2")"
   status="${reply##*$'\n'}"
   reply="${reply%$'\n'*}"
   [ "$status" = 200 ] || { echo "$1 $2: $status $reply" >&2; return 1; }
@@ -103,7 +109,7 @@ step "Public mode and update"
 output="$(bash "$dist/mrtt-panel-install.sh" --public --no-local --ip 192.0.2.10)"
 if grep -qE 'mrtt_[0-9a-f]{64}' <<<"$output"; then echo 'Unexpected: a new key' >&2; exit 1; fi
 base=https://127.0.0.1:56010/api/v1
-curl() { command curl -k "$@"; }
+insecure=-k
 call GET /me >/dev/null
 iptables -S INPUT | grep -q MRTT_PANEL
 bash "$dist/mrtt-panel-install.sh" --private --no-local >/dev/null
