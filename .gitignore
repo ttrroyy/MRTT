@@ -55,3 +55,7 @@ mrtt-client
 .gradle-home/
 app/src/main/assets/cascade-linux-*
 app/src/main/assets/mdtt-server-linux-*
+panel/assets/*
+!panel/assets/.gitkeep
+panel/demo.key
+dist/

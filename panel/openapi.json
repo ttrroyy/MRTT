@@ -1,0 +1,3721 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "MRTT Panel API",
+  "version": "1",
+  "description": "Управление серверами MRTT. Ключ передаётся в заголовке Authorization: Bearer mrtt_…"
+ },
+ "servers": [
+  {
+   "url": "/api/v1"
+  }
+ ],
+ "security": [
+  {
+   "key": []
+  }
+ ],
+ "paths": {
+  "/health": {
+   "get": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Панель работает (без ключа)",
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/login": {
+   "post": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Войти в веб-панель: ставит cookie сессии",
+    "security": [],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "token": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "token"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/logout": {
+   "post": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Выйти из веб-панели",
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/me": {
+   "get": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Имя и права ключа, версия панели",
+    "description": "Подходит ключ только для просмотра.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "scope": {
+           "type": "string"
+          },
+          "version": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/openapi.json": {
+   "get": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Это описание",
+    "description": "Подходит ключ только для просмотра.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/tokens": {
+   "get": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Ключи API",
+    "description": "Нужен ключ с полным доступом.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "tokens": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "type": "string"
+             },
+             "name": {
+              "type": "string"
+             },
+             "scope": {
+              "type": "string"
+             },
+             "created_at": {
+              "type": "integer"
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Создать ключ. Он показывается один раз",
+    "description": "Нужен ключ с полным доступом.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "scope": {
+          "type": "string",
+          "enum": [
+           "full",
+           "read"
+          ],
+          "default": "full"
+         }
+        },
+        "required": [
+         "name"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string"
+          },
+          "name": {
+           "type": "string"
+          },
+          "scope": {
+           "type": "string"
+          },
+          "token": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/tokens/{id}": {
+   "delete": {
+    "tags": [
+     "Панель"
+    ],
+    "summary": "Отозвать ключ",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Список серверов",
+    "description": "Подходит ключ только для просмотра.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "servers": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Server"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Добавить сервер",
+    "description": "Только запоминает доступ. Дальше вызовите connect (MRTT уже стоит) или install. Нужен ключ с полным доступом.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServerInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Server"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Сервер",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Server"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "patch": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Изменить доступ, порты или название",
+    "description": "Передавайте только то, что меняется. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServerInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Server"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Убрать сервер из панели",
+    "description": "Сначала удаляет его каскады и подписки на других серверах. MRTT на самом VPS остаётся. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "force",
+      "in": "query",
+      "description": "1 — не выполнять уборку, если VPS уже недоступен",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/host-key": {
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Подтвердить отпечаток SSH",
+    "description": "Первое подключение отвечает 409 host_key_unknown с отпечатком в details.fingerprint. Сверьте его и подтвердите здесь. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "fingerprint": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "fingerprint"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/connect": {
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Подхватить уже установленный MRTT",
+    "description": "Читает настройки и ключ с VPS и ничего на нём не меняет: сервер продолжает работать и в приложении. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Server"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/install": {
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Установить или обновить MRTT",
+    "description": "Возвращает задачу, её состояние — GET /jobs/{id}. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/uninstall": {
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Удалить MRTT с VPS",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/jobs": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Задачи установки, новые сверху",
+    "description": "Подходит ключ только для просмотра.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "jobs": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Job"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/jobs/{id}": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Задача",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/jobs/{id}/cancel": {
+   "post": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Остановить установку, изменения откатятся",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/monitoring": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Нагрузка, трафик и подключения",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/log": {
+   "get": {
+    "tags": [
+     "Серверы"
+    ],
+    "summary": "Последние строки журнала",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "lines": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs": {
+   "get": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Список конфигов",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "configs": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Config"
+           }
+          },
+          "warnings": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "exits": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Exit"
+           }
+          },
+          "default_exit": {
+           "type": "string"
+          },
+          "routing_profiles": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Создать конфиг",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ConfigInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Config"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs/accounts": {
+   "post": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Привязать аккаунты ко всем конфигам",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BulkInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BulkResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs/reset-traffic": {
+   "post": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Сбросить трафик",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "configs": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          },
+          "description": "ID конфигов, пусто — все"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs/{config}": {
+   "get": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Конфиг",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "config",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Config"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "patch": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Изменить конфиг",
+    "description": "Передавайте только то, что меняется. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "config",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ConfigInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Config"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Удалить конфиг",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "config",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs/{config}/devices/{device}": {
+   "delete": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "Открепить устройство",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "config",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "device",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/configs/{config}/qr.svg": {
+   "get": {
+    "tags": [
+     "Конфиги"
+    ],
+    "summary": "QR-код ссылки",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "config",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/subscriptions": {
+   "get": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Список подписок",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "subscriptions": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Subscription"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Создать подписку, в том числе на несколько серверов",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SubscriptionInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Subscription"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/subscriptions/accounts": {
+   "post": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Привязать аккаунты ко всем подпискам",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BulkInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BulkResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/subscriptions/{subscription}": {
+   "get": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Подписка со ссылкой",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "subscription",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Subscription"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Изменить подписку",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "subscription",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SubscriptionInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Subscription"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Удалить подписку и отозвать её ключи",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "subscription",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/subscriptions/{subscription}/enabled": {
+   "post": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "Включить или выключить",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "subscription",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "enabled": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "enabled"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/subscriptions/{subscription}/qr.svg": {
+   "get": {
+    "tags": [
+     "Подписки"
+    ],
+    "summary": "QR-код ссылки",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "subscription",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "image/svg+xml": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/accounts": {
+   "get": {
+    "tags": [
+     "Аккаунты"
+    ],
+    "summary": "Аккаунты на сервере",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "accounts": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "type": "string"
+             },
+             "provider": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Аккаунты"
+    ],
+    "summary": "Привязать или обновить аккаунт",
+    "description": "Данные входа передаются на сервер и в панели не сохраняются. Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/AccountInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/accounts/{account}": {
+   "delete": {
+    "tags": [
+     "Аккаунты"
+    ],
+    "summary": "Удалить аккаунт с сервера",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "account",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits": {
+   "get": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Выходы сервера и профили маршрутизации",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "warps",
+      "in": "query",
+      "description": "1 — добавить в targets WARP других серверов",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "exits": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Exit"
+           }
+          },
+          "default_exit": {
+           "type": "string"
+          },
+          "targets": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "type": "string"
+             },
+             "label": {
+              "type": "string"
+             },
+             "server_id": {
+              "type": "string"
+             }
+            }
+           },
+           "description": "Другие серверы панели, которые можно указать как выход: каскад создастся сам"
+          },
+          "routing_profiles": {
+           "type": "array",
+           "items": {
+            "allOf": [
+             {
+              "type": "object",
+              "properties": {
+               "id": {
+                "type": "string"
+               }
+              }
+             },
+             {
+              "$ref": "#/components/schemas/RoutingProfile"
+             }
+            ]
+           }
+          },
+          "supports": {
+           "type": "object",
+           "properties": {
+            "outbounds": {
+             "type": "boolean"
+            },
+            "routing": {
+             "type": "boolean"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Добавить выход",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "type": {
+          "type": "string",
+          "enum": [
+           "server",
+           "link",
+           "warp"
+          ]
+         },
+         "server": {
+          "type": "string",
+          "description": "Для server: ID другого сервера панели"
+         },
+         "link": {
+          "type": "string",
+          "description": "Для link: vless://, hysteria2:// или mrtt://"
+         }
+        },
+        "required": [
+         "type"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits/status": {
+   "get": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Состояние выходов",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "string",
+            "enum": [
+             "active",
+             "blocked",
+             "disabled",
+             "unknown"
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits/default": {
+   "put": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Выход по умолчанию",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "exit": {
+          "type": "string",
+          "description": "Пусто — сам сервер, иначе ID выхода или targets.id"
+         }
+        },
+        "required": [
+         "exit"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "default_exit": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits/{exit}/update": {
+   "post": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Обновить клиент каскада",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "exit",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits/{exit}/ping": {
+   "post": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Проверить выход",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "exit",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "url": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ms": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/exits/{exit}": {
+   "delete": {
+    "tags": [
+     "Каскад и исходящие"
+    ],
+    "summary": "Удалить выход",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "exit",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/routing": {
+   "post": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Создать профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RoutingProfile"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/routing/{profile}": {
+   "put": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Изменить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "profile",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RoutingProfile"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Удалить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "profile",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/local-proxy": {
+   "get": {
+    "tags": [
+     "Локальный прокси"
+    ],
+    "summary": "Профили SOCKS5",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "Локальный прокси"
+    ],
+    "summary": "Добавить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Proxy"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/local-proxy/{profile}": {
+   "put": {
+    "tags": [
+     "Локальный прокси"
+    ],
+    "summary": "Изменить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "profile",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Proxy"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "Локальный прокси"
+    ],
+    "summary": "Удалить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "profile",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/servers/{server}/local-proxy/active": {
+   "post": {
+    "tags": [
+     "Локальный прокси"
+    ],
+    "summary": "Включить профиль",
+    "description": "Нужен ключ с полным доступом.",
+    "parameters": [
+     {
+      "name": "server",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string",
+          "description": "Пусто — выключить"
+         }
+        },
+        "required": [
+         "id"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/geo": {
+   "get": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Базы GeoIP и GeoSite",
+    "description": "Подходит ключ только для просмотра.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "sources": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/geo/update": {
+   "post": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Обновить базы",
+    "description": "Нужен ключ с полным доступом.",
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "sources": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/geo/suggestions": {
+   "get": {
+    "tags": [
+     "Маршрутизация"
+    ],
+    "summary": "Подсказки категорий",
+    "description": "Подходит ключ только для просмотра.",
+    "parameters": [
+     {
+      "name": "prefix",
+      "in": "query",
+      "description": "Начало, например geosite:you",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Готово",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "suggestions": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "Ошибка",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "key": {
+    "type": "http",
+    "scheme": "bearer"
+   }
+  },
+  "schemas": {
+   "Error": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "object",
+      "properties": {
+       "code": {
+        "type": "string",
+        "description": "Постоянный код для программ: not_installed, host_key_unknown, busy и другие"
+       },
+       "message": {
+        "type": "string",
+        "description": "Текст для человека"
+       },
+       "details": {
+        "type": "object"
+       }
+      }
+     }
+    }
+   },
+   "Accounts": {
+    "type": "object",
+    "properties": {
+     "vk": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "max": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "description": "ID аккаунтов сервера по сервисам. Несколько ID одного сервиса делят потоки"
+   },
+   "Server": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "host": {
+      "type": "string"
+     },
+     "local": {
+      "type": "boolean",
+      "description": "VPS, на котором работает панель"
+     },
+     "country": {
+      "type": "string"
+     },
+     "ssh_login": {
+      "type": "string"
+     },
+     "ssh_port": {
+      "type": "integer"
+     },
+     "ssh_auth": {
+      "type": "string",
+      "enum": [
+       "password",
+       "key",
+       "none"
+      ]
+     },
+     "host_key": {
+      "type": "string"
+     },
+     "port": {
+      "type": "integer"
+     },
+     "api_port": {
+      "type": "integer"
+     },
+     "raw_port": {
+      "type": "integer"
+     },
+     "docker": {
+      "type": "boolean"
+     },
+     "dns1": {
+      "type": "string"
+     },
+     "dns2": {
+      "type": "string"
+     },
+     "dns_domain": {
+      "type": "string"
+     },
+     "installed": {
+      "type": "boolean"
+     },
+     "running_job": {
+      "type": "string"
+     }
+    }
+   },
+   "ServerInput": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "host": {
+      "type": "string",
+      "description": "IP или домен VPS"
+     },
+     "local": {
+      "type": "boolean",
+      "description": "true — этот же VPS, SSH не нужен. Только при добавлении"
+     },
+     "ssh_login": {
+      "type": "string",
+      "default": "root"
+     },
+     "ssh_port": {
+      "type": "integer",
+      "default": 22
+     },
+     "ssh_password": {
+      "type": "string"
+     },
+     "ssh_key": {
+      "type": "string",
+      "description": "Приватный ключ PEM/OpenSSH вместо пароля"
+     },
+     "ssh_key_passphrase": {
+      "type": "string"
+     },
+     "port": {
+      "type": "integer",
+      "default": 56000
+     },
+     "api_port": {
+      "type": "integer",
+      "default": 56002
+     },
+     "raw_port": {
+      "type": "integer",
+      "default": 56003
+     },
+     "docker": {
+      "type": "boolean"
+     },
+     "dns1": {
+      "type": "string",
+      "default": "1.1.1.1"
+     },
+     "dns2": {
+      "type": "string",
+      "default": "1.0.0.1"
+     },
+     "dns_domain": {
+      "type": "string",
+      "description": "Домен MDTT"
+     }
+    }
+   },
+   "Job": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "install",
+       "uninstall"
+      ]
+     },
+     "server_id": {
+      "type": "string"
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "running",
+       "done",
+       "failed",
+       "cancelled"
+      ]
+     },
+     "progress": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+     },
+     "message": {
+      "type": "string"
+     },
+     "warning": {
+      "type": "string"
+     }
+    }
+   },
+   "Config": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "label": {
+      "type": "string"
+     },
+     "password": {
+      "type": "string"
+     },
+     "link": {
+      "type": "string",
+      "description": "Ссылка mrtt://. Пусто с ключом только для просмотра"
+     },
+     "enabled": {
+      "type": "boolean"
+     },
+     "expires_at": {
+      "type": "integer",
+      "description": "Unix-время, 0 — бессрочно"
+     },
+     "max_devices": {
+      "type": "integer",
+      "description": "0 — без лимита"
+     },
+     "devices": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "active_devices": {
+      "type": "integer"
+     },
+     "subscriptions": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "down_bytes": {
+      "type": "integer"
+     },
+     "up_bytes": {
+      "type": "integer"
+     },
+     "accounts": {
+      "$ref": "#/components/schemas/Accounts"
+     },
+     "provider": {
+      "type": "string"
+     },
+     "exit": {
+      "type": "string"
+     },
+     "routing_profile": {
+      "type": "string"
+     }
+    }
+   },
+   "ConfigInput": {
+    "type": "object",
+    "properties": {
+     "label": {
+      "type": "string",
+      "description": "Кому выдан. Обязательно при создании"
+     },
+     "days": {
+      "type": "integer",
+      "description": "Срок в днях от сегодня, 0 — бессрочно"
+     },
+     "max_devices": {
+      "type": "integer",
+      "description": "0 — без лимита"
+     },
+     "enabled": {
+      "type": "boolean"
+     },
+     "accounts": {
+      "$ref": "#/components/schemas/Accounts"
+     },
+     "provider": {
+      "type": "string",
+      "enum": [
+       "vk",
+       "max"
+      ],
+      "description": "Сервис по умолчанию"
+     },
+     "exit": {
+      "type": "string",
+      "description": "Пусто — как на сервере, direct — сам сервер, иначе ID выхода или targets.id"
+     },
+     "routing_profile": {
+      "type": "string"
+     }
+    }
+   },
+   "Subscription": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "enabled": {
+      "type": "boolean"
+     },
+     "provider": {
+      "type": "string"
+     },
+     "max_devices": {
+      "type": "integer"
+     },
+     "expires_at": {
+      "type": "integer"
+     },
+     "devices": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "configs": {
+      "type": "integer"
+     },
+     "servers": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "server_id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "host": {
+         "type": "string"
+        },
+        "configs": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "accounts": {
+         "$ref": "#/components/schemas/Accounts"
+        }
+       }
+      }
+     },
+     "link": {
+      "type": "string",
+      "description": "Ссылка mrttsub://"
+     }
+    }
+   },
+   "SubscriptionInput": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "max_devices": {
+      "type": "integer",
+      "description": "0 — без лимита"
+     },
+     "days": {
+      "type": "integer",
+      "description": "0 — без собственного срока; не указано — не менять"
+     },
+     "provider": {
+      "type": "string",
+      "enum": [
+       "vk",
+       "max"
+      ]
+     },
+     "exit": {
+      "type": "string",
+      "description": "Выход для сервера из адреса запроса; не указано — не менять"
+     },
+     "servers": {
+      "type": "object",
+      "description": "Ключ — ID сервера. Список полный: сервер без конфигов выходит из подписки",
+      "additionalProperties": {
+       "type": "object",
+       "properties": {
+        "configs": {
+         "type": "array",
+         "items": {
+          "type": "string",
+          "description": "ID конфига"
+         }
+        },
+        "accounts": {
+         "$ref": "#/components/schemas/Accounts"
+        }
+       }
+      }
+     }
+    },
+    "required": [
+     "name",
+     "servers"
+    ]
+   },
+   "AccountInput": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "provider": {
+      "type": "string",
+      "enum": [
+       "vk",
+       "max"
+      ]
+     },
+     "cookies": {
+      "type": "string",
+      "description": "Для vk: заголовок Cookie"
+     },
+     "token": {
+      "type": "string"
+     },
+     "device_id": {
+      "type": "string"
+     },
+     "group_id": {
+      "type": "string"
+     },
+     "user_agent": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "id",
+     "provider"
+    ]
+   },
+   "BulkInput": {
+    "type": "object",
+    "properties": {
+     "accounts": {
+      "$ref": "#/components/schemas/Accounts"
+     },
+     "provider": {
+      "type": "string",
+      "enum": [
+       "vk",
+       "max"
+      ]
+     }
+    },
+    "required": [
+     "accounts",
+     "provider"
+    ]
+   },
+   "BulkResult": {
+    "type": "object",
+    "properties": {
+     "applied": {
+      "type": "integer"
+     },
+     "total": {
+      "type": "integer"
+     },
+     "failed": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "Exit": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "host": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "cascade",
+       "mrtt",
+       "vless",
+       "hy2",
+       "warp",
+       "remote-warp"
+      ]
+     },
+     "remote_id": {
+      "type": "string"
+     }
+    }
+   },
+   "RoutingProfile": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "rules": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "selectors": {
+         "type": "array",
+         "items": {
+          "type": "string",
+          "description": "Домен, IP, подсеть, geosite:… или geoip:…"
+         }
+        },
+        "exit": {
+         "type": "string",
+         "description": "direct — выход подключения, entry — сам сервер, block — блокировать, ID выхода или targets.id"
+        }
+       }
+      }
+     }
+    },
+    "required": [
+     "name",
+     "rules"
+    ]
+   },
+   "Proxy": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "port": {
+      "type": "integer",
+      "description": "Порт SOCKS5 на 127.0.0.1 сервера"
+     },
+     "username": {
+      "type": "string"
+     },
+     "password": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "port"
+    ]
+   }
+  }
+ }
+}
