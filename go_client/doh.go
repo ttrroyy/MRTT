@@ -144,8 +144,10 @@ func newDoHBootstrapDialer() *net.Dialer {
 	}
 }
 
-func newDoHHTTPClient() *http.Client {
-	bootstrap := newDoHBootstrapDialer()
+func newDoHHTTPClient(dial dnsDialer) *http.Client {
+	if dial == nil {
+		dial = newDoHBootstrapDialer().DialContext
+	}
 	transport := &http2.Transport{
 		IdleConnTimeout: 90 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
@@ -163,7 +165,7 @@ func newDoHHTTPClient() *http.Client {
 				cfg = cfg.Clone()
 			}
 			cfg.ServerName = serverName
-			conn, err := bootstrap.DialContext(ctx, network, addr)
+			conn, err := dial(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}

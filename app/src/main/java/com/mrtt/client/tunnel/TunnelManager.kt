@@ -797,6 +797,7 @@ object TunnelManager {
                     return@launch
                 }
                 if (!screenOn) writeGoCommand("SCREEN_OFF")
+                refreshDnsRules(appContext)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -933,6 +934,10 @@ object TunnelManager {
 
                 reader.forEachLine { line ->
                     if (process !== observedProcess) return@forEachLine
+                    if (line.startsWith("DNS_ASK|")) {
+                        answerDnsQuestion(observedProcess, line)
+                        return@forEachLine
+                    }
                     // Периодический сброс счетчиков ошибок (раз в 60 сек)
                     val now = System.currentTimeMillis()
                     if (now - lastResetTime > 60000) {
@@ -1631,6 +1636,7 @@ object TunnelManager {
             var zeroWorkersSince = 0L
             delay(10_000) // Даём 10 сек на старт
             while (isActive && running.value) {
+                refreshDnsRules(context)
                 val proc = process
                 if (proc != null && proc === rawSetupFailedProcess) {
                     // Мы сами погасили его из-за сбоя подъёма RAW: ошибку
@@ -2164,6 +2170,30 @@ object TunnelManager {
             if (expected == null || process !== expected || !expected.isAlive) return@synchronized false
             sendGoCommand(expected, command)
         }
+
+    /** Режим правил DNS, который уже знает текущий процесс. */
+    private var sentDnsRules: Pair<Process, Int>? = null
+
+    /** Сообщает ядру, спрашивать ли о запросах DNS (правила — [DnsRules]). */
+    internal fun refreshDnsRules(context: Context) {
+        val current = process ?: return
+        val mode = DnsRules.coreMode(context)
+        synchronized(goStdinLock) {
+            val known = sentDnsRules?.takeIf { it.first === current }?.second ?: 0
+            if (known != mode && writeGoCommand("DNS_RULES|$mode", current)) sentDnsRules = current to mode
+        }
+    }
+
+    private fun answerDnsQuestion(asked: Process, line: String) {
+        val context = lastContext?.get() ?: return
+        scope.launch(Dispatchers.Default) {
+            val answer = try {
+                DnsRules.answer(context, line)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { "pass" }
+            writeGoCommand("DNS_ANSWER|${line.split('|')[1]}|$answer", asked)
+        }
+    }
 
     private fun sendGoCommand(proc: Process, command: String): Boolean {
         if ('\r' in command || '\n' in command) return false

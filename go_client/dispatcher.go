@@ -314,6 +314,9 @@ func (d *Dispatcher) readLoop() {
 			}
 		}
 
+		if d.tunFile != nil && dnsRulesMode.Load() != dnsRulesOff && d.handleDNSRules(buf[:n], tunnelDNSRules) {
+			continue
+		}
 		d.dispatchPacket(buf[:n])
 	}
 }
@@ -472,6 +475,9 @@ func (d *Dispatcher) writeLoop() {
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
 					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+				}
+				if dnsRulesMode.Load() == dnsRulesPerApp {
+					clearPacketDNSTTL(pkt)
 				}
 				if _, err := d.tunFile.Write(pkt); err != nil {
 					if d.ctx.Err() != nil {

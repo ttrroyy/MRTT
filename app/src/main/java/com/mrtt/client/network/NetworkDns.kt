@@ -34,6 +34,12 @@ object NetworkDns {
             .distinct()
     }
 
+    /** Сервер из системного «Персонального DNS», если он задан вручную: такие запросы идут мимо наших правил. */
+    fun strictPrivateDns(context: Context): String? {
+        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        return runCatching { underlyingNetwork(cm)?.let(cm::getLinkProperties)?.privateDnsServerName }.getOrNull()
+    }
+
     /**
      * Сеть, через которую реально идёт трафик приложения. Приложение
      * исключено из VPN, поэтому для него activeNetwork — это и есть

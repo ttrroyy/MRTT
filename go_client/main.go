@@ -139,7 +139,8 @@ func main() {
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") {
+			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
+				!strings.HasPrefix(line, "DNS_ANSWER|") {
 				log.Printf("[STDIN] %s", line)
 			}
 			switch {
@@ -148,6 +149,10 @@ func main() {
 				case httpPingCommands <- strings.TrimPrefix(line, "HTTP_PING|"):
 				default:
 				}
+			case strings.HasPrefix(line, "DNS_ANSWER|"):
+				tunnelDNSRules.answer(strings.TrimPrefix(line, "DNS_ANSWER|"))
+			case strings.HasPrefix(line, "DNS_RULES|"):
+				setDNSRulesMode(strings.TrimPrefix(line, "DNS_RULES|"))
 			case line == "PAUSE":
 				atomic.StoreInt32(&pauseFlag, 1)
 			case line == "RESUME":
@@ -550,6 +555,7 @@ func main() {
 					}
 				}
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
+				tunnelDNSRules.setServers(dnsCSV)
 				disp.AttachTUN(tunFile)
 				if *httpSocket != "" {
 					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {

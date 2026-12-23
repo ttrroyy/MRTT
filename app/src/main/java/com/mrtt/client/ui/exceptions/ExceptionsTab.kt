@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Language
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -79,7 +80,7 @@ object AppCache {
     var cachedList: List<AppItem>? = null
 }
 
-private enum class ExceptionsPane { Overview, Routes, Apps }
+private enum class ExceptionsPane { Overview, Routes, Apps, Dns }
 
 private val BypassCardShape = RoundedCornerShape(24.dp)
 private val BypassControlShape = RoundedCornerShape(14.dp)
@@ -324,9 +325,12 @@ fun ExceptionsTab() {
             busy = shareBusy || bypassBusy,
             onApps = { pane = ExceptionsPane.Apps },
             onRoutes = { pane = ExceptionsPane.Routes },
+            onDns = { pane = ExceptionsPane.Dns },
             onExport = { showExportDialog = true },
             onImport = { importLauncher.launch("*/*") },
         )
+    } else if (pane == ExceptionsPane.Dns) {
+        DnsRulesPane(appsList) { pane = ExceptionsPane.Overview }
     } else Column(
         modifier = Modifier
             .fillMaxSize()
@@ -394,7 +398,7 @@ fun ExceptionsTab() {
             shadowElevation = 0.dp
         ) {
             when (pane) {
-                ExceptionsPane.Overview -> Unit
+                ExceptionsPane.Overview, ExceptionsPane.Dns -> Unit
                 ExceptionsPane.Routes -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
@@ -1135,6 +1139,7 @@ private fun RoutingOverview(
     busy: Boolean,
     onApps: () -> Unit,
     onRoutes: () -> Unit,
+    onDns: () -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
 ) {
@@ -1145,6 +1150,7 @@ private fun RoutingOverview(
         RoutingCard("Маршрутизация приложений", "$listName: $apps исключено", Icons.Filled.Apps, "Список приложений", onApps)
         RoutingCard("Маршрутизация доменов", "$listName: $domains доменов исключено", Icons.Filled.Language, "Список доменов", onRoutes)
         RoutingCard("Маршрутизация адресов", "$listName: $addresses исключено", Icons.Filled.Dns, "Список адресов", onRoutes)
+        RoutingCard("Реклама и DNS", "Блокировка рекламы, свой DNS для сайтов и приложений", Icons.Filled.Block, "Открыть", onDns)
         AppSectionCard(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Импорт и экспорт правил", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Text("Резервное копирование и перенос настроек", style = MaterialTheme.typography.bodyMedium,
