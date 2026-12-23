@@ -71,6 +71,21 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun everyFailedSiteIsAskedAgain() {
+        val hosts = List(2001) { "site$it.example" }
+        val attempts = hashMapOf<String, Long>()
+        val passes = (1L..4L).map { time ->
+            BypassRoutes.lookupOrder(hosts) { attempts[it] ?: 0L }.take(2000).onEach { attempts[it] = time }
+        }
+        assertEquals(hosts.take(2000), passes[0])
+        for (pass in 1..3) {
+            assertEquals("pass $pass", (hosts - passes[pass - 1].toSet()).single(), passes[pass].first())
+        }
+        assertEquals(hosts.toSet(), passes.take(2).flatten().toSet())
+        assertEquals(hosts.toSet(), passes.drop(2).flatten().toSet())
+    }
+
+    @Test
     fun readyListsAreValidDomains() {
         for (preset in RuDomainLists.presets) {
             assertTrue(preset.domains.isNotEmpty())

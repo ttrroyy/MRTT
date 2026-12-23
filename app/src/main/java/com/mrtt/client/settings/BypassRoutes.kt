@@ -39,7 +39,10 @@ object BypassRoutes {
     private const val MAX_EXCLUDE_PREFIXES = 400
     /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
     private const val MAX_ALLOWED_PREFIXES = 2000
-    /** Android 13+: столько сетей VpnService принимает через excludeRoute (≈280 КБ в Binder). */
+    /**
+     * Android 13+: сколько сетей передаём через excludeRoute. Число наше, с запасом до предела
+     * Binder (около 1 МБ на вызов); при отказе RawTunVpnService уменьшает его вдвое.
+     */
     internal const val MAX_NATIVE_EXCLUDES = 4096
     /** Записей одной категории GeoIP/GeoSite. */
     private const val MAX_GEO_ENTRIES = 65_536
@@ -57,8 +60,8 @@ object BypassRoutes {
     private val lookups = ConcurrentHashMap<String, Deferred<Set<Ipv4Cidr>>>()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val lookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_PARALLEL_DNS))
-    /** Домены, у которых в этот запуск не нашлось адреса: они не должны занимать очередь каждый раз. */
-    private val failed = ConcurrentHashMap.newKeySet<String>()
+    /** Когда у домена в последний раз не нашлось адреса. */
+    private val failedAt = ConcurrentHashMap<String, Long>()
     private val diskLock = Any()
     private var diskLoaded = false
 
@@ -234,15 +237,19 @@ object BypassRoutes {
      */
     private suspend fun resolveMany(app: Context, goDnsArg: String, hosts: Set<String>, waitMs: Long): Set<String> {
         val now = System.currentTimeMillis()
-        val stale = hosts.filter { host -> resolveCache["$goDnsArg|$host"]?.let { now - it.first < RESOLVE_TTL_MS } != true }
-            // Сначала домены, о которых ещё не спрашивали, затем устаревшие, затем неудачные.
-            .sortedBy { "$goDnsArg|$it".let { key -> if (key in failed) 2 else if (resolveCache[key] != null) 1 else 0 } }
+        // Неудачи доменов из прежнего списка больше не нужны.
+        failedAt.keys.retainAll(hosts.mapTo(hashSetOf<String>()) { "$goDnsArg|$it" })
+        val stale = lookupOrder(hosts.filter { host ->
+            resolveCache["$goDnsArg|$host"]?.let { now - it.first < RESOLVE_TTL_MS } != true
+        }) { host -> "$goDnsArg|$host".let { key -> failedAt[key] ?: resolveCache[key]?.first ?: 0L } }
         val jobs = stale.take(MAX_LOOKUPS_PER_BUILD).associateWith { host ->
             val key = "$goDnsArg|$host"
             lookups.computeIfAbsent(key) {
                 lookupScope.async {
                     try {
-                        resolveHosts(goDnsArg, listOf(host)).also { if (it.isEmpty()) failed.add(key) else failed.remove(key) }
+                        resolveHosts(goDnsArg, listOf(host)).also {
+                            if (it.isEmpty()) failedAt.put(key, System.currentTimeMillis()) else failedAt.remove(key)
+                        }
                     } finally { lookups.remove(key) }
                 }
             }
@@ -254,8 +261,16 @@ object BypassRoutes {
         }
         val skipped = stale.drop(MAX_LOOKUPS_PER_BUILD)
         return (jobs.filterValues { !it.isCompleted }.keys + skipped)
-            .filterTo(hashSetOf<String>()) { "$goDnsArg|$it".let { key -> resolveCache[key] == null && key !in failed } }
+            .filterTo(hashSetOf<String>()) { "$goDnsArg|$it".let { key -> resolveCache[key] == null && failedAt[key] == null } }
     }
+
+    /**
+     * Очередь запросов DNS: сначала домены, о которых ещё не спрашивали, затем те, кого спрашивали
+     * раньше других. Так за несколько построений очередь доходит до каждого. Время берётся один
+     * раз: фоновые запросы меняют его прямо во время сортировки.
+     */
+    internal fun lookupOrder(hosts: List<String>, lastAttempt: (String) -> Long): List<String> =
+        hosts.map { it to lastAttempt(it) }.sortedBy { it.second }.map { it.first }
 
     private fun loadDiskCache(app: Context) = synchronized(diskLock) {
         if (diskLoaded) return@synchronized
@@ -277,7 +292,8 @@ object BypassRoutes {
     private fun saveDiskCache(app: Context) = synchronized(diskLock) {
         runCatching {
             val oldest = System.currentTimeMillis() - DISK_TTL_MS
-            val text = resolveCache.entries.filter { it.value.first > oldest && '\t' !in it.key && '\n' !in it.key }
+            resolveCache.entries.removeAll { it.value.first <= oldest }
+            val text = resolveCache.entries.filter { '\t' !in it.key && '\n' !in it.key }
                 .joinToString("\n") { (key, value) -> "$key\t${value.first}\t${value.second.joinToString(",")}" }
             val temp = File(app.cacheDir, "$DISK_CACHE.tmp")
             temp.writeText(text)
