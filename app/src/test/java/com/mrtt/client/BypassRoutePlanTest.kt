@@ -1,0 +1,72 @@
+package com.mrtt.client
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BypassRoutePlanTest {
+    private fun ip(value: Long, prefix: Int = 32) = Ipv4Cidr(value, prefix)
+    private fun covers(routes: List<Ipv4Cidr>, address: Long) = routes.any { it.contains(ip(address)) }
+
+    /** Разрозненные адреса: дополнение к каждому дробит всё пространство. */
+    private val scattered = (1L..3000L).map { ip(it * 1_000_003L) }
+
+    @Test
+    fun smallListKeepsTheOldRoutes() {
+        val hole = ip(0x01020304)
+        val plan = BypassRoutes.planRoutes(listOf(hole), emptyList(), native = true)
+        assertTrue(plan.excluded.isEmpty())
+        assertFalse(plan.truncated)
+        assertFalse(covers(plan.allowed, hole.network))
+        assertTrue(covers(plan.allowed, hole.network + 1) && covers(plan.allowed, 0xFFFFFFFFL))
+    }
+
+    @Test
+    fun largeListGoesToTheSystemWhole() {
+        val plan = BypassRoutes.planRoutes(scattered, emptyList(), native = true)
+        assertEquals(listOf(Ipv4Cidr.ALL), plan.allowed)
+        assertEquals(scattered.toSet(), plan.excluded.toSet())
+        assertFalse(plan.truncated)
+    }
+
+    @Test
+    fun oldAndroidDropsExtraHolesNotTunnelRoutes() {
+        val plan = BypassRoutes.planRoutes(scattered, emptyList(), native = false)
+        assertTrue(plan.truncated && plan.applied in 1 until scattered.size && plan.allowed.size <= 2000)
+        scattered.forEachIndexed { index, hole -> assertEquals(index >= plan.applied, covers(plan.allowed, hole.network)) }
+        assertTrue(covers(plan.allowed, 0xFFFFFFFFL))
+    }
+
+    @Test
+    fun ownRulesComeBeforeGeoAndGeoIsCollapsed() {
+        val own = ip(0x01020304)
+        val geo = (0L until 5000L).map { ip(0x20000000L + it * 0x10000L * 2, 24) } + ip(0x0A000000, 9) + ip(0x0A800000, 9)
+        val plan = BypassRoutes.planRoutes(listOf(own), geo, native = true)
+        assertTrue(plan.truncated)
+        assertEquals(BypassRoutes.MAX_NATIVE_EXCLUDES, plan.excluded.size)
+        assertEquals(listOf(own, ip(0x0A000000, 8)), plan.excluded.take(2))
+    }
+
+    @Test
+    fun tunnelDnsInsideGeoNetworkStaysInTheTunnel() {
+        val dns = ip(0x4D580808)
+        val network = ip(0x4D580000, 18)
+        assertEquals(listOf(dns), BypassRoutes.planRoutes(emptyList(), listOf(network), true, listOf(dns)).kept)
+        // Пользователь сам исключил сеть с этим DNS.
+        assertTrue(BypassRoutes.planRoutes(listOf(network), listOf(network), true, listOf(dns)).kept.isEmpty())
+    }
+
+    @Test
+    fun wholeSpaceExcludedFallsBackToFullTunnel() {
+        assertEquals(listOf(Ipv4Cidr.ALL), BypassRoutes.planRoutes(listOf(Ipv4Cidr.ALL), emptyList(), true).allowed)
+    }
+
+    @Test
+    fun readyListsAreValidDomains() {
+        for (preset in RuDomainLists.presets) {
+            assertTrue(preset.domains.isNotEmpty())
+            assertEquals(preset.domains, BypassRoutes.parseRules(preset.domains.joinToString("\n")))
+        }
+    }
+}

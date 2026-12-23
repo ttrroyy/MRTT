@@ -55,6 +55,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
+import com.mrtt.client.RuDomainLists
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
 import kotlinx.coroutines.Dispatchers
@@ -109,9 +110,16 @@ fun ExceptionsTab() {
     val savedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle(initialValue = "")
     val isRawTunMode = true
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
-    val bypassRules = remember(savedBypass) {
-        BypassRoutes.limitRules(BypassRoutes.parseRules(savedBypass))
+    // Список бывает на десятки тысяч строк, поэтому разбирается не на главном потоке.
+    val parsedBypass by produceState<Pair<String, List<String>>?>(null, savedBypass) {
+        value = withContext(Dispatchers.Default) {
+            savedBypass to BypassRoutes.limitRules(BypassRoutes.parseRules(savedBypass))
+        }
     }
+    val bypassRules = parsedBypass?.second.orEmpty()
+    val bypassReady = parsedBypass?.first == savedBypass
+    val addressRules = remember(bypassRules) { bypassRules.count { BypassRoutes.isAddressRule(it) } }
+    var showReadyLists by remember { mutableStateOf(false) }
     var newRule by remember { mutableStateOf("") }
     var bypassHint by remember { mutableStateOf<String?>(null) }
     var bypassBusy by remember { mutableStateOf(false) }
@@ -135,9 +143,8 @@ fun ExceptionsTab() {
                 val capped = BypassRoutes.limitRules(rules)
                 val raw = capped.joinToString("\n")
                 settingsStore.saveBypassRoutes(raw)
-                BypassRoutes.clearResolveCache()
                 val result = withContext(Dispatchers.IO) {
-                    BypassRoutes.buildAllowedIps(raw, context)
+                    BypassRoutes.buildAllowedIps(raw, context, BypassRoutes.EDIT_DNS_WAIT_MS)
                 }
                 bypassHint = when {
                     result.geoErrors.isNotEmpty() -> result.geoErrors.take(2).joinToString("\n")
@@ -145,6 +152,8 @@ fun ExceptionsTab() {
                         "Не резолвится: ${result.unresolved.take(2).joinToString()}"
                     result.truncated ->
                         "Список урезан — слишком много адресов"
+                    result.pending > 0 ->
+                        "Ещё определяются адреса: ${result.pending}. Они войдут в следующее подключение"
                     isRawTunMode && tunnelRunning ->
                         "Список применится при следующем подключении"
                     capped.isEmpty() -> null
@@ -161,7 +170,7 @@ fun ExceptionsTab() {
 
     fun addBypassRule() {
         val rule = newRule.trim()
-        if (rule.isEmpty() || bypassBusy) return
+        if (rule.isEmpty() || bypassBusy || !bypassReady) return
         if (bypassRules.any { it.equals(rule, ignoreCase = true) }) {
             bypassHint = "Уже в списке"
             newRule = ""
@@ -176,7 +185,7 @@ fun ExceptionsTab() {
     }
 
     fun removeBypassRule(rule: String) {
-        if (bypassBusy) return
+        if (bypassBusy || !bypassReady) return
         persistBypass(bypassRules.filterNot { it == rule })
     }
 
@@ -310,8 +319,8 @@ fun ExceptionsTab() {
         RoutingOverview(
             listName = if (isWhitelist) "Белый список" else "Чёрный список",
             apps = selectedPackages.size,
-            domains = bypassRules.count { !BypassRoutes.isAddressRule(it) },
-            addresses = bypassRules.count { BypassRoutes.isAddressRule(it) },
+            domains = bypassRules.size - addressRules,
+            addresses = addressRules,
             busy = shareBusy || bypassBusy,
             onApps = { pane = ExceptionsPane.Apps },
             onRoutes = { pane = ExceptionsPane.Routes },
@@ -403,6 +412,11 @@ fun ExceptionsTab() {
                                 color = colors.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
+                            TextButton(
+                                onClick = { showReadyLists = true },
+                                enabled = !bypassBusy && bypassReady,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) { Text("Готовые списки", style = MaterialTheme.typography.labelLarge) }
                             if (bypassRules.isNotEmpty()) {
                                 TextButton(
                                     onClick = { showClearConfirm = true },
@@ -607,6 +621,35 @@ fun ExceptionsTab() {
         }
     }
 
+    if (showReadyLists) {
+        val present = remember(bypassRules) { bypassRules.mapTo(hashSetOf<String>()) { it.lowercase() } }
+        MrttDialog(
+            onDismissRequest = { showReadyLists = false },
+            title = { Text("Российские сайты") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(RuDomainLists.presets, key = { it.name }) { preset ->
+                        val missing = preset.domains.filter { it !in present }
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(preset.name, style = MaterialTheme.typography.bodyLarge)
+                                Text(preset.description, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            TextButton(enabled = missing.isNotEmpty() && !bypassBusy && bypassReady, onClick = {
+                                showReadyLists = false
+                                persistBypass(bypassRules + missing)
+                            }) { Text(if (missing.isEmpty()) "Есть" else "+${missing.size}") }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showReadyLists = false }) { Text("Закрыть") } }
+        )
+    }
+
     if (showClearConfirm) {
         MrttDialog(
             onDismissRequest = { showClearConfirm = false },
@@ -752,7 +795,7 @@ fun ExceptionsTab() {
                                 ) {
                                     withContext(Dispatchers.IO) {
                                         val raw = settingsStore.bypassRoutes.first()
-                                        BypassRoutes.buildAllowedIps(raw, context)
+                                        BypassRoutes.buildAllowedIps(raw, context, BypassRoutes.EDIT_DNS_WAIT_MS)
                                     }
                                 } else null
                                 // Иначе остаётся старая подсказка «Обход сайтов выключен»

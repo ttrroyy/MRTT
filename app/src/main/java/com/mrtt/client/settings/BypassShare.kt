@@ -121,7 +121,6 @@ object BypassShare {
             val rules = BypassRoutes.limitRules(parsed)
             if (rules.isEmpty()) throw IllegalArgumentException("Пустой или неизвестный файл обхода")
             settings.saveBypassRoutes(rules.joinToString("\n"))
-            BypassRoutes.clearResolveCache()
             return@withContext ImportResult(
                 routes = rules.size,
                 apps = 0,
@@ -148,7 +147,6 @@ object BypassShare {
                 val parsed = BypassRoutes.parseRules(root.optString("bypassRoutes", ""))
                 val routes = BypassRoutes.limitRules(parsed)
                 settings.saveBypassRoutes(routes.joinToString("\n"))
-                BypassRoutes.clearResolveCache()
                 routesCount = routes.size
                 truncated = parsed.size > routes.size
             }

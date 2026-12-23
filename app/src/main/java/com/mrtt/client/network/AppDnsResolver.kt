@@ -34,6 +34,9 @@ object AppDnsResolver {
     /** Доп. UDP DNS: браузер часто резолвит не через «DNS для VK». */
     private val bypassExtraUdpServers = listOf("1.1.1.1", "8.8.8.8")
 
+    // Общий пул соединений: список обхода спрашивает сотни доменов подряд.
+    private val dohClient = OkHttpClient()
+
     private fun isUdpServerReachable(serverIp: String): Boolean {
         val now = System.currentTimeMillis()
         val cached = udpReachabilityCache[serverIp]
@@ -152,7 +155,7 @@ object AppDnsResolver {
         val txId = Random.nextInt(0, 0x10000)
         val query = buildDnsQuery(txId, hostname)
         val timeout = timeoutMs.coerceIn(500, 8000).toLong()
-        val client = OkHttpClient.Builder()
+        val client = dohClient.newBuilder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(timeout, TimeUnit.MILLISECONDS)
             .readTimeout(timeout, TimeUnit.MILLISECONDS)

@@ -52,7 +52,23 @@ class RawTunVpnService : VpnService() {
         }
         diag("VpnService.prepare() OK — permission already granted")
 
+        // Исключения через excludeRoute система принимает не все на любой прошивке:
+        // при отказе строим заново с меньшим числом.
+        var excludeLimit = Int.MAX_VALUE
+        while (true) try {
+            return establishOnce(ip, dnsCsv, mtu, routing, excludeLimit)
+        } catch (e: ExcludesRefused) {
+            if (e.count <= 256) throw IllegalStateException("Android не применил маршруты обхода", e.cause)
+            excludeLimit = e.count / 2
+            diag("Android отказал при ${e.count} исключениях, повторяю с $excludeLimit", isError = true)
+        }
+    }
+
+    private class ExcludesRefused(val count: Int, cause: Throwable?) : Exception(cause)
+
+    private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int): ParcelFileDescriptor {
         val builder = Builder()
+        var excluded = emptyList<Ipv4Cidr>()
         runCatching {
             builder.setSession("MRTT")
             diag("Builder.setSession OK")
@@ -90,7 +106,9 @@ class RawTunVpnService : VpnService() {
 
         val routes = if (routing.isEmpty()) {
             applyAppFilters(builder)
-            localAllowedIps()
+            val plan = localRoutes(dnsServers)
+            excluded = plan.excluded.take(excludeLimit)
+            (listOf(plan.allowedIps.ifBlank { "0.0.0.0/0" }) + plan.kept).joinToString(", ")
         } else {
             require(routing.length <= 32_768) { "Недопустимый размер App routing" }
             val rule = org.json.JSONObject(java.util.Base64.getDecoder().decode(routing).toString(Charsets.UTF_8))
@@ -118,12 +136,25 @@ class RawTunVpnService : VpnService() {
             }
         }
 
+        if (excluded.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                for (hole in excluded) {
+                    val (address, prefix) = hole.toString().split('/')
+                    builder.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(address), prefix.toInt()))
+                }
+            } catch (e: Exception) {
+                throw ExcludesRefused(excluded.size, e)
+            }
+            diag("Builder.excludeRoute: ${excluded.size} сетей")
+        }
+
         val previousTun = tunFd
         diag("Calling Builder.establish()...")
         val pfd = try {
             builder.establish()
         } catch (e: Exception) {
             diag("Builder.establish() THREW: ${e.javaClass.simpleName}: ${e.message}", isError = true)
+            if (excluded.isNotEmpty()) throw ExcludesRefused(excluded.size, e)
             throw e
         }
         if (pfd == null) {
@@ -150,24 +181,22 @@ class RawTunVpnService : VpnService() {
      * маршрутов уже установленного интерфейса. Если список меняют при
      * активном Raw-туннеле, применится только при следующем подключении.
      */
-    private fun localAllowedIps(): String {
+    private fun localRoutes(dnsServers: List<String>): BypassRoutes.BuildResult {
+        val full = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false)
         if (FORCE_FULL_TUNNEL) {
             diag("FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-            return "0.0.0.0/0"
+            return full
         }
         val store = SettingsStore(applicationContext)
         val raw = runBlocking(Dispatchers.IO) { store.bypassRoutes.first() }
-        diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw}")
-        if (raw.isBlank()) return "0.0.0.0/0"
-        val result = BypassRoutes.buildAllowedIps(raw, applicationContext)
-        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved} geoErrors=${result.geoErrors}")
-        if (result.unresolved.isNotEmpty()) {
-            Log.w(TAG, "Bypass unresolved: ${result.unresolved.joinToString()}")
-        }
+        diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw.take(500)}")
+        if (raw.isBlank()) return full
+        val result = BypassRoutes.buildAllowedIps(raw, applicationContext, protectedIps = dnsServers)
+        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} native=${result.excluded.size} truncated=${result.truncated} pending=${result.pending} unresolved=${result.unresolved.size} ${result.unresolved.take(10)} geoErrors=${result.geoErrors}")
         if (result.truncated) {
             Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
         }
-        return result.allowedIps.ifBlank { "0.0.0.0/0" }
+        return result
     }
 
     private fun applyAppFilters(builder: Builder) {

@@ -205,14 +205,14 @@ internal class GeoDatabases(context: Context) {
             .also { tagCache[key] = stamp to it }
     }
 
-    fun entries(selector: String, limit: Int): List<String> {
+    fun entries(selector: String, limit: Int, truncate: Boolean = false): List<String> {
         val parts = selector.lowercase().split(':')
         require(parts.size in 2..3)
         val kind = GeoKind.entries.first { it.prefix == parts.first() }
         val candidates = sources().filter { it.kind == kind && (parts.size == 2 || it.id == parts[1]) && installed(it) }
         check(candidates.isNotEmpty()) { "Сначала загрузите базу ${kind.label}" }
         for (source in candidates) {
-            val result = file(source).mapGeo { GeoDat.entries(it, kind, parts.last(), limit) }
+            val result = file(source).mapGeo { GeoDat.entries(it, kind, parts.last(), limit, truncate) }
             if (result != null) return result
         }
         error("Нет категории $selector в установленных геобазах")
@@ -309,7 +309,8 @@ internal object GeoDat {
     fun tags(data: ByteBuffer): Set<String> = fields(data).filter { it.number == 1 && it.length > 0 }
         .mapNotNull { tag(data, it) }.toSet()
 
-    fun entries(data: ByteBuffer, kind: GeoKind, tag: String, limit: Int): List<String>? {
+    /** Больше [limit] записей — ошибка, а с [truncate] только первые [limit]. */
+    fun entries(data: ByteBuffer, kind: GeoKind, tag: String, limit: Int, truncate: Boolean = false): List<String>? {
         val category = fields(data).firstOrNull { it.number == 1 && it.length > 0 && tag(data, it) == tag } ?: return null
         val results = linkedSetOf<String>()
         for (item in children(data, category)) {
@@ -333,6 +334,7 @@ internal object GeoDat {
                     if (type == 2L) "*.$host" else host
                 }
             }
+            if (truncate && results.size == limit) break
             results += result
             check(results.size <= limit) { "Категория $tag содержит больше $limit записей" }
         }
