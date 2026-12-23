@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,12 +30,13 @@ type vkSessionTokens struct {
 }
 
 type vkSessionToken struct {
-	value string
-	at    time.Time
+	value   string
+	cookies [sha256.Size]byte // the session it was taken from
+	at      time.Time
 }
 
 func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies string, fresh bool) (string, error) {
-	cache := &p.vkTokens
+	cache, session := &p.vkTokens, sha256.Sum256([]byte(cookies))
 	for {
 		cache.mu.Lock()
 		if cache.tokens == nil {
@@ -51,7 +53,7 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 				return "", ctx.Err()
 			}
 		}
-		if cached, ok := cache.tokens[id]; ok && !fresh && time.Since(cached.at) < vkSessionTokenTTL {
+		if cached, ok := cache.tokens[id]; ok && !fresh && cached.cookies == session && time.Since(cached.at) < vkSessionTokenTTL {
 			cache.mu.Unlock()
 			return cached.value, nil
 		}
@@ -72,7 +74,7 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 		token, err := p.vkWebToken(ctx, domain, cookies)
 		if err == nil {
 			cache.mu.Lock()
-			cache.tokens[id] = vkSessionToken{token, time.Now()}
+			cache.tokens[id] = vkSessionToken{token, session, time.Now()}
 			cache.mu.Unlock()
 			return token, nil
 		}

@@ -136,7 +136,7 @@ func (p *accountBindingProvider) postProviderForm(ctx context.Context, endpoint,
 	}
 	code := strings.Trim(string(refusal.Code), `"`)
 	// VK answers 951; MAX answers 300 "not.found.conversation" once the call has ended.
-	if method == "vchat.getConversationParams" && (code == "951" || code == "300" && strings.Contains(refusal.Message, "not.found")) {
+	if method == "vchat.getConversationParams" && conversationGone(code, refusal.Message) {
 		return nil, errCallsGone
 	}
 	for _, field := range []string{"error", "error_code", "error_msg"} {
@@ -150,6 +150,16 @@ func (p *accountBindingProvider) postProviderForm(ctx context.Context, endpoint,
 		}
 	}
 	return out, nil
+}
+
+// conversationGone recognizes the end of a call in the spellings Calls uses:
+// "not.found.conversation", "Conversation not found", "conversation_gone".
+func conversationGone(code, message string) bool {
+	if code == "951" {
+		return true
+	}
+	message = strings.NewReplacer("_", ".", "-", ".", " ", ".").Replace(strings.ToLower(message))
+	return code == "300" && (strings.Contains(message, "not.found") || strings.Contains(message, "conversation.gone"))
 }
 
 func parseCallsTURNParameters(response map[string]json.RawMessage) bindingLease {

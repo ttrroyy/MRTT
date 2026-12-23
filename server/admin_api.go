@@ -547,6 +547,10 @@ func handleAdminDeletePassword(w http.ResponseWriter, r *http.Request) {
 	disconnectCredentialConnections(pass)
 	serverWrapKeys.RemovePassword(pass)
 	dbMutex.Unlock()
+	// The config is already gone, so a busy registry is no reason to report a failure.
+	if err := revokeConfigBindings(turnBindingsPath, pass); err != nil {
+		log.Printf("[TURN] Привязка удалённого конфига не снята: %v", err)
+	}
 
 	writeAdminJSON(w, http.StatusOK, map[string]bool{"success": true})
 }

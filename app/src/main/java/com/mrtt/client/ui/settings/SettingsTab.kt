@@ -408,7 +408,7 @@ private fun SocksOptions(store: SettingsStore, enabled: Boolean) {
 /** Через какие DNS-серверы MDTT получает TURN, когда VPS напрямую недоступен. */
 internal val dnsOptions = listOf("operator" to "Оператор", "yandex" to "Яндекс", "cloudflare" to "Cloudflare",
     "google" to "Google", "doh-yandex" to "Яндекс (DoH)", "doh-cloudflare" to "Cloudflare (DoH)",
-    "doh-google" to "Google (DoH)", "custom" to "Свой DNS")
+    "doh-google" to "Google (DoH)") + SettingsStore.EXTRA_DNS.map { (id, dns) -> id to dns.title } + ("custom" to "Свой DNS")
 
 @Composable
 private fun MdttDnsChoice(store: SettingsStore, enabled: Boolean) {

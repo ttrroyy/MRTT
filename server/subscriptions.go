@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
@@ -180,6 +181,13 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if !adminJSON(w, r, &in) {
 		return
 	}
+	// Runs after dbMutex is released: waiting for the registry must not hold up TURN checks.
+	var revoked []string
+	defer func() {
+		if err := revokeConfigBindings(turnBindingsPath, revoked...); err != nil {
+			log.Printf("[TURN] Привязки удалённых конфигов подписки не сняты: %v", err)
+		}
+	}()
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	if r.Method == http.MethodGet {
@@ -386,6 +394,9 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		if updated := db.Passwords[pass]; updated == nil || updated.IsDeactivated {
 			disconnectCredentialConnections(pass)
 			serverWrapKeys.RemovePassword(pass)
+			if updated == nil {
+				revoked = append(revoked, pass)
+			}
 		}
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"subscriptions": subscriptionViewsLocked()})

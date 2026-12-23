@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"net"
 	"sync"
 	"time"
@@ -68,22 +67,12 @@ type directConn struct {
 }
 
 func (c *directConn) Read(b []byte) (int, error) {
-	// wrapPacketConn.ReadFrom возвращает ошибку и на битый/нерасшифрованный
-	// пакет (обычное дело при потерях/переупорядочивании на мобильной сети),
-	// и на настоящий сбой сокета. Раньше любая из них рвала всю сессию —
-	// один битый пакет убивал воркера. Ретраим всё, кроме net.Error (реальная
-	// сетевая ошибка/таймаут/закрытие), как уже делает клиентский obfsDirectConn.Read.
-	for {
-		n, _, err := c.pc.ReadFrom(b)
-		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) {
-				return 0, err
-			}
-			continue
-		}
-		return n, nil
-	}
+	// Битые и повторные пакеты пропускает сам wrapPacketConn.ReadFrom, поэтому
+	// любая ошибка здесь — это сбой или закрытие соединения. Закрытое pion
+	// udp.Conn отвечает io.EOF (не net.Error) сразу, и повтор чтения занимал
+	// целое ядро, пока не истекал idleTimeout.
+	n, _, err := c.pc.ReadFrom(b)
+	return n, err
 }
 func (c *directConn) Write(b []byte) (int, error)        { return c.pc.WriteTo(b, c.addr) }
 func (c *directConn) Close() error                       { return c.pc.Close() }

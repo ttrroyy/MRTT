@@ -189,7 +189,7 @@ internal class PersonalMax(context: Context) {
             val nested = json.optJSONObject("error")
             val code = nested?.optString("error_code") ?: json.optString("error_code")
             val message = nested?.optString("error_msg") ?: json.optString("error_msg")
-            if (method == "vchat.getConversationParams" && (code == "951" || code == "300" && "not.found" in message)) throw CallGone()
+            if (method == "vchat.getConversationParams" && isConversationGone(code, message)) throw CallGone()
             check(nested == null && listOf("error", "error_code", "error_msg").all { json.optString(it) in listOf("", "null", "false", "0") }) {
                 "MAX отклонил операцию звонка. Проверьте группу и сессию."
             }
@@ -226,4 +226,11 @@ internal class PersonalMax(context: Context) {
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
     }
+}
+
+/** Звонок закончился: Calls пишет это как "not.found.conversation", "Conversation not found" или "conversation_gone". */
+internal fun isConversationGone(code: String, message: String): Boolean {
+    if (code == "951") return true
+    val text = message.lowercase().replace(Regex("[_\\- ]"), ".")
+    return code == "300" && ("not.found" in text || "conversation.gone" in text)
 }

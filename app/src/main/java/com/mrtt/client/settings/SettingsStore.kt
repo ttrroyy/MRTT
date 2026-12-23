@@ -245,9 +245,40 @@ class SettingsStore(context: Context) {
             return when (preset?.trim()?.lowercase()) {
                 "yandex", "cloudflare", "google", "custom", "operator",
                 "doh-yandex", "doh-cloudflare", "doh-google", "doh-custom" -> preset.trim().lowercase()
-                else -> "operator"
+                else -> preset?.trim()?.lowercase()?.takeIf(EXTRA_DNS::containsKey) ?: "operator"
             }
         }
+
+        /** Готовый DNS сверх основных. Ядро и чужие приложения его id не знают, им он уходит адресами. */
+        internal class ExtraDns(val title: String, val servers: List<String>) {
+            val isDoh get() = servers.first().startsWith("https://")
+            val arg get() = (if (isDoh) "doh:" else "custom:") + servers.joinToString(",")
+        }
+
+        internal val EXTRA_DNS: Map<String, ExtraDns> = linkedMapOf(
+            "yandex-safe" to ExtraDns("Яндекс безопасный", listOf("77.88.8.88", "77.88.8.2")),
+            "yandex-family" to ExtraDns("Яндекс семейный", listOf("77.88.8.7", "77.88.8.3")),
+            "nsdi" to ExtraDns("НСДИ", listOf("195.208.4.1", "195.208.5.1")),
+            "msk-ix" to ExtraDns("MSK-IX", listOf("62.76.76.62", "62.76.62.76")),
+            "comss" to ExtraDns("Comss.one", listOf("83.220.169.155", "212.109.195.93")),
+            "xbox" to ExtraDns("Xbox DNS", listOf("111.88.96.50", "111.88.96.51")),
+            "quad9" to ExtraDns("Quad9", listOf("9.9.9.9", "149.112.112.112")),
+            "adguard" to ExtraDns("AdGuard", listOf("94.140.14.14", "94.140.15.15")),
+            "adguard-unfiltered" to ExtraDns("AdGuard без фильтра", listOf("94.140.14.140", "94.140.14.141")),
+            "cloudflare-security" to ExtraDns("Cloudflare с защитой", listOf("1.1.1.2", "1.0.0.2")),
+            "opendns" to ExtraDns("OpenDNS", listOf("208.67.222.222", "208.67.220.220")),
+            "dns-sb" to ExtraDns("DNS.SB", listOf("185.222.222.222", "45.11.45.11")),
+            "controld" to ExtraDns("Control D", listOf("76.76.2.0", "76.76.10.0")),
+            "gcore" to ExtraDns("Gcore", listOf("95.85.95.85", "2.56.220.2")),
+            "cleanbrowsing" to ExtraDns("CleanBrowsing", listOf("185.228.168.9", "185.228.169.9")),
+            "doh-comss" to ExtraDns("Comss.one (DoH)", listOf("https://dns.comss.one/dns-query")),
+            "doh-xbox" to ExtraDns("Xbox DNS (DoH)", listOf("https://xbox-dns.ru/dns-query")),
+            "doh-quad9" to ExtraDns("Quad9 (DoH)", listOf("https://dns.quad9.net/dns-query")),
+            "doh-adguard" to ExtraDns("AdGuard (DoH)", listOf("https://dns.adguard-dns.com/dns-query")),
+            "doh-opendns" to ExtraDns("OpenDNS (DoH)", listOf("https://doh.opendns.com/dns-query")),
+            "doh-dns-sb" to ExtraDns("DNS.SB (DoH)", listOf("https://doh.dns.sb/dns-query")),
+            "doh-controld" to ExtraDns("Control D (DoH)", listOf("https://freedns.controld.com/p0")),
+        )
 
         fun isDohGoDnsPreset(preset: String?): Boolean {
             return normalizeGoDnsPreset(preset).startsWith("doh")
@@ -261,7 +292,7 @@ class SettingsStore(context: Context) {
             "doh-yandex" -> "https://common.dot.dns.yandex.net/dns-query"
             "doh-cloudflare" -> "https://cloudflare-dns.com/dns-query"
             "doh-google" -> "https://dns.google/dns-query"
-            else -> ""
+            else -> EXTRA_DNS[preset]?.servers?.joinToString(",").orEmpty()
         }
 
         /** DNS MDTT из профиля: operator, yandex, google, cloudflare или custom:IP,IP. */
@@ -282,7 +313,7 @@ class SettingsStore(context: Context) {
                 value.startsWith("doh:", ignoreCase = true) ->
                     normalizeGoDnsDohUrls(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "doh:$it" }
                 value.lowercase() in listOf("yandex", "cloudflare", "google", "operator", "doh-yandex", "doh-cloudflare", "doh-google") -> value.lowercase()
-                else -> null
+                else -> EXTRA_DNS[value.lowercase()]?.arg
             }
         }
 
@@ -341,6 +372,7 @@ class SettingsStore(context: Context) {
         )
 
         fun goDnsDisplay(preset: String, customRaw: String = ""): GoDnsDisplay {
+            EXTRA_DNS[preset.trim().lowercase()]?.let { return GoDnsDisplay(preset.trim().lowercase(), it.title, it.servers) }
             return when (normalizeGoDnsPreset(preset)) {
                 "cloudflare" -> GoDnsDisplay("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1"))
                 "google" -> GoDnsDisplay("google", "Google DNS", listOf("8.8.8.8", "8.8.4.4"))
@@ -367,6 +399,7 @@ class SettingsStore(context: Context) {
 
         fun goDnsDisplayFromArg(arg: String): GoDnsDisplay {
             val trimmed = arg.trim()
+            EXTRA_DNS.entries.find { it.value.arg == trimmed }?.let { return goDnsDisplay(it.key) }
             return when {
                 trimmed.startsWith("custom:", ignoreCase = true) ->
                     goDnsDisplay("custom", trimmed.removePrefix("custom:").removePrefix("CUSTOM:"))
@@ -1075,7 +1108,7 @@ class SettingsStore(context: Context) {
                 val urls = normalizeGoDnsDohUrls(goDnsDohCustom.first())
                 if (urls.isNotEmpty()) "doh:$urls" else "doh-yandex"
             }
-            else -> preset
+            else -> EXTRA_DNS[preset]?.arg ?: preset
         }
     }
 

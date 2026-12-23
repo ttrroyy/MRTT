@@ -147,6 +147,40 @@ func syncGrantExpiry(grants map[string]bindingGrant, passwordID string, expiresA
 	return changed
 }
 
+// revokeConfigBindings drops the grants of deleted configs. Access is refused
+// without them too, but a new config with the same password would inherit them.
+func revokeConfigBindings(path string, passwords ...string) error {
+	if path == "" || len(passwords) == 0 {
+		return nil
+	}
+	lock, err := lockServerFileWait(path+".lock", 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	registry, err := readBindingRegistry(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	owners := make(map[string]bool, len(passwords))
+	for _, password := range passwords {
+		owners[wrapKeyID(password)] = true
+	}
+	before := len(registry.Grants)
+	for key, grant := range registry.Grants {
+		if grant.PasswordID != "" && owners[grant.PasswordID] {
+			delete(registry.Grants, key)
+		}
+	}
+	if len(registry.Grants) == before {
+		return nil
+	}
+	return writeBindingRegistry(path, registry)
+}
+
 // bindingSecret is derived from the config password, so the app computes the same
 // key from an ordinary config link and binding an account never changes the link.
 func bindingSecret(provider, password string) [32]byte {

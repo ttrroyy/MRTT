@@ -448,7 +448,20 @@ var wrapReadBufPool = sync.Pool{
 	},
 }
 
+// errSkipPacket marks a damaged or repeated packet of an established
+// connection: usual on mobile networks and no reason to end the session.
+var errSkipPacket = errors.New("wrap: packet skipped")
+
 func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.readPacket(p)
+		if err != errSkipPacket {
+			return n, addr, err
+		}
+	}
+}
+
+func (c *wrapPacketConn) readPacket(p []byte) (int, net.Addr, error) {
 	// Extra space for RTP header (12) + AEAD tag (16) + padding.
 	bufPtr := wrapReadBufPool.Get().(*[]byte)
 	defer wrapReadBufPool.Put(bufPtr)
@@ -522,11 +535,8 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	} else {
 		m, uErr = obfsUnwrapPacket(c.key, raw, p)
 	}
-	if uErr != nil {
-		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
-	}
-	if !c.replay.accept(raw, c.obfsWrite, true) {
-		return 0, addr, errors.New("wrap: replay")
+	if uErr != nil || !c.replay.accept(raw, c.obfsWrite, true) {
+		return 0, addr, errSkipPacket
 	}
 	return m, addr, nil
 }

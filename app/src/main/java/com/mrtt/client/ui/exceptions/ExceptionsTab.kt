@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
@@ -246,16 +247,22 @@ fun ExceptionsTab() {
             settingsStore.migrateLegacyWhitelistMode()
         }
         isMigrationReady = true
-        if (AppCache.cachedList != null) return@LaunchedEffect
-        isLoading = true
-        withContext(Dispatchers.IO) {
+    }
+
+    // При каждом возврате на экран: приложение могли поставить или удалить. Значки
+    // уже известных приложений берутся из кэша, поэтому повтор дешёвый.
+    LifecycleResumeEffect(Unit) {
+        val job = scope.launch { withContext(Dispatchers.IO) {
+            val known = AppCache.cachedList.orEmpty().associateBy { it.packageName }
             val list = mutableListOf<AppItem>()
             val pm = context.packageManager
             val launchable = pm.queryIntentActivities(
                 Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
             ).mapTo(hashSetOf()) { it.activityInfo.packageName }
             pm.getInstalledApplications(PackageManager.GET_META_DATA).forEach { app ->
-                if (app.packageName != context.packageName) {
+                val cached = known[app.packageName]
+                if (cached != null) list.add(cached)
+                else if (app.packageName != context.packageName) {
                     val isSystem = app.packageName !in launchable &&
                         (app.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
                     val drawable = app.loadIcon(pm)
@@ -274,10 +281,12 @@ fun ExceptionsTab() {
                     )
                 }
             }
-            appsList = list.sortedBy { it.name.lowercase() }
-            AppCache.cachedList = appsList
-        }
-        isLoading = false
+            val sorted = list.sortedBy { it.name.lowercase() }
+            AppCache.cachedList = sorted
+            appsList = sorted
+            isLoading = false
+        } }
+        onPauseOrDispose { job.cancel() }
     }
 
     val filteredApps = remember(appsList, showSystemApps, searchQuery, selectedPackages) {

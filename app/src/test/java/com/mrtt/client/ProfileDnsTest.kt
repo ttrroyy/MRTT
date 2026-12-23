@@ -45,4 +45,26 @@ class ProfileDnsTest {
         assertEquals(addresses, SettingsStore.profileMdttResolvers(profile))
         assertEquals("custom" to "https://dns.google/dns-query", profileDnsChoice("doh:https://dns.google/dns-query"))
     }
+
+    @Test
+    fun extraPresetsTravelAsAddresses() {
+        for ((id, dns) in SettingsStore.EXTRA_DNS) {
+            assertEquals(id, SettingsStore.normalizeGoDnsPreset(id))
+            assertEquals(dns.arg, profileDnsValue(id, ""))
+            assertEquals(id to "", profileDnsChoice(dns.arg))
+            assertEquals(dns.arg, SettingsStore.profileGoDnsArg(dns.arg))
+            assertEquals(dns.arg, SettingsStore.profileGoDnsArg(id))
+            assertEquals(dns.servers.joinToString(","), SettingsStore.mdttResolversFor(id))
+            assertEquals(dns.title, SettingsStore.goDnsDisplayFromArg(dns.arg).title)
+            assertEquals(dns.isDoh, SettingsStore.isDohGoDnsPreset(id))
+        }
+    }
+
+    @Test
+    fun conversationGoneIsRecognizedInEverySpelling() {
+        for (message in listOf("not.found.conversation", "Conversation not found", "conversation_gone"))
+            assertEquals(true, isConversationGone("300", message))
+        assertEquals(true, isConversationGone("951", "expired"))
+        assertEquals(false, isConversationGone("300", "permission denied"))
+    }
 }

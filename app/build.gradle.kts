@@ -157,7 +157,7 @@ val linuxServerTasks = listOf("amd64", "arm64", "arm").map { arch ->
         environment("GOARCH", arch)
         environment("CGO_ENABLED", "0")
         if (arch == "arm") environment("GOARM", "7")
-        commandLine("go", "build", "-mod=readonly", "-trimpath", "-o",
+        commandLine("go", "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w", "-o",
             rootDir.resolve("app/src/main/assets/$asset").absolutePath, "./server")
     }
 }

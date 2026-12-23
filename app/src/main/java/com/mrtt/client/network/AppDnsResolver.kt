@@ -116,6 +116,7 @@ object AppDnsResolver {
                 "https://common.dot.dns.yandex.net/dns-query",
             )
             "doh-custom" -> display.servers.map { resolveDohEndpoint(it) }
+            in SettingsStore.EXTRA_DNS -> display.servers
             else -> listOf(
                 "https://77.88.8.8/dns-query",
                 "https://common.dot.dns.yandex.net/dns-query",

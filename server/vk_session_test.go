@@ -88,3 +88,18 @@ func TestVKSessionAccountTakesItsOwnToken(t *testing.T) {
 		t.Fatalf("the session token is not reused: %v, %d", err, issued.Load())
 	}
 }
+
+// After the account signs in again, its new session is used at once, not after the cached token expires.
+func TestVKSessionTokenFollowsTheNewSession(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"type":"okay","data":{"access_token":"token-of-%s"}}`, r.Header.Get("Cookie"))
+	}))
+	defer fake.Close()
+	p := newAccountBindingProvider(nil)
+	p.vkTokens.login = func(string) string { return fake.URL }
+	for _, cookies := range []string{"old", "old", "new", "new"} {
+		if token, err := p.vkSessionToken(context.Background(), "owner", cookies, false); err != nil || token != "token-of-"+cookies {
+			t.Fatalf("session %s got %q, %v", cookies, token, err)
+		}
+	}
+}

@@ -2173,8 +2173,10 @@ private fun obfuscatePeer(peer: String): String {
 }
 
 internal fun profileDnsChoice(value: String): Pair<String, String> =
-    if (value.startsWith("custom:", ignoreCase = true) || value.startsWith("doh:", ignoreCase = true))
+    SettingsStore.EXTRA_DNS.entries.find { it.value.arg == value }?.let { it.key to "" } ?: if (value.startsWith("custom:", ignoreCase = true) || value.startsWith("doh:", ignoreCase = true))
         "custom" to value.substringAfter(':') else value to ""
 
 internal fun profileDnsValue(choice: String, custom: String): String =
-    if (choice == "custom") SettingsStore.normalizeCustomDns(custom).takeIf(String::isNotBlank)?.let { "custom:$it" }.orEmpty() else choice
+    if (choice == "custom") SettingsStore.normalizeCustomDns(custom).takeIf(String::isNotBlank)?.let { "custom:$it" }.orEmpty()
+    // Профиль уходит и на старые версии: они знают только адреса, а не id пресета.
+    else SettingsStore.EXTRA_DNS[choice]?.arg ?: choice
