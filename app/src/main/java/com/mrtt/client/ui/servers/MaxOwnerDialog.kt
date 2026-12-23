@@ -16,9 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
@@ -26,7 +24,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,8 +35,6 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -156,98 +151,94 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
         }
     }
     if (opened) {
-        Dialog(onDismissRequest = { if (!busy) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background, contentColor = MaterialTheme.colorScheme.onBackground) {
-                Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Привязка MAX", style = MaterialTheme.typography.titleMedium)
-                        IconButton(onClick = onClose, enabled = !busy) { Icon(Icons.Filled.Close, "Закрыть") }
-                    }
-                    Text(if (saved) status else loadError ?: if (pageReady) status else "Загружаем MAX…",
-                        Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
-                        color = if (!saved && (failure || loadError != null)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        AndroidView(factory = { ctx ->
-                            val browser = createAuthWebView(ctx, pageScheme == "dark", background).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.javaScriptCanOpenWindowsAutomatically = false
-                                settings.setSupportMultipleWindows(false)
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = true
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                val cookies = CookieManager.getInstance()
-                                cookies.setAcceptCookie(true)
-                                cookies.setAcceptThirdPartyCookies(this, false)
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
-                                        if (allowedMAXPage(r.url) || r.url.toString() == "about:blank") return false
-                                        if (r.isForMainFrame && !pageReady) loadError = "MAX перенаправил на неподдерживаемую страницу."
-                                        return true
-                                    }
-
-                                    override fun onPageStarted(v: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                                        pageReady = false
-                                    }
-
-                                    override fun onPageFinished(v: WebView, url: String) {
-                                        if (Uri.parse(url).host == "web.max.ru") {
-                                            v.evaluateJavascript(maxPageTheme(pageScheme), null)
-                                        }
-                                    }
-
-                                    override fun onReceivedError(v: WebView, r: WebResourceRequest, error: WebResourceError) {
-                                        if (r.isForMainFrame || !pageReady && isMAXScript(r.url)) {
-                                            loadError = "Не удалось загрузить MAX. Проверьте подключение к интернету."
-                                        }
-                                    }
-
-                                    override fun onReceivedHttpError(v: WebView, r: WebResourceRequest, response: WebResourceResponse) {
-                                        if (r.isForMainFrame || !pageReady && isMAXScript(r.url)) {
-                                            loadError = "MAX не загрузился (HTTP ${response.statusCode})."
-                                        }
-                                    }
-                                }
-                            }
-                            FrameLayout(ctx).apply {
-                                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-                                addView(browser, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                                view = browser
-                                post {
-                                    if (view === browser) {
-                                        browser.requestFocus()
-                                        browser.loadUrl(MAX_WEB)
-                                    }
-                                }
-                            }
-                        }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = { container ->
-                            val browser = container.getChildAt(0) as WebView
-                            view = null
-                            browser.stopLoading()
-                            container.removeView(browser)
-                            browser.destroy()
-                        })
-                        if (!saved && ((!pageReady && loadError == null && !failure) || busy)) CircularProgressIndicator()
-                    }
-                    if (saved) {
-                        Button(
-                            onClick = onClose,
-                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-                        ) { Text("Готово") }
-                    } else if (failure || loadError != null) TextButton(onClick = {
-                        if (loadError != null) {
-                            pageReady = false
-                            loadError = null
-                            view?.loadUrl(MAX_WEB, mapOf("Cache-Control" to "no-cache"))
-                        }
-                        failure = false
-                        retry++
-                    }) { Text("Повторить") }
-                }
+        FullScreenDialog(onDismissRequest = { if (!busy) onClose() }) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Привязка MAX", style = MaterialTheme.typography.titleMedium)
+                IconButton(onClick = onClose, enabled = !busy) { Icon(Icons.Filled.Close, "Закрыть") }
             }
+            Text(if (saved) status else loadError ?: if (pageReady) status else "Загружаем MAX…",
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
+                color = if (!saved && (failure || loadError != null)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                AndroidView(factory = { ctx ->
+                    val browser = createAuthWebView(ctx, pageScheme == "dark", background).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.setSupportMultipleWindows(false)
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        val cookies = CookieManager.getInstance()
+                        cookies.setAcceptCookie(true)
+                        cookies.setAcceptThirdPartyCookies(this, false)
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                                if (allowedMAXPage(r.url) || r.url.toString() == "about:blank") return false
+                                if (r.isForMainFrame && !pageReady) loadError = "MAX перенаправил на неподдерживаемую страницу."
+                                return true
+                            }
+
+                            override fun onPageStarted(v: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                                pageReady = false
+                            }
+
+                            override fun onPageFinished(v: WebView, url: String) {
+                                if (Uri.parse(url).host == "web.max.ru") {
+                                    v.evaluateJavascript(maxPageTheme(pageScheme), null)
+                                }
+                            }
+
+                            override fun onReceivedError(v: WebView, r: WebResourceRequest, error: WebResourceError) {
+                                if (r.isForMainFrame || !pageReady && isMAXScript(r.url)) {
+                                    loadError = "Не удалось загрузить MAX. Проверьте подключение к интернету."
+                                }
+                            }
+
+                            override fun onReceivedHttpError(v: WebView, r: WebResourceRequest, response: WebResourceResponse) {
+                                if (r.isForMainFrame || !pageReady && isMAXScript(r.url)) {
+                                    loadError = "MAX не загрузился (HTTP ${response.statusCode})."
+                                }
+                            }
+                        }
+                    }
+                    FrameLayout(ctx).apply {
+                        descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                        addView(browser, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                        view = browser
+                        post {
+                            if (view === browser) {
+                                browser.requestFocus()
+                                browser.loadUrl(MAX_WEB)
+                            }
+                        }
+                    }
+                }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = { container ->
+                    val browser = container.getChildAt(0) as WebView
+                    view = null
+                    browser.stopLoading()
+                    container.removeView(browser)
+                    browser.destroy()
+                })
+                if (!saved && ((!pageReady && loadError == null && !failure) || busy)) CircularProgressIndicator()
+            }
+            if (saved) {
+                Button(
+                    onClick = onClose,
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+                ) { Text("Готово") }
+            } else if (failure || loadError != null) TextButton(onClick = {
+                if (loadError != null) {
+                    pageReady = false
+                    loadError = null
+                    view?.loadUrl(MAX_WEB, mapOf("Cache-Control" to "no-cache"))
+                }
+                failure = false
+                retry++
+            }) { Text("Повторить") }
         }
         return
     }
