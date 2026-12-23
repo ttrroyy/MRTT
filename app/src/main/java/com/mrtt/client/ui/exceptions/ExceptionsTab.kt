@@ -147,14 +147,7 @@ fun ExceptionsTab() {
                 val result = withContext(Dispatchers.IO) {
                     BypassRoutes.buildAllowedIps(raw, context, BypassRoutes.EDIT_DNS_WAIT_MS)
                 }
-                bypassHint = when {
-                    result.geoErrors.isNotEmpty() -> result.geoErrors.take(2).joinToString("\n")
-                    result.unresolved.isNotEmpty() ->
-                        "Не резолвится: ${result.unresolved.take(2).joinToString()}"
-                    result.truncated ->
-                        "Список урезан — слишком много адресов"
-                    result.pending > 0 ->
-                        "Ещё определяются адреса: ${result.pending}. Они войдут в следующее подключение"
+                bypassHint = result.problems() ?: when {
                     isRawTunMode && tunnelRunning ->
                         "Список применится при следующем подключении"
                     capped.isEmpty() -> null
@@ -806,14 +799,7 @@ fun ExceptionsTab() {
                                 // до пересоздания вкладки.
                                 if (chosen != BypassShare.Scope.Apps) {
                                     pane = ExceptionsPane.Routes
-                                    bypassHint = when {
-                                        bypassBuild?.geoErrors?.isNotEmpty() == true -> bypassBuild.geoErrors.take(2).joinToString("\n")
-                                        bypassBuild?.unresolved?.isNotEmpty() == true ->
-                                            "Не резолвится: ${bypassBuild.unresolved.take(2).joinToString()}"
-                                        bypassBuild?.truncated == true ->
-                                            "Список урезан — слишком много адресов"
-                                        else -> null
-                                    }
+                                    bypassHint = bypassBuild?.problems()
                                 }
                                 val warn = buildString {
                                     if (result.routesTruncated) {

@@ -5,16 +5,12 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -61,15 +57,10 @@ object BypassRoutes {
     private val lookups = ConcurrentHashMap<String, Deferred<Set<Ipv4Cidr>>>()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val lookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_PARALLEL_DNS))
+    /** Домены, у которых в этот запуск не нашлось адреса: они не должны занимать очередь каждый раз. */
+    private val failed = ConcurrentHashMap.newKeySet<String>()
     private val diskLock = Any()
     private var diskLoaded = false
-
-    /** Как часто переспрашивать DNS доменов, пока VPN поднят. */
-    const val AUTO_REFRESH_INTERVAL_MS = 20 * 60 * 1000L
-
-    @Volatile
-    private var lastAppliedAllowedIps: String? = null
-    private var autoRefreshJob: Job? = null
 
     data class BuildResult(
         val allowedIps: String,
@@ -85,7 +76,17 @@ object BypassRoutes {
         val kept: List<Ipv4Cidr> = emptyList(),
         /** Доменов, чьи адреса ещё определяются. */
         val pending: Int = 0,
-    )
+    ) {
+        /** Что из списка не применилось; null — применилось всё. */
+        fun problems(): String? = buildList {
+            addAll(geoErrors.take(2))
+            if (unresolved.isNotEmpty()) add("Не резолвится: ${unresolved.take(2).joinToString()}" +
+                if (unresolved.size > 2) " и ещё ${unresolved.size - 2}" else "")
+            if (truncated) add("Список урезан — слишком много адресов")
+            if (pending > 0) add("Ещё не определены адреса: $pending. Они добавятся при следующих подключениях, " +
+                "до $MAX_LOOKUPS_PER_BUILD доменов за раз")
+        }.joinToString("\n").ifEmpty { null }
+    }
 
     internal data class RoutePlan(
         val allowed: List<Ipv4Cidr>,
@@ -161,67 +162,6 @@ object BypassRoutes {
         return s.trim().trimEnd('.')
     }
 
-    fun hasDomainRules(raw: String): Boolean {
-        return parseRules(raw).any { GeoDatabases.kindOf(it) == GeoKind.SITE || domainLookupHosts(it) != null }
-    }
-
-    fun noteAppliedAllowedIps(allowedIps: String) {
-        lastAppliedAllowedIps = allowedIps
-    }
-
-    /**
-     * Пока VPN активен — раз в [AUTO_REFRESH_INTERVAL_MS] заново резолвит домены
-     * (если в настройках включён автоперерезолв).
-     * Если набор IP изменился, вызывает [onIpsChanged] (обычно reload WireGuard).
-     */
-    fun startAutoRefresh(
-        scope: CoroutineScope,
-        appContext: Context,
-        onIpsChanged: suspend () -> Unit
-    ) {
-        stopAutoRefresh()
-        val app = appContext.applicationContext
-        autoRefreshJob = scope.launch(Dispatchers.IO) {
-            val store = SettingsStore(app)
-            if (!store.bypassAutoRefresh.first()) {
-                Log.d(TAG, "auto-refresh skipped (disabled in settings)")
-                return@launch
-            }
-            Log.d(TAG, "auto-refresh started every ${AUTO_REFRESH_INTERVAL_MS / 1000}s")
-            while (isActive) {
-                delay(AUTO_REFRESH_INTERVAL_MS)
-                try {
-                    if (!store.bypassAutoRefresh.first()) {
-                        Log.d(TAG, "auto-refresh stopped (disabled in settings)")
-                        break
-                    }
-                    val raw = store.bypassRoutes.first()
-                    if (!hasDomainRules(raw)) continue
-                    val result = buildAllowedIps(raw, app)
-                    val previous = lastAppliedAllowedIps
-                    if (previous != null && result.allowedIps == previous) {
-                        Log.d(TAG, "auto-refresh: IPs unchanged (${result.excludeCount} excludes)")
-                        continue
-                    }
-                    Log.i(
-                        TAG,
-                        "auto-refresh: IPs changed (excludes=${result.excludeCount}), reloading WG"
-                    )
-                    onIpsChanged()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "auto-refresh failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun stopAutoRefresh() {
-        autoRefreshJob?.cancel()
-        autoRefreshJob = null
-    }
-
     fun buildAllowedIps(
         rawRules: String, context: Context, waitMs: Long = CONNECT_DNS_WAIT_MS, protectedIps: List<String> = emptyList(),
     ): BuildResult = runBlocking(Dispatchers.IO) {
@@ -295,13 +235,15 @@ object BypassRoutes {
     private suspend fun resolveMany(app: Context, goDnsArg: String, hosts: Set<String>, waitMs: Long): Set<String> {
         val now = System.currentTimeMillis()
         val stale = hosts.filter { host -> resolveCache["$goDnsArg|$host"]?.let { now - it.first < RESOLVE_TTL_MS } != true }
-            // Домены совсем без адресов важнее устаревших.
-            .sortedBy { resolveCache["$goDnsArg|$it"] != null }
+            // Сначала домены, о которых ещё не спрашивали, затем устаревшие, затем неудачные.
+            .sortedBy { "$goDnsArg|$it".let { key -> if (key in failed) 2 else if (resolveCache[key] != null) 1 else 0 } }
         val jobs = stale.take(MAX_LOOKUPS_PER_BUILD).associateWith { host ->
             val key = "$goDnsArg|$host"
             lookups.computeIfAbsent(key) {
                 lookupScope.async {
-                    try { resolveHosts(goDnsArg, listOf(host)) } finally { lookups.remove(key) }
+                    try {
+                        resolveHosts(goDnsArg, listOf(host)).also { if (it.isEmpty()) failed.add(key) else failed.remove(key) }
+                    } finally { lookups.remove(key) }
                 }
             }
         }
@@ -312,7 +254,7 @@ object BypassRoutes {
         }
         val skipped = stale.drop(MAX_LOOKUPS_PER_BUILD)
         return (jobs.filterValues { !it.isCompleted }.keys + skipped)
-            .filterTo(hashSetOf<String>()) { resolveCache["$goDnsArg|$it"] == null }
+            .filterTo(hashSetOf<String>()) { "$goDnsArg|$it".let { key -> resolveCache[key] == null && key !in failed } }
     }
 
     private fun loadDiskCache(app: Context) = synchronized(diskLock) {

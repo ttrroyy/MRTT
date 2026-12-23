@@ -162,7 +162,6 @@ class RawTunVpnService : VpnService() {
             error("android: VpnService.Builder.establish() failed")
         }
         tunFd = pfd
-        BypassRoutes.noteAppliedAllowedIps(routes)
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")

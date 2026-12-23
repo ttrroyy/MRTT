@@ -63,6 +63,14 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun everyProblemOfTheListIsReported() {
+        val whole = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false)
+        assertEquals(null, whole.problems())
+        val text = whole.copy(unresolved = listOf("a.example", "b.example", "c.example"), pending = 3000).problems().orEmpty()
+        assertTrue(text, "a.example, b.example и ещё 1" in text && "3000" in text)
+    }
+
+    @Test
     fun readyListsAreValidDomains() {
         for (preset in RuDomainLists.presets) {
             assertTrue(preset.domains.isNotEmpty())

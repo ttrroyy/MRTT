@@ -157,8 +157,6 @@ class SettingsStore(context: Context) {
         // ═══ Поведение ═══
         private val AUTO_SWITCH_TO_LOGS = booleanPreferencesKey("auto_switch_to_logs")
         private val STOP_ON_WIFI = booleanPreferencesKey("stop_on_wifi")
-        /** Автоперерезолв доменов обхода и reload WG при смене IP. */
-        private val BYPASS_AUTO_REFRESH = booleanPreferencesKey("bypass_auto_refresh")
         private val CONNECTION_PIPELINE_ENABLED = booleanPreferencesKey("connection_pipeline_enabled")
         private val SORT_PROFILES_BY_PING = booleanPreferencesKey("sort_profiles_by_ping")
         /** vpn = Android VpnService; socks = локальный SOCKS5 без VPN. */
@@ -692,8 +690,6 @@ class SettingsStore(context: Context) {
     // ═══ Поведение ═══
     val autoSwitchToLogs: Flow<Boolean> = dataStore.data.map { it[AUTO_SWITCH_TO_LOGS] ?: true }
     val stopOnWifi: Flow<Boolean> = dataStore.data.map { it[STOP_ON_WIFI] ?: false }
-    /** Периодический перерезолв доменов обхода. По умолчанию включён. */
-    val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
     /** Схема этапов подключения на вкладке «Логи». По умолчанию включена. */
     val connectionPipelineEnabled: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
     val httpProbeUrl: Flow<String> = dataStore.data.map { it[stringPreferencesKey("http_probe_url")] ?: DEFAULT_HTTP_PROBE }
@@ -724,10 +720,6 @@ class SettingsStore(context: Context) {
 
     suspend fun saveStopOnWifi(enabled: Boolean) {
         dataStore.edit { prefs -> prefs[STOP_ON_WIFI] = enabled }
-    }
-
-    suspend fun saveBypassAutoRefresh(enabled: Boolean) {
-        dataStore.edit { prefs -> prefs[BYPASS_AUTO_REFRESH] = enabled }
     }
 
     suspend fun saveConnectionMode(mode: String) {
