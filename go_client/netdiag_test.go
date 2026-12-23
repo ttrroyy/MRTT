@@ -355,6 +355,23 @@ func TestDiagnoseLargePacketsDown(t *testing.T) {
 	}
 }
 
+// Сеть пропускает рукопожатие (записи до 1100 байт), но не полный пакет туннеля.
+func TestDiagnoseFullTunnelPacketsLost(t *testing.T) {
+	pass, _ := testKeys(t, "good")
+	turnAddr := startTestTURN(t)
+	for dir, limit := range map[string]func(*fakeDiagServer){
+		"от сервера к вам": func(s *fakeDiagServer) { s.maxReply = 1150 },
+		"от вас к серверу": func(s *fakeDiagServer) { s.maxRequest = 1150 },
+	} {
+		srv := startFakeDiagServer(t, "127.0.0.1", map[string][]byte{"pass": pass}, "ok", limit)
+		cfg := newDiagBench(t, []string{turnAddr}, srv.port(), "good", nil, nil)
+		v := diagnoseQuiet(t, cfg)
+		if v.Code != "mtu" || v.Facts["mtu_dir"] != dir {
+			t.Fatalf("%s: verdict %+v", dir, v)
+		}
+	}
+}
+
 func TestDiagnoseServerUnreachable(t *testing.T) {
 	_, diag := testKeys(t, "good")
 	dead, _ := net.ListenPacket("udp4", "127.0.0.1:0")

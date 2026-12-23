@@ -13,7 +13,7 @@ package main
 //     ключом пароля и (если в ссылке есть dk=) ключом диагностики сервера.
 //     Сервер отвечает статусом пароля: ok / не найден / истёк / отключён /
 //     лимит устройств.
-//  3. Крупные пакеты (~1100 байт) вверх и вниз — DTLS-рукопожатие идёт ими.
+//  3. Крупные пакеты вверх и вниз: размером с самый большой рабочий пакет.
 //  4. Если ответа нет: пробы на другие порты сервера, STUN-запрос через тот
 //     же relay к публичным STUN-серверам (выпускает ли VK трафик вообще) и
 //     проба через другой TURN-сервер VK.
@@ -51,9 +51,11 @@ const (
 	diagRequestMagic = "QWDTT-DIAG/1\n"
 	diagReplyMagic   = "QWDTT-DIAG-OK/1\n"
 
-	// diagLargeSize — размер «крупной» пробы: столько же, сколько DTLS
-	// пишет в одну запись (MTU 1100 у клиента и у сервера).
-	diagLargeSize = 1100
+	// diagLargeSize — размер «крупной» пробы: полный пакет туннеля (MTU 1300)
+	// в записи DTLS, до 46 байт служебных. Рукопожатие идёт записями до 1100
+	// байт, поэтому проба такого размера не замечала сеть, где подключение
+	// есть, а страницы не открываются. Серверы до 2.7 отвечают не более 1300.
+	diagLargeSize = 1346
 	// diagProbeWindow — сколько ждём ответа на пробу (с повторами).
 	diagProbeWindow = 3500 * time.Millisecond
 )
@@ -902,7 +904,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 		rep.step("password", diagOK, passText)
 
 		// 4. Крупные пакеты
-		rep.step("mtu", diagRun, "Проверяем пакеты по 1100 байт…")
+		rep.step("mtu", diagRun, fmt.Sprintf("Проверяем пакеты по %d байт…", diagLargeSize))
 		var up, down diagProbeResult
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -923,7 +925,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 		wg.Wait()
 		switch {
 		case up.ok && down.ok:
-			rep.step("mtu", diagOK, "1100 байт проходят в обе стороны")
+			rep.step("mtu", diagOK, "проходят в обе стороны")
 		default:
 			dir := "в обе стороны"
 			if up.ok {
@@ -937,7 +939,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 				actions = append(actions, "switch_raw")
 			}
 			return diagVerdict{Code: "mtu", Sev: "error", Title: "Крупные пакеты не проходят",
-				Text:    "Мелкие пакеты до сервера доходят, а пакеты около 1100 байт теряются " + dir + ". Из-за этого не завершается рукопожатие. Попробуйте режим Raw или другую сеть.",
+				Text:    "Мелкие пакеты до сервера доходят, а крупные теряются " + dir + ". Из-за этого не открываются сайты или не завершается подключение. Попробуйте режим Raw или другую сеть.",
 				Actions: actions, Facts: withFact(facts, "mtu_dir", dir)}
 		}
 
