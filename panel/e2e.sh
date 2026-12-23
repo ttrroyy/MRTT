@@ -43,7 +43,7 @@ output="$(bash "$dist/mrtt-panel-install.sh" --ip 192.0.2.10)"
 token="$(grep -oE 'mrtt_[0-9a-f]{64}' <<<"$output")"
 [ "$(call GET /me | jq -r .scope)" = full ]
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/servers")" = 401 ]
-curl -sf http://127.0.0.1:56010/ | grep -q app.js
+curl -sf http://127.0.0.1:56010/ | grep app.js >/dev/null
 curl -sf http://127.0.0.1:56010/fonts/geologica_regular.ttf -o /dev/null
 [ "$(stat -c %a /etc/mrtt-panel/servers.json /etc/mrtt-panel/tokens.json /etc/mrtt-panel | xargs)" = "600 600 700" ]
 server="$(call GET /servers | jq -r '.servers[0].id')"
@@ -60,7 +60,7 @@ jq -e '.link | startswith("mrtt://")' <<<"$config" >/dev/null
 id="$(jq -r .id <<<"$config")"
 call PATCH "/servers/$server/configs/$id" '{"label":"Renamed","enabled":false,"days":0}' | jq -e '.label == "Renamed" and .enabled == false and .expires_at == 0' >/dev/null
 call PATCH "/servers/$server/configs/$id" '{"enabled":true}' | jq -e .enabled >/dev/null
-call GET "/servers/$server/configs/$id/qr.svg" | grep -q '<svg'
+call GET "/servers/$server/configs/$id/qr.svg" | grep '<svg' >/dev/null
 call POST "/servers/$server/configs/reset-traffic" '{}' >/dev/null
 call GET "/servers/$server/configs" | jq -e '(.configs | length == 1) and (.warnings | length == 0)' >/dev/null
 call GET "/servers/$server/accounts" | jq -e '.accounts == []' >/dev/null
@@ -94,7 +94,7 @@ chmod 600 "$home/.ssh/authorized_keys"
 systemctl start ssh
 server="$(call POST /servers "$(jq -n --arg l "$login" --rawfile k /root/panel-e2e '{name:"ssh",host:"localhost",ssh_login:$l,ssh_key:$k}')" | jq -r .id)"
 fingerprint="$(curl -sS -X POST -H "Authorization: Bearer $token" "$base/servers/$server/connect" | jq -r 'select(.error.code == "host_key_unknown") | .error.details.fingerprint')"
-ssh-keyscan localhost 2>/dev/null | ssh-keygen -lf - | grep -qF "$fingerprint"
+ssh-keyscan localhost 2>/dev/null | ssh-keygen -lf - | grep -F "$fingerprint" >/dev/null
 call POST "/servers/$server/host-key" "{\"fingerprint\":\"$fingerprint\"}" >/dev/null
 call POST "/servers/$server/connect" '{}' | jq -e .installed >/dev/null
 call GET "/servers/$server/configs" | jq -e '.configs[0].label == "Renamed"' >/dev/null
@@ -111,9 +111,9 @@ if grep -qE 'mrtt_[0-9a-f]{64}' <<<"$output"; then echo 'Unexpected: a new key' 
 base=https://127.0.0.1:56010/api/v1
 insecure=-k
 call GET /me >/dev/null
-iptables -S INPUT | grep -q MRTT_PANEL
+iptables -S INPUT | grep MRTT_PANEL >/dev/null
 bash "$dist/mrtt-panel-install.sh" --private --no-local >/dev/null
-if iptables -S INPUT | grep -q MRTT_PANEL; then echo 'Unexpected: iptables -S INPUT | grep -q MRTT_PANEL' >&2; exit 1; fi
+if iptables -S INPUT | grep MRTT_PANEL >/dev/null; then echo 'Unexpected: iptables -S INPUT | grep MRTT_PANEL' >&2; exit 1; fi
 bash "$dist/mrtt-panel-install.sh" uninstall --purge
 [ ! -e /etc/mrtt-panel ] && [ ! -e /usr/local/bin/mrtt-panel ]
 echo "All passed"

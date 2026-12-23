@@ -103,6 +103,10 @@ func TestDNSRepeatUsesOtherLiveWorkers(t *testing.T) {
 
 	r, workers = testDownlinkWorkers(time.Second)
 	check("a single worker repeats by itself", workers[0], 2, workers[0])
+	r, workers = testDownlinkWorkers(2 * time.Minute)
+	check("a single silent worker is still the only way", workers[0], 1, workers[0])
+	r, workers = testDownlinkWorkers(2*time.Minute, 2*time.Minute)
+	check("all are silent: the copy follows the reply", workers[1], 1, workers[1])
 	delete(r.sessions, "10.0.0.2")
 	check("nobody to send to", workers[0], 1, nil)
 }
@@ -146,9 +150,88 @@ func TestDNSReplyIsRepeated(t *testing.T) {
 			t.Fatal("no copy")
 		}
 	}
-	for deadline := time.Now().Add(time.Second); dnsRepeats.Load() != 0; time.Sleep(time.Millisecond) {
+	waitDNSRepeats(t, 0)
+}
+
+// A copy looks for its worker when it is sent, not when the reply arrives.
+func TestDNSRepeatFollowsWorkerChanges(t *testing.T) {
+	setDNSRepeatDelays(t, 20*time.Millisecond, 200*time.Millisecond)
+	queued := func() *downlinkWorker {
+		w := &downlinkWorker{sendCh: make(chan []byte, 1), done: make(chan struct{})}
+		w.noteRx(time.Now())
+		return w
+	}
+	closed, second, third := queued(), queued(), queued()
+	r := &rawRouter{sessions: map[string]*rawClientSessions{"10.0.0.2": {workers: []*downlinkWorker{closed}}}}
+	use := func(w *downlinkWorker) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.sessions["10.0.0.2"].workers = []*downlinkWorker{w}
+	}
+	wait := func(w *downlinkWorker) {
+		t.Helper()
+		select {
+		case <-w.sendCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no copy")
+		}
+	}
+	r.repeatDNSReply("10.0.0.2", closed, []byte("reply"))
+	use(second) // the first worker is gone before the first copy
+	wait(second)
+	use(third) // and its replacement before the second one
+	wait(third)
+	if len(closed.sendCh) != 0 {
+		t.Fatal("a copy went to the closed worker")
+	}
+	waitDNSRepeats(t, 0)
+
+	// A full queue drops the copies without blocking or leaking the counter.
+	third.sendCh <- getBuf2048()
+	r.repeatDNSReply("10.0.0.2", third, []byte("reply"))
+	waitDNSRepeats(t, 0)
+	if len(third.sendCh) != 1 {
+		t.Fatal("the queue changed")
+	}
+}
+
+// The slot stays taken until both copies are gone, in whatever order.
+func TestDNSRepeatLimit(t *testing.T) {
+	setDNSRepeatDelays(t, 300*time.Millisecond, 10*time.Millisecond)
+	w := &downlinkWorker{sendCh: make(chan []byte, 8), done: make(chan struct{})}
+	r := &rawRouter{sessions: map[string]*rawClientSessions{"10.0.0.2": {workers: []*downlinkWorker{w}}}}
+	dnsRepeats.Store(dnsRepeatLimit - 1)
+	defer dnsRepeats.Store(0)
+	r.repeatDNSReply("10.0.0.2", w, []byte("last slot"))
+	r.repeatDNSReply("10.0.0.2", w, []byte("over the limit"))
+	if got := dnsRepeats.Load(); got != dnsRepeatLimit {
+		t.Fatalf("%d replies are waiting", got)
+	}
+	<-w.sendCh // the later copy came first
+	time.Sleep(50 * time.Millisecond)
+	if got := dnsRepeats.Load(); got != dnsRepeatLimit {
+		t.Fatalf("the slot is free while a copy waits: %d", got)
+	}
+	if got := <-w.sendCh; string(got) != "last slot" {
+		t.Fatalf("got %q", got)
+	}
+	waitDNSRepeats(t, dnsRepeatLimit-1)
+	if len(w.sendCh) != 0 {
+		t.Fatal("a reply over the limit was repeated")
+	}
+}
+
+func setDNSRepeatDelays(t *testing.T, first, second time.Duration) {
+	old := dnsRepeatDelays
+	dnsRepeatDelays[0], dnsRepeatDelays[1] = first, second
+	t.Cleanup(func() { dnsRepeatDelays = old })
+}
+
+func waitDNSRepeats(t *testing.T, want int32) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); dnsRepeats.Load() != want; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the repeat counter leaks")
+			t.Fatalf("%d replies are waiting, want %d", dnsRepeats.Load(), want)
 		}
 	}
 }

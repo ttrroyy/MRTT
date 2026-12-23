@@ -959,6 +959,7 @@ func TestScriptsReadWholePipes(t *testing.T) {
 	if err != nil || len(scripts) == 0 {
 		t.Fatal("no scripts", err)
 	}
+	scripts = append(scripts, "install.sh", "e2e.sh")
 	early := regexp.MustCompile(`\|\s*grep\s+(-\S+\s+)*-[A-Za-z]*q`)
 	for _, name := range scripts {
 		data, err := os.ReadFile(name)

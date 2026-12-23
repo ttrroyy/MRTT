@@ -372,6 +372,8 @@ func (r *rawRouter) repeatDNSReply(dst string, first *downlinkWorker, pkt []byte
 		return
 	}
 	reply := bytes.Clone(pkt)
+	var left atomic.Int32 // порядок срабатывания таймеров не гарантирован
+	left.Store(int32(len(dnsRepeatDelays)))
 	for i, delay := range dnsRepeatDelays {
 		time.AfterFunc(delay, func() {
 			if w := r.repeatDownlinkConn(dst, first, i+1); w != nil {
@@ -379,7 +381,7 @@ func (r *rawRouter) repeatDNSReply(dst string, first *downlinkWorker, pkt []byte
 				copy(out, reply)
 				w.enqueue(out)
 			}
-			if i == len(dnsRepeatDelays)-1 {
+			if left.Add(-1) == 0 {
 				dnsRepeats.Add(-1)
 			}
 		})
@@ -410,6 +412,8 @@ func (r *rawRouter) repeatDownlinkConn(dst string, first *downlinkWorker, attemp
 	if start < 0 {
 		return nil
 	}
+	// Других живых нет: шлём в first, даже если он молчит. Молчание — не
+	// разрыв, и pickDownlinkConn в этом случае поступает так же.
 	return first
 }
 

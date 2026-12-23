@@ -106,8 +106,8 @@ fi
 chmod 755 "$work/$name"
 "$work/$name" version >/dev/null || die "файл не запускается на этом VPS"
 
-owner="$(ss -Hltnp "sport = :$port" 2>/dev/null | head -n 1 || true)"
-if [ -n "$owner" ] && [[ "$owner" != *mrtt-panel* ]]; then
+owner="$(ss -Hltnp "sport = :$port" 2>/dev/null | grep -v mrtt-panel || true)"
+if [ -n "$owner" ]; then
   die "порт $port занят. Укажите другой: --port N"
 fi
 
@@ -165,7 +165,8 @@ if ! systemctl is-active --quiet mrtt-panel; then
   die "панель не запустилась"
 fi
 
-address="${ip:-$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)}"
+# No IPv4 route is not an error: the access key is still to be printed.
+address="${ip:-$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)}"
 address="${address:-IP_ВАШЕГО_VPS}"
 echo
 echo "Панель MRTT $("$BIN" version) работает."
