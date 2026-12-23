@@ -525,6 +525,8 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 var errLocalProxyUnsupported = errors.New("локальный прокси недоступен: сервер запущен с --no-nat")
 
 func registerManageAPIRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/admin/monitoring", handleAdminMonitoring)
+	mux.HandleFunc("/admin/log", handleAdminLog)
 	mux.HandleFunc("/admin/subscriptions", handleAdminSubscriptions)
 	mux.HandleFunc("/admin/subscriptions/admit", admitSubscriptionDevice)
 	mux.HandleFunc("/admin/routing-rules", handleAdminRoutingRules)

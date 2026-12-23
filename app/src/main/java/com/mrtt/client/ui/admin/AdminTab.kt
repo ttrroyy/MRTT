@@ -654,7 +654,7 @@ private fun StatusChip(text: String, color: Color) {
 }
 
 @Composable
-private fun InfoStat(label: String, value: String, modifier: Modifier = Modifier) {
+internal fun InfoStat(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier) {
         Text(
             label,

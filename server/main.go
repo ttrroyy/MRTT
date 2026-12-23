@@ -259,6 +259,7 @@ func main() {
 	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	captureServerLog()
 	log.Println("══════════════════════════════════════════")
 	log.Println("   MRTT Server")
 	log.Println("══════════════════════════════════════════")

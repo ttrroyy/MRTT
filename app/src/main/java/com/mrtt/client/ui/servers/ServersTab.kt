@@ -426,12 +426,13 @@ private fun ServerOverviewScreen(
             if (section == 3) ServerCascadeSection(server, servers)
             else if (section == 4) ServerRoutingSection(server, servers)
             else if (section == 5) ServerOutboundsSection(server, servers)
+            else if (section == 6) ServerMonitoringSection(server)
             else key(section) { AccessListScreen(server = server, servers = servers, onBack = onBack, section = section) }
         }
     }
 }
 
-private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Исходящие")
+private val SERVER_SECTIONS = listOf("Конфиги", "Подписки", "Аккаунты", "Каскад", "Маршрутизация", "Исходящие", "Мониторинг")
 
 @Composable
 private fun ServerActionCard(

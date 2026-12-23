@@ -36,7 +36,7 @@ internal data class ProxyProfileData(val id: String = "", val name: String = "",
 
 private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 
-private suspend fun ManagedServer.manage(path: String, body: JSONObject? = null): AdminApiClient.Result<JSONObject> {
+internal suspend fun ManagedServer.manage(path: String, body: JSONObject? = null): AdminApiClient.Result<JSONObject> {
     AdminApiClient.configureServer(ip, apiPort, adminCertPin)
     return AdminApiClient.manage(ip, apiPort, adminApiToken, path, body)
 }
@@ -202,7 +202,7 @@ internal fun ConfigManageRows(server: ManagedServer, entry: AdminApiClient.Admin
     }
 }
 
-private fun formatTraffic(bytes: Long): String = when {
+internal fun formatTraffic(bytes: Long): String = when {
     bytes >= 1L shl 30 -> "%.2f ГБ".format(bytes / (1L shl 30).toDouble())
     bytes >= 1L shl 20 -> "%.1f МБ".format(bytes / (1L shl 20).toDouble())
     bytes >= 1L shl 10 -> "%.0f КБ".format(bytes / (1L shl 10).toDouble())
