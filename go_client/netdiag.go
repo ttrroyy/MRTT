@@ -340,6 +340,7 @@ type diagProbeResult struct {
 	rtt   time.Duration
 	reply *diagReply
 	key   string
+	size  int // фактический размер ответа: сервер сам решает, сколько прислать
 }
 
 // ─── Relay для проб ───
@@ -483,7 +484,7 @@ func (r *diagRelay) readLoop() {
 			delete(r.waiters, reply.Nonce)
 			r.mu.Unlock()
 			if ch != nil {
-				ch <- diagProbeResult{ok: true, rtt: time.Since(sent), reply: reply, key: keyName}
+				ch <- diagProbeResult{ok: true, rtt: time.Since(sent), reply: reply, key: keyName, size: m}
 			}
 			break
 		}
@@ -923,7 +924,14 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 			down = relay.probeAnyKey(ctx, cfg.Peer, passID, cfg.DeviceID, 0, diagLargeSize)
 		}()
 		wg.Wait()
+		largeText := "крупные пакеты проходят."
 		switch {
+		case up.ok && down.ok && down.size < diagLargeSize:
+			// Сеть пакет не укорачивает: это предел старого сервера, а не потери.
+			// Размер снизу подтверждён только до фактического ответа.
+			rep.step("mtu", diagWarn, fmt.Sprintf("от вас к серверу проходят %d байт, обратно проверено %d: старая версия сервера больше не присылает", diagLargeSize, down.size))
+			largeText = fmt.Sprintf("пакеты до %d байт проходят в обе стороны. Полный размер от сервера проверить нельзя: обновите MRTT на сервере.", down.size)
+			facts["mtu_down_checked"] = strconv.Itoa(down.size)
 		case up.ok && down.ok:
 			rep.step("mtu", diagOK, "проходят в обе стороны")
 		default:
@@ -949,7 +957,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 			actions = append(actions, "switch_raw")
 		}
 		return diagVerdict{Code: "path_ok", Sev: "ok", Title: "Путь до сервера в порядке",
-			Text:    "VK пропускает трафик, сервер отвечает, пароль действует, крупные пакеты проходят.",
+			Text:    "VK пропускает трафик, сервер отвечает, пароль действует, " + largeText,
 			Actions: actions, Facts: facts}
 	}
 

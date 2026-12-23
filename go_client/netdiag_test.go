@@ -95,6 +95,8 @@ type fakeDiagServer struct {
 	status string
 	// maxReply — ответы крупнее не отправляются (обрыв крупных пакетов вниз).
 	maxReply int
+	// replyCap — предел дополнения ответа (сервер 2.6: 1300); 0 — без предела.
+	replyCap int
 	// maxRequest — запросы крупнее игнорируются (обрыв вверх).
 	maxRequest int
 	ports      map[string]int
@@ -144,7 +146,11 @@ func (s *fakeDiagServer) serve() {
 			r := diagReply{Nonce: req.Nonce, Status: s.status, Listener: "dtls", Proto: 1, Ports: s.ports}
 			body, _ := json.Marshal(r)
 			out := append([]byte(diagReplyMagic), body...)
-			if need := req.ReplySize - len(out) - 9; need > 0 {
+			size := req.ReplySize
+			if s.replyCap > 0 {
+				size = min(size, s.replyCap)
+			}
+			if need := size - len(out) - 9; need > 0 {
 				r.Pad = strings.Repeat("0", need)
 				body, _ = json.Marshal(r)
 				out = append([]byte(diagReplyMagic), body...)
@@ -368,6 +374,21 @@ func TestDiagnoseFullTunnelPacketsLost(t *testing.T) {
 		v := diagnoseQuiet(t, cfg)
 		if v.Code != "mtu" || v.Facts["mtu_dir"] != dir {
 			t.Fatalf("%s: verdict %+v", dir, v)
+		}
+	}
+}
+
+// Сервер 2.6 отвечает не более 1300 байт: это не потери, но и не проверка
+// полного размера.
+func TestDiagnoseReportsActualReplySize(t *testing.T) {
+	pass, _ := testKeys(t, "good")
+	turnAddr := startTestTURN(t)
+	for limit, checked := range map[int]string{1300: "1300", 0: ""} {
+		srv := startFakeDiagServer(t, "127.0.0.1", map[string][]byte{"pass": pass}, "ok",
+			func(s *fakeDiagServer) { s.replyCap = limit })
+		v := diagnoseQuiet(t, newDiagBench(t, []string{turnAddr}, srv.port(), "good", nil, nil))
+		if v.Code != "path_ok" || v.Facts["mtu_down_checked"] != checked || strings.Contains(v.Text, "1300") != (checked != "") {
+			t.Fatalf("reply limit %d: %+v", limit, v)
 		}
 	}
 }
