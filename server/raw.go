@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,7 +340,77 @@ func (r *rawRouter) downlinkLoop() {
 		out := getBuf2048()[:len(pkt)]
 		copy(out, pkt)
 		w.enqueue(out)
+		if isDNSReply(pkt) {
+			r.repeatDNSReply(dst, w, pkt)
+		}
 	}
+}
+
+// dnsRepeatDelays — когда повторить ответ DNS. Перегруженный relay молчит
+// пачками по 100-250 мс, причём на всех потоках клиента сразу: копия через
+// 20 мс пропадает вместе с ответом (замер на живом relay).
+var dnsRepeatDelays = [...]time.Duration{150 * time.Millisecond, 500 * time.Millisecond}
+
+// dnsRepeatLimit ограничивает память под ожидающие копии при потоке DNS.
+const dnsRepeatLimit = 4096
+
+var dnsRepeats atomic.Int32
+
+// isDNSReply узнаёт ответ DNS по порту и заголовку: повторять остальной UDP с
+// порта 53 (например, чужой VPN) значило бы удвоить его трафик.
+func isDNSReply(pkt []byte) bool {
+	_, payload, ok := routingDNSPacket(pkt, true)
+	return ok && payload[2]&0x80 != 0 && binary.BigEndian.Uint16(payload[4:6]) == 1
+}
+
+// repeatDNSReply отправляет копии ответа через другие потоки клиента. TCP
+// переживает потерю сам, а потерянный ответ DNS клиент ждёт до 5 секунд.
+// Лишние копии резолвер отбрасывает.
+func (r *rawRouter) repeatDNSReply(dst string, first *downlinkWorker, pkt []byte) {
+	if dnsRepeats.Add(1) > dnsRepeatLimit {
+		dnsRepeats.Add(-1)
+		return
+	}
+	reply := bytes.Clone(pkt)
+	for i, delay := range dnsRepeatDelays {
+		time.AfterFunc(delay, func() {
+			if w := r.repeatDownlinkConn(dst, first, i+1); w != nil {
+				out := getBuf2048()[:len(reply)]
+				copy(out, reply)
+				w.enqueue(out)
+			}
+			if i == len(dnsRepeatDelays)-1 {
+				dnsRepeats.Add(-1)
+			}
+		})
+	}
+}
+
+// repeatDownlinkConn — поток для копии номер attempt: живой, по возможности не
+// first и того же устройства (за время паузы адрес мог перейти другому).
+func (r *rawRouter) repeatDownlinkConn(dst string, first *downlinkWorker, attempt int) *downlinkWorker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cs := r.sessions[dst]
+	if cs == nil {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	var others []*downlinkWorker
+	start := slices.Index(cs.workers, first)
+	for step := 1; step <= len(cs.workers); step++ {
+		w := cs.workers[(start+step)%len(cs.workers)]
+		if w != first && w.deviceID == first.deviceID && !w.stale(now) {
+			others = append(others, w)
+		}
+	}
+	if len(others) != 0 {
+		return others[(attempt-1)%len(others)]
+	}
+	if start < 0 {
+		return nil
+	}
+	return first
 }
 
 // pickDownlinkConn выбирает воркера для очередного downlink-пакета клиента
