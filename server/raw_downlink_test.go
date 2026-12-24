@@ -235,3 +235,82 @@ func waitDNSRepeats(t *testing.T, want int32) {
 		}
 	}
 }
+
+// The client was killed without DISCONNECT_RAW and came back at once: replies
+// must not go to the workers of its previous run.
+func TestRawDownlinkSkipsReplacedWorkers(t *testing.T) {
+	now := time.Now()
+	r := &rawRouter{sessions: map[string]*rawClientSessions{}}
+	add := func(since, rx time.Duration) *downlinkWorker {
+		local, remote := net.Pipe()
+		t.Cleanup(func() { remote.Close() })
+		w := r.register("10.0.0.2", local, "test")
+		t.Cleanup(func() { r.unregister("10.0.0.2", w) })
+		w.since = now.Add(-since).UnixMilli()
+		w.noteRx(now.Add(-rx))
+		cs := r.sessions["10.0.0.2"]
+		cs.newest = 0
+		for _, worker := range cs.workers {
+			cs.newest = max(cs.newest, worker.since)
+		}
+		return w
+	}
+	used := func() map[*downlinkWorker]bool {
+		seen := map[*downlinkWorker]bool{}
+		for i := 0; i < 1000; i++ {
+			seen[r.pickDownlinkConn("10.0.0.2", 60)] = true
+		}
+		return seen
+	}
+	var old []*downlinkWorker
+	for i := 0; i < 100; i++ {
+		old = append(old, add(time.Minute, 4*time.Second+time.Duration(i)*time.Millisecond))
+	}
+	// Four seconds of silence are normal between keepalives.
+	if n := len(used()); n != 100 {
+		t.Fatalf("%d of 100 live workers are used", n)
+	}
+	first, second := add(3*time.Second, 3*time.Second), add(time.Second, time.Second)
+	third := add(1500*time.Millisecond, 0)
+	seen := used()
+	if len(seen) != 2 || !seen[second] || !seen[third] {
+		t.Fatalf("%d workers are used, want the two fresh ones", len(seen))
+	}
+	if w := r.repeatDownlinkConn("10.0.0.2", second, 1); w != third {
+		t.Fatal("a DNS copy went to a replaced worker")
+	}
+	// A worker that speaks again is alive, whenever it was registered.
+	first.noteRx(now)
+	old[0].noteRx(now)
+	if seen = used(); len(seen) != 4 || !seen[first] || !seen[old[0]] {
+		t.Fatalf("%d workers are used, want 4", len(seen))
+	}
+	// The new workers left: the others are used as before.
+	r.unregister("10.0.0.2", first)
+	r.unregister("10.0.0.2", second)
+	r.unregister("10.0.0.2", third)
+	if n := len(used()); n != 100 {
+		t.Fatalf("%d of 100 workers are used after the new ones left", n)
+	}
+}
+
+// The phone sleeps after a reconnect: all are silent, the newest still serves.
+func TestRawDownlinkSleepingAfterReplacement(t *testing.T) {
+	r, workers := testDownlinkWorkers(25*time.Second, 15*time.Second)
+	cs := r.sessions["10.0.0.2"]
+	workers[1].since = workers[1].lastRx.Load()
+	cs.newest = workers[1].since
+	for i := 0; i < 100; i++ {
+		if r.pickDownlinkConn("10.0.0.2", 60) != workers[1] {
+			t.Fatal("the newest worker must be used")
+		}
+	}
+	workers[0].noteRx(time.Now().Add(-2 * time.Minute))
+	workers[1].noteRx(time.Now().Add(-time.Minute))
+	cs.newest = workers[1].lastRx.Load()
+	for i := 0; i < 100; i++ {
+		if r.pickDownlinkConn("10.0.0.2", 60) == nil {
+			t.Fatal("the path is lost")
+		}
+	}
+}
