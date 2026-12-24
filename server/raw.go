@@ -98,18 +98,40 @@ func (w *downlinkWorker) stale(nowMS int64) bool {
 	return nowMS-w.lastRx.Load() > downlinkStaleAfter.Milliseconds()
 }
 
-// downlinkReplacedAfter — сколько может молчать поток, после последнего пакета
-// которого устройство подняло новый. Клиент, убитый или сменивший сеть без
-// DISCONNECT_RAW, возвращается с новыми потоками сразу, и ждать
-// downlinkStaleAfter нельзя: всё это время большая часть ответов уходила бы в
-// старые. Живой поток вернётся в раздачу со следующим своим пакетом.
-const downlinkReplacedAfter = 2 * time.Second
+// Клиент, убитый или сменивший сеть без DISCONNECT_RAW, сразу возвращается с
+// новыми потоками, и ждать downlinkStaleAfter нельзя: всё это время большая
+// часть ответов уходила бы в старые. Признак замены: после регистрации нового
+// потока не отозвался ни один из прежних. У живого клиента под нагрузкой
+// подтверждения идут постоянно, и одного такого пакета хватает, чтобы вернуть в
+// раздачу все его потоки. Поэтому переподключение одного потока не отнимает
+// скорость у загрузки, при которой остальные шлют только keepalive.
+const (
+	downlinkReplacedWait = 500 * time.Millisecond // столько ждём отклика прежних
+	downlinkReplacedLate = 300 * time.Millisecond // их пакеты, застрявшие в сети
+	downlinkReplacedScan = 50 * time.Millisecond
+)
 
-// skip — пакет лучше отдать другому потоку клиента. Самый новый поток
+// findReplaced обновляет cs.replaced: столько первых потоков заменены новыми.
+// workers стоят в порядке регистрации.
+func (cs *rawClientSessions) findReplaced(nowMS int64) {
+	if nowMS-cs.scanned < downlinkReplacedScan.Milliseconds() {
+		return
+	}
+	cs.scanned, cs.replaced = nowMS, 0
+	var lastRx int64
+	for i, w := range cs.workers {
+		if i > 0 && lastRx <= w.since+downlinkReplacedLate.Milliseconds() &&
+			nowMS >= w.since+downlinkReplacedWait.Milliseconds() {
+			cs.replaced = i
+		}
+		lastRx = max(lastRx, w.lastRx.Load())
+	}
+}
+
+// skip — пакет лучше отдать другому потоку клиента. Последний поток
 // пропускается только по downlinkStaleAfter, поэтому выбор есть всегда.
-func (cs *rawClientSessions) skip(w *downlinkWorker, nowMS int64) bool {
-	rx := w.lastRx.Load()
-	return w.stale(nowMS) || rx < cs.newest && nowMS-rx > downlinkReplacedAfter.Milliseconds()
+func (cs *rawClientSessions) skip(index int, nowMS int64) bool {
+	return index < cs.replaced || cs.workers[index].stale(nowMS)
 }
 
 func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
@@ -180,7 +202,8 @@ type rawClientSessions struct {
 	rrIndex      int
 	rrCount      int
 	chunkStartTs int64 // unix millis начала текущего chunk'а — для downlinkMaxDwellMS
-	newest       int64 // unix ms регистрации самого нового из workers
+	replaced     int   // столько первых workers заменены новыми, см. findReplaced
+	scanned      int64 // unix ms последнего findReplaced
 }
 
 var allowPrivateRaw bool
@@ -415,11 +438,13 @@ func (r *rawRouter) repeatDownlinkConn(dst string, first *downlinkWorker, attemp
 		return nil
 	}
 	now := time.Now().UnixMilli()
+	cs.findReplaced(now)
 	var others []*downlinkWorker
 	start := slices.Index(cs.workers, first)
 	for step := 1; step <= len(cs.workers); step++ {
-		w := cs.workers[(start+step)%len(cs.workers)]
-		if w != first && w.deviceID == first.deviceID && !cs.skip(w, now) {
+		index := (start + step) % len(cs.workers)
+		w := cs.workers[index]
+		if w != first && w.deviceID == first.deviceID && !cs.skip(index, now) {
 			others = append(others, w)
 		}
 	}
@@ -458,12 +483,13 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 		cs.chunkStartTs = now
 	}
 
-	if cs.skip(cs.workers[cs.rrIndex], now) {
+	cs.findReplaced(now)
+	if cs.skip(cs.rrIndex, now) {
 		// Пропускаем молчащий поток, если у клиента есть живой; если молчат
 		// все (телефон спит), шлём как раньше — другого пути всё равно нет.
 		for step := 1; step < len(cs.workers); step++ {
 			next := (cs.rrIndex + step) % len(cs.workers)
-			if !cs.skip(cs.workers[next], now) {
+			if !cs.skip(next, now) {
 				cs.rrIndex, cs.rrCount, cs.chunkStartTs = next, 0, now
 				break
 			}
@@ -488,7 +514,6 @@ func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlin
 		r.sessions[ip] = cs
 	}
 	cs.workers = append(cs.workers, w)
-	cs.newest = max(cs.newest, w.since)
 	r.mu.Unlock()
 	return w
 }
@@ -502,10 +527,7 @@ func (r *rawRouter) unregister(ip string, w *downlinkWorker) {
 				break
 			}
 		}
-		cs.newest = 0
-		for _, left := range cs.workers {
-			cs.newest = max(cs.newest, left.since)
-		}
+		cs.replaced, cs.scanned = 0, 0 // номера сдвинулись
 		if cs.rrIndex >= len(cs.workers) {
 			cs.rrIndex = 0
 		}

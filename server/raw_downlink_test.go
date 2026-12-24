@@ -236,81 +236,115 @@ func waitDNSRepeats(t *testing.T, want int32) {
 	}
 }
 
+// downlinkAges describes a worker: how long ago it registered and last spoke.
+type downlinkAges struct{ since, rx time.Duration }
+
+func agedDownlinkWorkers(ages ...downlinkAges) (*rawRouter, []*downlinkWorker) {
+	r, workers := testDownlinkWorkers(make([]time.Duration, len(ages))...)
+	now := time.Now()
+	for i, age := range ages {
+		workers[i].since = now.Add(-age.since).UnixMilli()
+		workers[i].noteRx(now.Add(-age.rx))
+	}
+	return r, workers
+}
+
+func downlinkShare(r *rawRouter, size int) map[*downlinkWorker]int {
+	r.sessions["10.0.0.2"].scanned = 0
+	share := map[*downlinkWorker]int{}
+	for i := 0; i < 20000; i++ {
+		share[r.pickDownlinkConn("10.0.0.2", size)]++
+	}
+	return share
+}
+
 // The client was killed without DISCONNECT_RAW and came back at once: replies
 // must not go to the workers of its previous run.
 func TestRawDownlinkSkipsReplacedWorkers(t *testing.T) {
-	now := time.Now()
-	r := &rawRouter{sessions: map[string]*rawClientSessions{}}
-	add := func(since, rx time.Duration) *downlinkWorker {
-		local, remote := net.Pipe()
-		t.Cleanup(func() { remote.Close() })
-		w := r.register("10.0.0.2", local, "test")
-		t.Cleanup(func() { r.unregister("10.0.0.2", w) })
-		w.since = now.Add(-since).UnixMilli()
-		w.noteRx(now.Add(-rx))
-		cs := r.sessions["10.0.0.2"]
-		cs.newest = 0
-		for _, worker := range cs.workers {
-			cs.newest = max(cs.newest, worker.since)
+	const old, fresh = 100, 100
+	var ages []downlinkAges
+	for i := 0; i < old; i++ { // the last packets arrive just before the kill
+		ages = append(ages, downlinkAges{time.Minute, 2*time.Second + time.Duration(i)*time.Millisecond})
+	}
+	for i := 0; i < fresh; i++ { // the new workers rise one by one
+		since := 1500*time.Millisecond - time.Duration(i)*10*time.Millisecond
+		ages = append(ages, downlinkAges{since, since})
+	}
+	ages[old+7].rx = 0 // the only new worker that has sent data so far
+	r, workers := agedDownlinkWorkers(ages...)
+	share := downlinkShare(r, 60)
+	for i, w := range workers[:old] {
+		if share[w] != 0 {
+			t.Fatalf("%d replies went to the replaced worker %d", share[w], i)
 		}
-		return w
 	}
-	used := func() map[*downlinkWorker]bool {
-		seen := map[*downlinkWorker]bool{}
-		for i := 0; i < 1000; i++ {
-			seen[r.pickDownlinkConn("10.0.0.2", 60)] = true
+	// The new workers registered before the only one that has spoken wait for
+	// their own first packet; it is a keepalive at the latest.
+	if len(share) != fresh-7 {
+		t.Fatalf("%d new workers are used, want %d", len(share), fresh-7)
+	}
+	workers[old].noteRx(time.Now())
+	if share = downlinkShare(r, 60); len(share) != fresh {
+		t.Fatalf("%d of %d new workers are used", len(share), fresh)
+	}
+	for i := 1; i <= 2; i++ {
+		if w := r.repeatDownlinkConn("10.0.0.2", workers[old], i); w == nil || share[w] == 0 {
+			t.Fatal("a DNS copy went to a replaced worker")
 		}
-		return seen
 	}
-	var old []*downlinkWorker
-	for i := 0; i < 100; i++ {
-		old = append(old, add(time.Minute, 4*time.Second+time.Duration(i)*time.Millisecond))
+	// A packet that was on its way when the client died changes nothing.
+	workers[0].lastRx.Store(workers[old].since + 100)
+	if share = downlinkShare(r, 60); len(share) != fresh {
+		t.Fatalf("%d workers are used after a late packet, want %d", len(share), fresh)
 	}
-	// Four seconds of silence are normal between keepalives.
-	if n := len(used()); n != 100 {
-		t.Fatalf("%d of 100 live workers are used", n)
+	// The new workers left at once: the old ones are the only way.
+	for _, w := range workers[old:] {
+		w.conn, _ = net.Pipe()
+		w.sendCh, w.done = make(chan []byte), make(chan struct{})
+		close(w.done)
+		r.unregister("10.0.0.2", w)
 	}
-	first, second := add(3*time.Second, 3*time.Second), add(time.Second, time.Second)
-	third := add(1500*time.Millisecond, 0)
-	seen := used()
-	if len(seen) != 2 || !seen[second] || !seen[third] {
-		t.Fatalf("%d workers are used, want the two fresh ones", len(seen))
-	}
-	if w := r.repeatDownlinkConn("10.0.0.2", second, 1); w != third {
-		t.Fatal("a DNS copy went to a replaced worker")
-	}
-	// A worker that speaks again is alive, whenever it was registered.
-	first.noteRx(now)
-	old[0].noteRx(now)
-	if seen = used(); len(seen) != 4 || !seen[first] || !seen[old[0]] {
-		t.Fatalf("%d workers are used, want 4", len(seen))
-	}
-	// The new workers left: the others are used as before.
-	r.unregister("10.0.0.2", first)
-	r.unregister("10.0.0.2", second)
-	r.unregister("10.0.0.2", third)
-	if n := len(used()); n != 100 {
-		t.Fatalf("%d of 100 workers are used after the new ones left", n)
+	if share = downlinkShare(r, 60); len(share) != old {
+		t.Fatalf("%d of %d workers are used", len(share), old)
 	}
 }
 
-// The phone sleeps after a reconnect: all are silent, the newest still serves.
-func TestRawDownlinkSleepingAfterReplacement(t *testing.T) {
-	r, workers := testDownlinkWorkers(25*time.Second, 15*time.Second)
-	cs := r.sessions["10.0.0.2"]
-	workers[1].since = workers[1].lastRx.Load()
-	cs.newest = workers[1].since
-	for i := 0; i < 100; i++ {
-		if r.pickDownlinkConn("10.0.0.2", 60) != workers[1] {
-			t.Fatal("the newest worker must be used")
+// One worker of a live client reconnects during a download: the others have
+// sent nothing but keepalives, one carries the acknowledgements.
+func TestRawDownlinkKeepsWorkersOfOneWayDownload(t *testing.T) {
+	var ages []downlinkAges
+	for i := 0; i < 10; i++ {
+		ages = append(ages, downlinkAges{time.Minute, 4 * time.Second})
+	}
+	ages[3].rx = 0
+	for _, reconnected := range []time.Duration{0, 400 * time.Millisecond, time.Second, 3 * time.Second} {
+		r, workers := agedDownlinkWorkers(append(ages[:10:10], downlinkAges{reconnected, reconnected})...)
+		share := downlinkShare(r, 1400)
+		for i, w := range workers {
+			if share[w] < 20000/len(workers)/2 {
+				t.Errorf("reconnected %v ago: worker %d got %d of 20000 packets", reconnected, i, share[w])
+			}
 		}
 	}
-	workers[0].noteRx(time.Now().Add(-2 * time.Minute))
-	workers[1].noteRx(time.Now().Add(-time.Minute))
-	cs.newest = workers[1].lastRx.Load()
-	for i := 0; i < 100; i++ {
-		if r.pickDownlinkConn("10.0.0.2", 60) == nil {
-			t.Fatal("the path is lost")
-		}
+}
+
+// The phone sleeps after a reconnect: the newest worker serves until any of the
+// others speaks, and with everyone silent for long the path is not lost.
+func TestRawDownlinkSleepingAfterReplacement(t *testing.T) {
+	r, workers := agedDownlinkWorkers(downlinkAges{time.Minute, 25 * time.Second},
+		downlinkAges{time.Minute, 25 * time.Second}, downlinkAges{15 * time.Second, 15 * time.Second})
+	if share := downlinkShare(r, 60); len(share) != 1 || share[workers[2]] == 0 {
+		t.Fatal("the newest worker must be used")
+	}
+	workers[0].noteRx(time.Now())
+	if share := downlinkShare(r, 60); len(share) != 3 {
+		t.Fatalf("%d of 3 workers are used after the phone woke up", len(share))
+	}
+	for _, w := range workers {
+		w.noteRx(time.Now().Add(-time.Minute))
+		w.since = w.lastRx.Load()
+	}
+	if share := downlinkShare(r, 60); share[nil] != 0 {
+		t.Fatal("the path is lost")
 	}
 }
