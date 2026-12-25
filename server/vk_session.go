@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mrtt/internal/webcookies"
 )
 
 // VK binds a token to the IP that took it («access_token was given to another ip address»), so a token taken
@@ -30,12 +32,20 @@ type vkSessionTokens struct {
 }
 
 type vkSessionToken struct {
-	value   string
-	cookies [sha256.Size]byte // the session it was taken from
+	value string
+	// stored is the session the account record held, cookies the same one as VK renewed it since.
+	stored  [sha256.Size]byte
+	cookies string
 	at      time.Time
 }
 
-func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies string, fresh bool) (string, error) {
+func (t vkSessionToken) of(session [sha256.Size]byte) bool {
+	return t.stored == session || t.cookies != "" && sha256.Sum256([]byte(t.cookies)) == session
+}
+
+// vkSessionToken returns the token and the session's newest cookies. VK renews them in its answers as it does for
+// a browser; the caller stores them when they differ from its own, or the account would end with the old ones.
+func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies string, fresh bool) (string, string, error) {
 	cache, session := &p.vkTokens, sha256.Sum256([]byte(cookies))
 	for {
 		cache.mu.Lock()
@@ -50,14 +60,22 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 				fresh = false
 				continue
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", cookies, ctx.Err()
 			}
 		}
-		if cached, ok := cache.tokens[id]; ok && !fresh && cached.cookies == session && time.Since(cached.at) < vkSessionTokenTTL {
-			cache.mu.Unlock()
-			return cached.value, nil
+		cached := cache.tokens[id]
+		if cached.of(session) {
+			cookies = cached.cookies
+			if !fresh && cached.value != "" && time.Since(cached.at) < vkSessionTokenTTL {
+				cache.mu.Unlock()
+				return cached.value, cookies, nil
+			}
+			// The renewed cookies stay even if VK gives no token now.
+			cached.value = ""
+			cache.tokens[id] = cached
+		} else {
+			delete(cache.tokens, id)
 		}
-		delete(cache.tokens, id)
 		done := make(chan struct{})
 		cache.inFlight[id] = done
 		cache.mu.Unlock()
@@ -69,21 +87,23 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 		}()
 		break
 	}
+	// A client that gives up meanwhile must not lose the cookies of the answer.
+	ctx = context.WithoutCancel(ctx)
 	var last error
 	for _, domain := range vkWebDomains {
-		token, err := p.vkWebToken(ctx, domain, cookies)
+		token, renewed, err := p.vkWebToken(ctx, domain, cookies)
 		if err == nil {
 			cache.mu.Lock()
-			cache.tokens[id] = vkSessionToken{token, session, time.Now()}
+			cache.tokens[id] = vkSessionToken{token, session, renewed, time.Now()}
 			cache.mu.Unlock()
-			return token, nil
+			return token, renewed, nil
 		}
 		last = err
 	}
-	return "", last
+	return "", cookies, last
 }
 
-func (p *accountBindingProvider) vkWebToken(ctx context.Context, domain, cookies string) (string, error) {
+func (p *accountBindingProvider) vkWebToken(ctx context.Context, domain, cookies string) (string, string, error) {
 	address := "https://login." + domain + "/?act=web_token"
 	if p.vkTokens.login != nil {
 		address = p.vkTokens.login(domain)
@@ -91,7 +111,7 @@ func (p *accountBindingProvider) vkWebToken(ctx context.Context, domain, cookies
 	form := url.Values{"version": {"1"}, "app_id": {"6287487"}, "access_token": {""}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, address, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return "", cookies, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Cookie", cookies)
@@ -100,7 +120,7 @@ func (p *accountBindingProvider) vkWebToken(ctx context.Context, domain, cookies
 	request.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
 	response, err := p.http.Do(request)
 	if err != nil {
-		return "", errors.New("VK: web token request failed")
+		return "", cookies, errors.New("VK: web token request failed")
 	}
 	defer response.Body.Close()
 	var answer struct {
@@ -110,7 +130,7 @@ func (p *accountBindingProvider) vkWebToken(ctx context.Context, domain, cookies
 	}
 	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&answer) != nil ||
 		answer.Data.Token == "" || len(answer.Data.Token) > 8192 {
-		return "", errors.New("VK: the session gave no token, sign in to VK again")
+		return "", cookies, errors.New("VK: the session gave no token, sign in to VK again")
 	}
-	return answer.Data.Token, nil
+	return answer.Data.Token, webcookies.Renew(cookies, response, "remixsid"), nil
 }

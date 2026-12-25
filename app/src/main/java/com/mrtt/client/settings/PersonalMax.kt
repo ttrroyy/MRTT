@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,6 +29,22 @@ internal class PersonalMax(context: Context) {
     suspend fun bind(account: JSONObject) = mutex.withLock {
         require(account.getString("group_id").matches(Regex("-?[0-9]{1,63}")))
         save(account)
+    }
+
+    /**
+     * Сайт в окне входа — такой же клиент той же сессии и может обновить её токен
+     * сам. Привязка с прежним токеном [old] переходит на новый, даже если окно
+     * закрыли, не открыв группу; привязка с другим токеном не меняется.
+     */
+    fun keepSession(old: String, token: String, device: String) {
+        exchanges.launch {
+            mutex.withLock {
+                runCatching {
+                    val account = load()?.takeIf { it.optString("token") == old && it.optString("device_id") == device }
+                    if (account != null) save(account.put("token", token))
+                }
+            }
+        }
     }
 
     private fun load(): JSONObject? = values.getString("session", null)?.let {

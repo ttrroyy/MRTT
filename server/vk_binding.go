@@ -17,10 +17,10 @@ type vkBindingError struct {
 func (e *vkBindingError) Error() string { return e.err.Error() }
 func (e *vkBindingError) Unwrap() error { return e.err }
 
-func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount) (bindingLease, error) {
+func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant, account maxAccount, keep func(string)) (bindingLease, error) {
 	call := account.callState(grant.callSlot)
 	previousID := call.ID
-	lease, err := p.vkLeaseForCall(ctx, grant, account, &call)
+	lease, err := p.vkLeaseForCall(ctx, grant, &account, &call, keep)
 	if err != nil || previousID == call.ID {
 		return lease, err
 	}
@@ -31,7 +31,8 @@ func (p *accountBindingProvider) vkLease(ctx context.Context, grant bindingGrant
 	return lease, nil
 }
 
-func (p *accountBindingProvider) vkLeaseForCall(ctx context.Context, grant bindingGrant, account maxAccount, callState *vkCallState) (_ bindingLease, err error) {
+// vkLeaseForCall hands the cookies VK renewed to keep and puts them into account.
+func (p *accountBindingProvider) vkLeaseForCall(ctx context.Context, grant bindingGrant, account *maxAccount, callState *vkCallState, keep func(string)) (_ bindingLease, err error) {
 	const origin = "https://vk.ru"
 	stage := "session"
 	defer func() {
@@ -41,9 +42,17 @@ func (p *accountBindingProvider) vkLeaseForCall(ctx context.Context, grant bindi
 	}()
 	var lease bindingLease
 	token := account.Token
+	sessionToken := func(fresh bool) (string, error) {
+		token, cookies, err := p.vkSessionToken(ctx, grant.Account, account.Cookies, fresh)
+		if cookies != account.Cookies {
+			account.Cookies = cookies
+			keep(cookies)
+		}
+		return token, err
+	}
 	if account.Cookies != "" {
 		var err error
-		if token, err = p.vkSessionToken(ctx, grant.Account, account.Cookies, false); err != nil {
+		if token, err = sessionToken(false); err != nil {
 			return lease, err
 		}
 	}
@@ -56,7 +65,7 @@ func (p *accountBindingProvider) vkLeaseForCall(ctx context.Context, grant bindi
 	reply, err := callToken()
 	if err != nil && account.Cookies != "" {
 		// The cached session token expired or was revoked: one fresh one from the session.
-		if fresh, e := p.vkSessionToken(ctx, grant.Account, account.Cookies, true); e == nil {
+		if fresh, e := sessionToken(true); e == nil {
 			token = fresh
 			reply, err = callToken()
 		}

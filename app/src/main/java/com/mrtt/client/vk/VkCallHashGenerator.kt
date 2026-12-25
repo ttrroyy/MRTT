@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -209,6 +210,7 @@ object VkCallHashGenerator {
     internal suspend fun webSession(context: Context): Pair<String, String>? = withContext(Dispatchers.IO) {
         val ua = WebSettings.getDefaultUserAgent(context)
         val cm = android.webkit.CookieManager.getInstance()
+        val session = VkAuthWebViewManager.buildVkCookieHeader()
         val client = OkHttpClient.Builder()
             .followRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -230,15 +232,39 @@ object VkCallHashGenerator {
                 .header("Referer", "https://$domain/")
                 .post(form)
                 .build()
+            var renewed = emptyList<String>()
             val body = try {
-                client.newCall(request).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
+                client.newCall(request).execute().use {
+                    renewed = renewedCookies(request.url, it.headers("Set-Cookie"))
+                    if (it.isSuccessful) it.body?.string().orEmpty() else ""
+                }
             } catch (_: IOException) {
                 continue
             }
             val token = webTokenFrom(body)
-            if (token != null) return@withContext token to cookies
+            if (token != null) {
+                keepCookies(session, listOf(request.url to renewed))
+                val current = cm.getCookie("https://login.$domain/")?.takeIf { it.isNotBlank() && it.length <= 16_384 }
+                return@withContext token to (current ?: cookies)
+            }
         }
         null
+    }
+
+    /** What VK changed in the session by its answer, except for dropping the login itself: a refusal must not unlink the account. */
+    internal fun renewedCookies(url: HttpUrl, headers: List<String>, now: Long = System.currentTimeMillis()): List<String> =
+        headers.filter { header ->
+            val cookie = Cookie.parse(url, header)
+            cookie != null && (cookie.name != "remixsid" ||
+                cookie.value.isNotBlank() && cookie.value != "DELETED" && cookie.expiresAt > now)
+        }
+
+    /** These requests go past the WebView, so its cookies are renewed by hand; [session] tells that the account is still the same. */
+    private fun keepCookies(session: String, answers: List<Pair<HttpUrl, List<String>>>) {
+        if (answers.all { it.second.isEmpty() } || VkAuthWebViewManager.buildVkCookieHeader() != session) return
+        val cm = android.webkit.CookieManager.getInstance()
+        for ((url, headers) in answers) headers.forEach { cm.setCookie(url.toString(), it) }
+        cm.flush()
     }
 
     internal fun webTokenFrom(body: String): String? =
@@ -258,6 +284,8 @@ object VkCallHashGenerator {
 
     private fun obtainAccessTokenViaHttp(context: Context, oauthHost: String, cookieHeader: String): String? {
         if (cookieHeader.isBlank()) return null
+        val session = VkAuthWebViewManager.buildVkCookieHeader()
+        val answers = mutableListOf<Pair<HttpUrl, List<String>>>()
 
         val client = OkHttpClient.Builder()
             .followRedirects(false)
@@ -279,11 +307,15 @@ object VkCallHashGenerator {
                 .build()
 
             val hop = client.newCall(request).execute().use { response ->
+                answers += request.url to renewedCookies(request.url, response.headers("Set-Cookie"))
                 parseAuthorizeResponse(response)
             }
 
             val token = hop.token
-            if (token != null) return token
+            if (token != null) {
+                keepCookies(session, answers)
+                return token
+            }
             val next = hop.nextUrl
             if (next.isNullOrBlank()) return null
             url = url.resolve(next)?.takeIf(::isVkAuthUrl) ?: return null

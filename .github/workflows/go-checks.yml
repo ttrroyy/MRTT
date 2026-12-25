@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: server, dir: ., packages: ./server }
+          - { name: server, dir: ., packages: ./server ./internal/... }
           - { name: client, dir: go_client, packages: ./... }
           - { name: mdtt, dir: mdtt, packages: ./... }
     defaults:

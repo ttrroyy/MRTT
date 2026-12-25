@@ -91,6 +91,7 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
     LaunchedEffect(view, retry, loadError) {
         val browser = view ?: return@LaunchedEffect
         if (loadError != null) return@LaunchedEffect
+        var pageToken = ""
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (!saved && !failure) {
                 val response = kotlinx.coroutines.withTimeoutOrNull(4000) { suspendCancellableCoroutine<String?> { waiter ->
@@ -98,15 +99,22 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                 } }
                 val session = runCatching { JSONObject(response.orEmpty()) }.getOrNull()
                 if (session != null) {
-                    if (session.optBoolean("ready")) pageReady = true
+                    val ready = session.optBoolean("ready")
+                    if (ready) pageReady = true
                     val token = session.optString("token")
                     val device = session.optString("device")
+                    // Вышли из аккаунта: следующий токен — уже новый вход, а не продолжение этого.
+                    if (token.isEmpty()) pageToken = ""
+                    else if (token.length in 32..8192 && token.none(Char::isWhitespace) && token != pageToken) {
+                        if (server == null && pageToken.isNotEmpty()) PersonalMax(context).keepSession(pageToken, token, device)
+                        pageToken = token
+                    }
                     val chat = maxGroupFromUrl(session.optString("url"))
                     // Группы MAX имеют отрицательный ID, личные чаты — положительный.
                     // Раньше привязывался первый открытый чат: написал кому-то в этом
                     // окне — и привязка указывала на личную переписку вместо группы.
                     val group = chat?.takeIf { it.startsWith("-") }
-                    if (token.length in 32..8192 && token.none(Char::isWhitespace)) {
+                    if (ready && token.length in 32..8192 && token.none(Char::isWhitespace)) {
                          status = if (existingId != null) "Откройте группу в MAX, чтобы обновить привязку."
                          else "Вход выполнен. Создайте группу в MAX или откройте существующую."
                         if (chat != null && group == null) status = "Это личный чат. Для привязки откройте группу."
@@ -146,7 +154,8 @@ internal fun MaxOwnerDialog(server: ManagedServer? = null, existingId: String? =
                         }
                     }
                 }
-                if (!saved && !failure) delay(1500)
+                // Токен страницы нужен ещё до её входа: этим входом MAX может его сменить.
+                if (!saved && !failure) delay(if (pageReady) 1500 else 300)
             }
         }
     }
@@ -327,7 +336,7 @@ private val readMAXSession = """
     (() => {
         const app = document.getElementById('app') || document.body;
         const ready = !!app && !!app.querySelector('button, input, [role="button"]') && app.innerText.trim().length > 20;
-        if (location.origin !== '$MAX_WEB' || !ready) return {ready};
+        if (location.origin !== '$MAX_WEB') return {ready};
         const parse = value => { try { return JSON.parse(value); } catch { return value; } };
         const auth = parse(localStorage.getItem('__oneme_auth'));
         if (typeof auth?.token !== 'string') return {ready};

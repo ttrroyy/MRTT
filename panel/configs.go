@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mrtt/internal/webcookies"
 )
 
 const (
@@ -454,10 +456,10 @@ func (p *panel) importAccount(ctx context.Context, server managedServer, in acco
 		if len(cookies) > 7 && strings.EqualFold(cookies[:7], "cookie:") {
 			cookies = strings.TrimSpace(cookies[7:])
 		}
-		if cookies == "" || len(cookies) > 16_384 || strings.ContainsAny(cookies, "\r\n") {
+		if cookies == "" || len(cookies) > webcookies.Limit || strings.ContainsAny(cookies, "\r\n") {
 			return failure(400, "bad_request", "Вставьте значение заголовка Cookie одной строкой")
 		}
-		token, err := p.vkToken(ctx, cookies)
+		token, cookies, err := p.vkToken(ctx, cookies)
 		if err != nil {
 			return err
 		}
@@ -532,15 +534,15 @@ func (p *panel) removeAccount(ctx context.Context, server managedServer, id stri
 	return err
 }
 
-// vkToken asks for the web version's token the way the site itself does.
-func (p *panel) vkToken(ctx context.Context, cookies string) (string, error) {
+// vkToken asks for the web version's token the way the site itself does, and returns the cookies as VK renewed them.
+func (p *panel) vkToken(ctx context.Context, cookies string) (string, string, error) {
 	client := &http.Client{Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for _, domain := range []string{"vk.ru", "vk.com"} {
 		form := url.Values{"version": {"1"}, "app_id": {"6287487"}, "access_token": {""}}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://login."+domain+"/?act=web_token", strings.NewReader(form.Encode()))
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		request.Header.Set("Cookie", cookies)
@@ -559,8 +561,8 @@ func (p *panel) vkToken(ctx context.Context, cookies string) (string, error) {
 		err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&answer)
 		response.Body.Close()
 		if err == nil && answer.Data.Token != "" && len(answer.Data.Token) <= 8192 {
-			return answer.Data.Token, nil
+			return answer.Data.Token, webcookies.Renew(cookies, response, "remixsid"), nil
 		}
 	}
-	return "", failure(422, "account_session", "Сервис не принял эту сессию. Войдите в аккаунт ещё раз и скопируйте Cookie заново")
+	return "", "", failure(422, "account_session", "Сервис не принял эту сессию. Войдите в аккаунт ещё раз и скопируйте Cookie заново")
 }

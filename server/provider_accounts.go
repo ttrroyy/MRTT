@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mrtt/internal/webcookies"
 )
 
 var maxAccountID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -58,7 +61,7 @@ func (a maxAccount) valid() bool {
 			len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
 			(a.ConversationID == "" || maxConversationID.MatchString(a.ConversationID)) &&
 			a.GroupID == "" && len(a.UserAgent) == 0 &&
-			len(a.Cookies) <= 16384 && !strings.ContainsAny(a.Cookies, "\r\n")
+			len(a.Cookies) <= webcookies.Limit && !strings.ContainsAny(a.Cookies, "\r\n")
 	}
 	return a.Cookies == "" && len(a.VKCalls) == 0 && (a.Transport == "web" || a.Transport == "app") &&
 		len(a.Token) > 0 && len(a.Token) <= 8192 &&
@@ -120,6 +123,42 @@ func (s *maxAccountStore) lock(id string) (*os.File, error) {
 		return nil, errors.New("MAX: invalid account ID")
 	}
 	return lockServerFile(filepath.Join(s.dir, "."+id+".lock"))
+}
+
+// waitLock waits for the lock while another process or lease holds it.
+func (s *maxAccountStore) waitLock(ctx context.Context, id string) (*os.File, error) {
+	lock, err := s.lock(id)
+	if !errors.Is(err, unix.EWOULDBLOCK) {
+		return lock, err
+	}
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	for errors.Is(err, unix.EWOULDBLOCK) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-retry.C:
+			lock, err = s.lock(id)
+		}
+	}
+	return lock, err
+}
+
+// renewCookies stores the cookies VK renewed, unless the owner has signed in anew meanwhile.
+func (s *maxAccountStore) renewCookies(id, old, renewed string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	lock, err := s.waitLock(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	account, err := s.load(id)
+	if err != nil || account.Cookies != old {
+		return err
+	}
+	account.Cookies = renewed
+	return s.save(id, account)
 }
 
 func (s *maxAccountStore) load(id string) (maxAccount, error) {
@@ -267,19 +306,7 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	var lease bindingLease
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	lock, err := p.store.lock(grant.Account)
-	if errors.Is(err, unix.EWOULDBLOCK) {
-		retry := time.NewTicker(50 * time.Millisecond)
-		defer retry.Stop()
-		for errors.Is(err, unix.EWOULDBLOCK) {
-			select {
-			case <-ctx.Done():
-				return lease, ctx.Err()
-			case <-retry.C:
-				lock, err = p.store.lock(grant.Account)
-			}
-		}
-	}
+	lock, err := p.store.waitLock(ctx, grant.Account)
 	if err != nil {
 		return lease, err
 	}
@@ -304,10 +331,20 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		calls.slots[grant.callSlot].Lock()
 		defer calls.slots[grant.callSlot].Unlock()
 		call := &calls.calls[grant.callSlot]
-		lease, err := p.vkLeaseForCall(ctx, grant, account, call)
+		stored := account.Cookies
+		defer func() {
+			// If this fails, the next lease finds the renewed cookies in memory and stores them.
+			if account.Cookies != stored {
+				if err := p.store.renewCookies(grant.Account, stored, account.Cookies); err != nil {
+					log.Printf("VK: renewed session is not saved yet: %v", err)
+				}
+			}
+		}()
+		keep := func(string) {} // stored above, once the exchange is over
+		lease, err := p.vkLeaseForCall(ctx, grant, &account, call, keep)
 		if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
 			call.ID, call.LastRepair = "", time.Now().Unix()
-			return p.vkLeaseForCall(ctx, grant, account, call)
+			return p.vkLeaseForCall(ctx, grant, &account, call, keep)
 		}
 		return lease, err
 	}
@@ -319,7 +356,14 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	repairPause := int64(300)
 	var fetch func(maxAccount) (bindingLease, error)
 	if grant.Provider == "vk" {
-		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
+		fetch = func(a maxAccount) (bindingLease, error) {
+			return p.vkLease(ctx, grant, a, func(cookies string) {
+				account.Cookies, persisted.Cookies = cookies, cookies
+				if err := p.store.save(grant.Account, persisted); err != nil {
+					log.Printf("VK: renewed session is not saved yet: %v", err)
+				}
+			})
+		}
 	} else {
 		// MAX ends an empty call by itself: five minutes without a repair left
 		// the binding refusing every client after the second such end.

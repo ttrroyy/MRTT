@@ -98,8 +98,96 @@ func TestVKSessionTokenFollowsTheNewSession(t *testing.T) {
 	p := newAccountBindingProvider(nil)
 	p.vkTokens.login = func(string) string { return fake.URL }
 	for _, cookies := range []string{"old", "old", "new", "new"} {
-		if token, err := p.vkSessionToken(context.Background(), "owner", cookies, false); err != nil || token != "token-of-"+cookies {
+		if token, _, err := p.vkSessionToken(context.Background(), "owner", cookies, false); err != nil || token != "token-of-"+cookies {
 			t.Fatalf("session %s got %q, %v", cookies, token, err)
 		}
+	}
+}
+
+// VK renews the session's cookies in its answers: both ways of taking a lease store them, and a new sign-in of the
+// owner is not overwritten.
+func TestVKSessionCookiesAreRenewed(t *testing.T) {
+	for _, session := range []string{"", "client-session"} {
+		t.Run("call session "+session, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			key := filepath.Join(dir, "key")
+			if err := os.WriteFile(key, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := openMAXAccountStore(dir, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bind := func(cookies string) {
+				t.Helper()
+				if err := store.importAccount("owner", strings.NewReader(
+					`{"transport":"vk","token":"t","device_id":"d","cookies":"`+cookies+`"}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bind("remixsid=1")
+			var sent atomic.Value
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.ParseForm()
+				switch {
+				case r.URL.Path == "/web_token":
+					sent.Store(r.Header.Get("Cookie"))
+					w.Header().Add("Set-Cookie", r.Header.Get("Cookie")+"0; Path=/; Max-Age=1000")
+					io.WriteString(w, `{"data":{"access_token":"web-token"}}`)
+				case r.URL.Path == "/token":
+					io.WriteString(w, `{"response":{"token":"call-token"}}`)
+				case r.Form.Get("method") == "auth.anonymLogin":
+					io.WriteString(w, `{"session_key":"key"}`)
+				case r.Form.Get("method") == "vchat.startConversation":
+					io.WriteString(w, `{"id":"0e99a16f-d56b-403e-ad5e-a5387514bc58"}`)
+				default:
+					io.WriteString(w, `{"turn_server":{"url":"turn:relay.example.test:3478","username":"u","password":"p"}}`)
+				}
+			}))
+			defer fake.Close()
+			p := newAccountBindingProvider(store)
+			p.vkAPI, p.calls = fake.URL+"/token", fake.URL+"/calls"
+			p.vkTokens.login = func(string) string { return fake.URL + "/web_token" }
+			grant := bindingGrant{Provider: "vk", Account: "owner", Peer: "vpn.example.test:56000",
+				ExpiresAt: time.Now().Add(time.Hour).Unix(), callSession: session}
+			lease := func(want string) {
+				t.Helper()
+				if _, err := p.lease(context.Background(), grant); err != nil {
+					t.Fatal(err)
+				}
+				if saved, err := store.load("owner"); err != nil || saved.Cookies != want {
+					t.Fatalf("stored %q, want %q (%v)", saved.Cookies, want, err)
+				}
+			}
+			expire := func() {
+				cached := p.vkTokens.tokens["owner"]
+				cached.at = time.Time{}
+				p.vkTokens.tokens["owner"] = cached
+			}
+			lease("remixsid=10")
+			lease("remixsid=10") // the kept token, no new exchange
+			expire()
+			lease("remixsid=100")
+			if sent.Load() != "remixsid=10" {
+				t.Fatalf("the renewal went out with %q", sent.Load())
+			}
+			// A save that did not happen is made up for by the next lease.
+			account, _ := store.load("owner")
+			account.Cookies = "remixsid=10"
+			if err := store.save("owner", account); err != nil {
+				t.Fatal(err)
+			}
+			lease("remixsid=100")
+			// The owner's new sign-in wins over the renewed old session.
+			bind("remixsid=7")
+			lease("remixsid=70")
+			if err := store.renewCookies("owner", "remixsid=100", "remixsid=1000"); err != nil {
+				t.Fatal(err)
+			}
+			lease("remixsid=70")
+		})
 	}
 }

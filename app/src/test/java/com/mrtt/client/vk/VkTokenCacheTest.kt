@@ -1,5 +1,6 @@
 package com.mrtt.client
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,6 +14,14 @@ class VkTokenCacheTest {
         assertTrue(VkCallHashGenerator.tokenUsable("42", 2_000, "42", 1_000))
         assertFalse(VkCallHashGenerator.tokenUsable("42", 2_000, "43", 1_000))
         assertFalse(VkCallHashGenerator.tokenUsable("42", 2_000, "42", 2_000))
+    }
+
+    @Test
+    fun renewedCookiesAreKeptButTheLoginIsNeverDropped() {
+        val url = "https://login.vk.ru/?act=web_token".toHttpUrl()
+        val renewed = listOf("remixsid=new; Domain=.vk.ru; Path=/; Max-Age=1000", "p=1; Path=/", "s=; Max-Age=0")
+        val refused = listOf("remixsid=DELETED; Domain=.vk.ru; Max-Age=0", "remixsid=; Domain=.vk.ru", "p=1; Domain=example.com")
+        assertEquals(renewed, VkCallHashGenerator.renewedCookies(url, renewed + refused))
     }
 
     // proxy-turn-vk-android's scheme: login.vk.ru/?act=web_token answers {"type":"okay","data":{"access_token":…}}.
