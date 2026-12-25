@@ -63,6 +63,35 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun serverListOnlyThroughTheTunnel() {
+        val include = listOf(ip(0x01020300, 24), ip(0x01020340, 26), ip(0x05060708))
+        val plan = BypassRoutes.planPanelRoutes(include, listOf(ip(0x01020304)), listOf(ip(0x09000000, 8)), native = true)
+        for (inside in listOf(0x01020303L, 0x01020305L, 0x010203FFL, 0x05060708L)) assertTrue(covers(plan.allowed, inside))
+        for (outside in listOf(0x01020304L, 0x01020400L, 0x05060709L, 0x08080808L)) assertFalse(covers(plan.allowed, outside))
+        assertTrue(plan.excluded.isEmpty() && !plan.truncated)
+    }
+
+    @Test
+    fun serverListThatCannotBeUsedMeansFullTunnel() {
+        val hole = ip(0x01020304)
+        // Список недоступен, целиком исключён или не помещается: исключения при этом остаются.
+        for (include in listOf(emptyList(), listOf(hole), scattered)) {
+            val plan = BypassRoutes.planPanelRoutes(include, listOf(hole), emptyList(), native = true)
+            assertTrue(covers(plan.allowed, 0x08080808L))
+            assertFalse(covers(plan.allowed, hole.network))
+        }
+        assertEquals(listOf(Ipv4Cidr.ALL), BypassRoutes.planPanelRoutes(emptyList(), emptyList(), emptyList(), true).allowed)
+    }
+
+    @Test
+    fun serverAddressRanges() {
+        assertEquals(listOf("192.0.2.1/32", "192.0.2.2/31", "192.0.2.4/31"), BypassRoutes.expandRange("192.0.2.1-192.0.2.5"))
+        for (rule in listOf("my-site.example", "geoip:ru", "192.0.2.0/24", "192.0.2.1")) {
+            assertEquals(listOf(rule), BypassRoutes.expandRange(rule))
+        }
+    }
+
+    @Test
     fun everyProblemOfTheListIsReported() {
         val whole = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false)
         assertEquals(null, whole.problems())

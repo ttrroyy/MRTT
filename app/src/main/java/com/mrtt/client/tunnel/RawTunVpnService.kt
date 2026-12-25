@@ -122,10 +122,13 @@ class RawTunVpnService : VpnService() {
                 check(installed.isNotEmpty()) { "На устройстве нет приложений из списка App routing" }
                 installed.forEach { builder.addAllowedApplication(it) }
             } else {
-                val excluded = if (mode == "except") transport + selected else transport
-                excluded.filter(::isInstalled).forEach { builder.addDisallowedApplication(it) }
+                val bypassing = if (mode == "except") transport + selected else transport
+                bypassing.filter(::isInstalled).forEach { builder.addDisallowedApplication(it) }
             }
-            BypassRoutes.panelAllowedIps(rule, applicationContext) ?: "0.0.0.0/0"
+            val plan = BypassRoutes.panelRoutes(rule, applicationContext, dnsServers)
+            plan?.problems()?.let { diag("Правила маршрутов сервера применены не полностью: $it", isError = true) }
+            excluded = plan?.excluded.orEmpty().take(excludeLimit)
+            if (plan == null) "0.0.0.0/0" else (listOf(plan.allowedIps) + plan.kept).joinToString(", ")
         }
         for (route in routes.split(',').map(String::trim)) {
             try {

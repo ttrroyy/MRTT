@@ -35,8 +35,6 @@ object BypassRoutes {
     private const val TAG = "BypassRoutes"
     /** Макс. число правил (доменов/IP/CIDR) в списке обхода. */
     const val MAX_RULES = 100_000
-    /** Макс. число IP/сетей-дыр после DNS (несколько A на домен). */
-    private const val MAX_EXCLUDE_PREFIXES = 400
     /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
     private const val MAX_ALLOWED_PREFIXES = 2000
     /**
@@ -170,7 +168,39 @@ object BypassRoutes {
     ): BuildResult = runBlocking(Dispatchers.IO) {
         val rules = limitRules(parseRules(rawRules))
         if (rules.isEmpty()) return@runBlocking BuildResult("0.0.0.0/0", 0, emptyList(), false)
-        val app = context.applicationContext
+        val found = collect(rules, context.applicationContext, waitMs)
+        val native = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+        val plan = planRoutes(found.explicit, found.geo, native, protectedIps.mapNotNull(::parseCidr))
+        found.result(plan)
+    }
+
+    /** Адреса правил и то, чего получить не удалось: одно плохое правило остальным не мешает. */
+    private class Collected(
+        val explicit: Set<Ipv4Cidr>,
+        val geo: List<Ipv4Cidr>,
+        val unresolved: List<String>,
+        val geoErrors: List<String>,
+        val resolvedPreview: List<String>,
+        val pending: Int,
+    ) {
+        fun result(plan: RoutePlan): BuildResult {
+            Log.d(TAG, "bypass explicit=${explicit.size} geo=${geo.size} applied=${plan.applied} allowed=${plan.allowed.size} " +
+                "excluded=${plan.excluded.size} unresolved=${unresolved.size} pending=$pending truncated=${plan.truncated}")
+            return BuildResult(
+                allowedIps = plan.allowed.joinToString(", "),
+                excludeCount = plan.applied,
+                unresolved = unresolved,
+                truncated = plan.truncated,
+                resolvedPreview = resolvedPreview,
+                geoErrors = geoErrors,
+                excluded = plan.excluded,
+                kept = plan.kept,
+                pending = pending,
+            )
+        }
+    }
+
+    private suspend fun collect(rules: List<String>, app: Context, waitMs: Long): Collected {
         val goDnsArg = SettingsStore(app).resolveGoDnsArg()
         loadDiskCache(app)
 
@@ -214,21 +244,7 @@ object BypassRoutes {
             }
         }
 
-        val native = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
-        val plan = planRoutes(explicit, geo, native, protectedIps.mapNotNull(::parseCidr))
-        Log.d(TAG, "bypass explicit=${explicit.size} geo=${geo.size} applied=${plan.applied} allowed=${plan.allowed.size} " +
-            "excluded=${plan.excluded.size} unresolved=${unresolved.size} pending=${pending.size} truncated=${plan.truncated}")
-        BuildResult(
-            allowedIps = plan.allowed.joinToString(", "),
-            excludeCount = plan.applied,
-            unresolved = unresolved,
-            truncated = plan.truncated,
-            resolvedPreview = resolvedPreview,
-            geoErrors = geoErrors,
-            excluded = plan.excluded,
-            kept = plan.kept,
-            pending = pending.size,
-        )
+        return Collected(explicit, geo, unresolved, geoErrors, resolvedPreview, pending.size)
     }
 
     /**
@@ -302,57 +318,61 @@ object BypassRoutes {
         Unit
     }
 
-    internal suspend fun panelAllowedIps(routing: org.json.JSONObject, context: Context): String? =
+    /**
+     * Маршруты по правилам, присланным сервером; null — правил для адресов нет.
+     * Недоступная геобаза, неизвестная категория или домен без адреса подключению не мешают:
+     * такое правило пропускается. Если сервер велел пускать через VPN только список, а геобаза
+     * недоступна или адреса ещё определяются, через VPN идёт всё.
+     */
+    internal suspend fun panelRoutes(routing: org.json.JSONObject, context: Context, protectedIps: List<String>): BuildResult? =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            fun values(key: String): List<String> {
-                val items = routing.optJSONArray(key) ?: return emptyList()
-                return (0 until items.length()).map(items::getString)
+            val include = mutableListOf<String>()
+            val exclude = mutableListOf<String>()
+            for ((key, mode) in listOf("domains" to "domains_mode", "ips" to "ips_mode")) {
+                val items = routing.optJSONArray(key) ?: continue
+                val target = if (routing.optString(mode) == "tunnel") include else exclude
+                for (index in 0 until items.length()) target += expandRange(items.getString(index))
             }
-            val databases = GeoDatabases(context)
-            val domains = values("domains").flatMap { rule ->
-                if (GeoDatabases.kindOf(rule) == GeoKind.SITE) databases.entries(rule, 64) else listOf(rule)
-            }
-            val ips = values("ips").flatMap { rule ->
-                if (GeoDatabases.kindOf(rule) == GeoKind.IP) databases.entries(rule, MAX_EXCLUDE_PREFIXES) else listOf(rule)
-            }
-            if (domains.isEmpty() && ips.isEmpty()) return@withContext null
-            val dns = SettingsStore(context).resolveGoDnsArg()
-            val domainCidrs = domains.flatMap { host ->
-                resolveHosts(dns, domainLookupHosts(host) ?: listOf(host)).also {
-                    check(it.isNotEmpty()) { "App routing: не удалось разрешить домен $host" }
-                }
-            }
-            val ipCidrs = ips.flatMap { rule ->
-                if ('-' in rule) {
-                    val start = requireNotNull(parseIpv4(rule.substringBefore('-')))
-                    val end = requireNotNull(parseIpv4(rule.substringAfter('-')))
-                    require(start <= end)
-                    rangeToCidrs(start, end)
-                } else {
-                    listOf(requireNotNull(parseCidr(rule)))
-                }
-            }
-            val include = mutableListOf<Ipv4Cidr>()
-            val exclude = mutableListOf<Ipv4Cidr>()
-            val domainsOnly = routing.optString("domains_mode") == "tunnel"
-            val ipsOnly = routing.optString("ips_mode") == "tunnel"
-            (if (domainsOnly) include else exclude).addAll(domainCidrs)
-            (if (ipsOnly) include else exclude).addAll(ipCidrs)
-            val allowed = if (domainsOnly || ipsOnly) {
-                var routes = mergeCidrs(include)
-                for (hole in exclude.distinct()) {
-                    routes = routes.flatMap { it.subtract(hole) }
-                    require(routes.size <= MAX_ALLOWED_PREFIXES) { "App routing: слишком много маршрутов" }
-                }
-                routes
-            } else {
-                complementCidrs(exclude)
-            }
-            check(allowed.isNotEmpty() && allowed.size <= MAX_ALLOWED_PREFIXES) {
-                "App routing: нет допустимых маршрутов или превышен лимит"
-            }
-            allowed.joinToString(", ")
+            if (include.isEmpty() && exclude.isEmpty()) return@withContext null
+            val app = context.applicationContext
+            val direct = collect(exclude, app, CONNECT_DNS_WAIT_MS)
+            val tunnel = if (include.isEmpty()) null else collect(include, app, CONNECT_DNS_WAIT_MS)
+            // Иначе сайты из недостающей части молча пошли бы мимо VPN. Домен, у которого адреса
+            // нет вовсе, не в счёт: один мёртвый домен отменял бы список навсегда.
+            val complete = tunnel?.takeIf { it.geoErrors.isEmpty() && it.pending == 0 }
+            val native = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+            val plan = planPanelRoutes(complete?.let { it.explicit + it.geo }.orEmpty(), direct.explicit, direct.geo,
+                native, protectedIps.mapNotNull(::parseCidr))
+            Collected(direct.explicit, direct.geo, direct.unresolved + tunnel?.unresolved.orEmpty(),
+                direct.geoErrors + tunnel?.geoErrors.orEmpty(), direct.resolvedPreview,
+                direct.pending + (tunnel?.pending ?: 0)).result(plan)
         }
+
+    /** «1.2.3.4-1.2.3.9» → подсети; всё остальное без изменений. */
+    internal fun expandRange(rule: String): List<String> {
+        val start = parseIpv4(rule.substringBefore('-')) ?: return listOf(rule)
+        val end = parseIpv4(rule.substringAfter('-', "")) ?: return listOf(rule)
+        return rangeToCidrs(start, end).map { it.toString() }
+    }
+
+    /** Только [include] без исключений, а если это пусто или не помещается — весь трафик без исключений. */
+    internal fun planPanelRoutes(
+        include: Collection<Ipv4Cidr>, explicit: Collection<Ipv4Cidr>, geo: Collection<Ipv4Cidr>,
+        native: Boolean, protected: Collection<Ipv4Cidr> = emptyList(),
+    ): RoutePlan {
+        // Пересечение с дополнением исключений: оба списка отсортированы и не пересекаются внутри себя.
+        val wanted = mergedRanges(include)
+        val open = mergedRanges(complementCidrs(explicit + geo))
+        val routes = ArrayList<Ipv4Cidr>()
+        var a = 0
+        var b = 0
+        while (a < wanted.size && b < open.size && routes.size <= MAX_ALLOWED_PREFIXES) {
+            routes += rangeToCidrs(maxOf(wanted[a].first, open[b].first), minOf(wanted[a].second, open[b].second))
+            if (wanted[a].second < open[b].second) a++ else b++
+        }
+        if (routes.isEmpty() || routes.size > MAX_ALLOWED_PREFIXES) return planRoutes(explicit, geo, native, protected)
+        return RoutePlan(routes, emptyList(), emptyList(), routes.size, false)
+    }
 
     /** Правило-адрес (IP, подсеть, маска со звёздочкой), а не домен: для счётчиков на экране «Маршрут». */
     fun isAddressRule(rule: String): Boolean = GeoDatabases.kindOf(rule) == GeoKind.IP || parseRule(rule.trim()) != null
@@ -549,45 +569,6 @@ object BypassRoutes {
         }
         return out
     }
-
-    private fun mergeCidrs(list: List<Ipv4Cidr>): List<Ipv4Cidr> {
-        if (list.isEmpty()) return emptyList()
-        val sorted = list.map { it.networkCidr() }.distinct().sortedWith(
-            compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network }
-        )
-        // Collapse: remove ranges fully contained in a broader one.
-        val kept = mutableListOf<Ipv4Cidr>()
-        for (c in sorted.sortedBy { it.prefixLen }) {
-            if (kept.any { it.contains(c) }) continue
-            kept.removeAll { c.contains(it) }
-            kept.add(c)
-        }
-        // Try pairwise merge of siblings.
-        var changed = true
-        var cur = kept.sortedWith(compareBy({ it.network }, { it.prefixLen })).toMutableList()
-        while (changed) {
-            changed = false
-            val next = mutableListOf<Ipv4Cidr>()
-            var i = 0
-            while (i < cur.size) {
-                if (i + 1 < cur.size) {
-                    val a = cur[i]
-                    val b = cur[i + 1]
-                    val merged = a.tryMerge(b)
-                    if (merged != null) {
-                        next.add(merged)
-                        i += 2
-                        changed = true
-                        continue
-                    }
-                }
-                next.add(cur[i])
-                i++
-            }
-            cur = next
-        }
-        return cur.sortedWith(compareBy({ it.network }, { it.prefixLen }))
-    }
 }
 
 /** IPv4 CIDR as network address (host bits zeroed) + prefix length. */
@@ -604,50 +585,6 @@ data class Ipv4Cidr(val network: Long, val prefixLen: Int) {
     fun contains(other: Ipv4Cidr): Boolean {
         if (prefixLen > other.prefixLen) return false
         return (other.network and mask()) == network
-    }
-
-    fun overlaps(other: Ipv4Cidr): Boolean = contains(other) || other.contains(this)
-
-    fun subtract(hole: Ipv4Cidr): List<Ipv4Cidr> {
-        val self = networkCidr()
-        val h = hole.networkCidr()
-        if (!self.overlaps(h)) return listOf(self)
-        if (h.contains(self)) return emptyList()
-        // Split self until hole is carved out.
-        val result = ArrayList<Ipv4Cidr>(8)
-        val queue = ArrayDeque<Ipv4Cidr>()
-        queue.add(self)
-        while (queue.isNotEmpty()) {
-            val cur = queue.removeFirst()
-            if (!cur.overlaps(h)) {
-                result.add(cur)
-                continue
-            }
-            if (h.contains(cur)) continue
-            if (cur.prefixLen >= 32) continue
-            val (left, right) = cur.split()
-            queue.add(left)
-            queue.add(right)
-        }
-        return result
-    }
-
-    fun split(): Pair<Ipv4Cidr, Ipv4Cidr> {
-        require(prefixLen < 32)
-        val bit = 1L shl (31 - prefixLen)
-        val left = Ipv4Cidr(network, prefixLen + 1)
-        val right = Ipv4Cidr(network or bit, prefixLen + 1)
-        return left to right
-    }
-
-    fun tryMerge(other: Ipv4Cidr): Ipv4Cidr? {
-        if (prefixLen != other.prefixLen || prefixLen == 0) return null
-        val parentLen = prefixLen - 1
-        val parentMask = if (parentLen == 0) 0L else (-1L shl (32 - parentLen)) and 0xFFFF_FFFFL
-        if ((network and parentMask) != (other.network and parentMask)) return null
-        val bit = 1L shl (31 - parentLen)
-        if ((network xor other.network) != bit) return null
-        return Ipv4Cidr(network and parentMask, parentLen)
     }
 
     override fun toString(): String {
