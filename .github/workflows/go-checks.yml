@@ -1,0 +1,55 @@
+name: Go checks
+
+on:
+  push:
+    branches: [dev, stable]
+  pull_request:
+    branches: [dev, stable]
+  workflow_dispatch:
+
+concurrency:
+  group: go-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Vet and race (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: server, dir: ., packages: ./server }
+          - { name: client, dir: go_client, packages: ./... }
+          - { name: mdtt, dir: mdtt, packages: ./... }
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+            mdtt/go.sum
+
+      - name: Vet
+        run: go vet ${{ matrix.packages }}
+
+      - name: Test for data races
+        if: ${{ !cancelled() }}
+        run: go test -race -ldflags=-checklinkname=0 ${{ matrix.packages }}
+
+      - name: Check deployment scripts
+        if: ${{ !cancelled() && matrix.name == 'server' }}
+        run: for script in app/src/main/assets/*.sh; do bash -n "$script"; done
