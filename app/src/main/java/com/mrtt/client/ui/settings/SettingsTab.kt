@@ -484,7 +484,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     }, text = {
         Column {
             MrttChoice("Оформление", themeMode, listOf("system" to "Системное", "light" to "Светлое", "dark" to "Тёмное"), onSelect = onThemeChange)
-            MrttChoice("Палитра", palette, listOf("mrtt" to "MRTT", "indigo" to "Индиго", "forest" to "Лес", "espresso" to "Эспрессо")) {
+            MrttChoice("Палитра", palette, listOf("mrtt" to "MRTT", "indigo" to "Индиго", "forest" to "Лес", "espresso" to "Эспрессо", WINTER_PALETTE to "Зима")) {
                 scope.launch { store.saveThemePalette(it) }
             }
             MrttToggle("Системные цвета", dynamic) { scope.launch { store.saveDynamicColor(it) } }

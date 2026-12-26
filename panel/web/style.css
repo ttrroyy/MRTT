@@ -154,6 +154,30 @@
   --on-error-container: #ffdad6;
 }
 
+:root[data-palette="winter"] {
+  color-scheme: dark;
+  --bg: #0d112e;
+  --on-bg: #f4f6ff;
+  --primary: #f4f6ff;
+  --on-primary: #0d112e;
+  --surface: #1d2040;
+  --on-surface: #f4f6ff;
+  --dialog: #141734;
+  --container: #373b62;
+  --on-container: #f4f6ff;
+  --variant: #232747;
+  --muted: #a0a6c8;
+  --outline: #6d739a;
+  --line: #2d3157;
+  --error: #f2b8b5;
+  --error-container: #8c1d18;
+  --on-error-container: #f9dedc;
+}
+:root[data-palette="winter"] body {
+  background: linear-gradient(#070c20, #0b0f2a 25%, #0e1331 55%, #181534) fixed;
+}
+.snow { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 40; pointer-events: none; }
+
 :root[data-theme="light"] {
   --glass: linear-gradient(rgb(255 255 255 / .8), rgb(248 248 250 / .63));
   --glass-line: rgb(0 0 0 / .078);

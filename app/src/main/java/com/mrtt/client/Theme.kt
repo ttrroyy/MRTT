@@ -224,8 +224,36 @@ private val MrttLightColorScheme = lightColorScheme(
     surfaceTint = Color.Transparent,
 )
 
+// ═══ Зима — палитра только тёмная, общая для всех приложений семейства ═══
+internal const val WINTER_PALETTE = "winter"
+
+private val WinterColorScheme = darkColorScheme(
+    primary = Color(0xFFF4F6FF), onPrimary = Color(0xFF0D112E),
+    primaryContainer = Color(0xFF373B62), onPrimaryContainer = Color(0xFFF4F6FF),
+    secondary = Color(0xFFF4F6FF), onSecondary = Color(0xFF0D112E),
+    secondaryContainer = Color(0xFF373B62), onSecondaryContainer = Color(0xFFF4F6FF),
+    tertiary = Color(0xFFFFB74D), onTertiary = Color(0xFF271500),
+    tertiaryContainer = Color(0xFF5A3900), onTertiaryContainer = Color(0xFFFFE5BD),
+    background = Color(0xFF0D112E), onBackground = Color(0xFFF4F6FF),
+    surface = Color(0xFF1D2040), onSurface = Color(0xFFF4F6FF),
+    surfaceContainerLowest = Color(0xFF0B0E26), surfaceContainerLow = Color(0xFF111531),
+    surfaceContainer = Color(0xFF141734), surfaceContainerHigh = Color(0xFF1D2040),
+    surfaceContainerHighest = Color(0xFF272B50),
+    surfaceVariant = Color(0xFF232747), onSurfaceVariant = Color(0xFFA0A6C8),
+    outline = Color(0xFF6D739A), outlineVariant = Color(0xFF2D3157),
+    surfaceTint = Color.Transparent,
+)
+
+/** Фон главного экрана сверху вниз; null — у палитры он сплошной. */
+internal val LocalBackdropGradient = androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.ui.graphics.Brush?> { null }
+
+private val WinterBackdrop = androidx.compose.ui.graphics.Brush.verticalGradient(
+    0f to Color(0xFF070C20), .25f to Color(0xFF0B0F2A), .55f to Color(0xFF0E1331), 1f to Color(0xFF181534),
+)
+
 private fun getAppColorScheme(palette: String, isDark: Boolean): androidx.compose.material3.ColorScheme {
     return when (palette) {
+        WINTER_PALETTE -> WinterColorScheme
         "mrtt" -> if (isDark) MrttDarkColorScheme else MrttLightColorScheme
         "espresso" -> if (isDark) DarkColorScheme else LightColorScheme
         "forest" -> if (isDark) ForestDarkColorScheme else ForestLightColorScheme
@@ -258,7 +286,8 @@ fun MRTTTheme(
     themePalette: String = "indigo",
     content: @Composable () -> Unit
 ) {
-    val darkTheme = when (themeMode) {
+    val winter = themePalette == WINTER_PALETTE
+    val darkTheme = winter || when (themeMode) {
         "dark" -> true
         "light" -> false
         else -> isSystemInDarkTheme()
@@ -305,7 +334,8 @@ fun MRTTTheme(
             extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
         ),
         content = {
-            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides colorScheme.onBackground) {
+            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides colorScheme.onBackground,
+                LocalBackdropGradient provides if (winter) WinterBackdrop else null) {
                 content()
             }
         },

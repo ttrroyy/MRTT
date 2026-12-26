@@ -9,6 +9,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
+import com.mrtt.client.ui.WinterSnow
 import com.mrtt.client.ui.mrttGlass
 
 import com.mrtt.client.ui.rememberQrScanner
@@ -558,6 +559,7 @@ fun MainScreen(
             }
         }
 
+        if (LocalBackdropGradient.current != null) WinterSnow(Modifier.matchParentSize())
     }
 
     if (showQuickSettings) MrttQuickSettings(settingsStore, themeMode, onThemeChange) { showQuickSettings = false }
@@ -706,7 +708,8 @@ private fun openReleaseUrl(context: Context, url: String) {
 @Composable
 private fun AppBackdrop(modifier: Modifier = Modifier) {
     val background = MaterialTheme.colorScheme.background
-    Box(modifier.background(background).drawWithCache {
+    val gradient = LocalBackdropGradient.current
+    Box((if (gradient != null) modifier.background(gradient) else modifier.background(background)).drawWithCache {
         val shades = if (background.luminance() > 0.5f && size.width > 0f) {
             val colors = listOf(Color(0x1A46465A), Color.Transparent)
             listOf(

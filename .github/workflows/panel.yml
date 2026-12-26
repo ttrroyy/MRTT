@@ -41,6 +41,7 @@ jobs:
           shellcheck -S warning panel/install.sh panel/e2e.sh scripts/build-panel.sh
           node --check --input-type=module < panel/web/ui.js
           node --check --input-type=module < panel/web/app.js
+          node --check --input-type=module < panel/web/snow.js
 
       - name: Build
         run: bash scripts/build-panel.sh

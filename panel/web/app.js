@@ -3,6 +3,7 @@ import {
   bytes, busyLine, button, card, choice, column, confirmDialog, copy, date, digits, failed, field, h, icon, iconButton, muted,
   noSpaces, openDialog, openMenu, row, segments, slot, stats, text, toast, toggle,
 } from './ui.js';
+import { letItSnow } from './snow.js';
 
 const root = document.getElementById('app');
 const SECTIONS = [['configs', 'Конфиги'], ['subscriptions', 'Подписки'], ['accounts', 'Аккаунты'], ['cascade', 'Каскад'],
@@ -120,9 +121,11 @@ function showLogin() {
 
 function applyTheme() {
   const mode = localStorage.theme || 'system';
-  const dark = mode === 'dark' || mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches;
+  const winter = localStorage.palette === 'winter'; // this palette has no light side
+  const dark = winter || mode === 'dark' || mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches;
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   document.documentElement.dataset.palette = localStorage.palette || 'mrtt';
+  letItSnow(winter);
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 applyTheme();
@@ -132,7 +135,7 @@ function showSettings() {
     body: [
       choice('Оформление', localStorage.theme || 'system', [['system', 'Системное'], ['light', 'Светлое'], ['dark', 'Тёмное']],
         (value) => { localStorage.theme = value; applyTheme(); }),
-      choice('Палитра', localStorage.palette || 'mrtt', [['mrtt', 'MRTT'], ['indigo', 'Индиго'], ['forest', 'Лес'], ['espresso', 'Эспрессо']],
+      choice('Палитра', localStorage.palette || 'mrtt', [['mrtt', 'MRTT'], ['indigo', 'Индиго'], ['forest', 'Лес'], ['espresso', 'Эспрессо'], ['winter', 'Зима']],
         (value) => { localStorage.palette = value; applyTheme(); }),
       button('Базы GeoIP и GeoSite', 'text start', showGeo),
       button('Ключи API', 'text start', showTokens),
