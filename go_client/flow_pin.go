@@ -139,8 +139,13 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 		return udpBulk
 	}
 
-	if !containsWorker(workers, f.worker) || f.worker.suspect.Load() {
+	if !containsWorker(workers, f.worker) {
 		f.worker = p.leastLoaded(workers)
+	} else if f.worker.suspect.Load() {
+		// Подозрительны все — поток остаётся на месте, а не скачет между ними.
+		if alt := p.leastLoaded(workers); !alt.suspect.Load() {
+			f.worker = alt
+		}
 	}
 	if trySendWorker(f.worker, pkt) {
 		return udpPinned

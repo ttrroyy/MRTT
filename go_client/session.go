@@ -709,6 +709,9 @@ func RunSession(
 				continue
 			}
 			liveness.noteRx(time.Now())
+			if slot.suspect.Load() {
+				slot.suspect.Store(false)
+			}
 
 			if atomic.CompareAndSwapUint32(&firstWireRead, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)

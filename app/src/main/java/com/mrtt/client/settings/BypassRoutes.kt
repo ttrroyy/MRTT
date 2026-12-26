@@ -118,7 +118,7 @@ object BypassRoutes {
         if (native) {
             val all = collapse(holes)
             if (all.size <= MAX_NATIVE_EXCLUDES) return RoutePlan(listOf(Ipv4Cidr.ALL), all, kept, holes.size, false)
-            return RoutePlan(listOf(Ipv4Cidr.ALL), holes.take(MAX_NATIVE_EXCLUDES), kept, MAX_NATIVE_EXCLUDES, true)
+            return RoutePlan(listOf(Ipv4Cidr.ALL), (collapse(own) + wide).distinct().take(MAX_NATIVE_EXCLUDES), kept, MAX_NATIVE_EXCLUDES, true)
         }
         var lo = 0
         var hi = holes.size

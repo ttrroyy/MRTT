@@ -3,6 +3,7 @@
 let canvas = null;
 let seconds = 0;
 let last = 0;
+let request = 0;
 
 const part = (index, step) => (index + 1) * step % 1;
 
@@ -28,19 +29,19 @@ function draw() {
 }
 
 function frame(now) {
-  if (!canvas) return;
   const passed = now - last;
   if (passed >= 30) {
     last = now;
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) seconds += Math.min(passed, 100) / 1000;
     draw();
   }
-  requestAnimationFrame(frame); // a hidden tab gets no frames
+  request = requestAnimationFrame(frame); // a hidden tab gets no frames
 }
 
 export function letItSnow(on) {
   if (on === !!canvas) return;
   if (!on) {
+    cancelAnimationFrame(request);
     canvas.remove();
     canvas = null;
     return;
@@ -50,5 +51,5 @@ export function letItSnow(on) {
   canvas.setAttribute('aria-hidden', 'true');
   document.documentElement.append(canvas);
   draw();
-  requestAnimationFrame(frame);
+  request = requestAnimationFrame(frame);
 }

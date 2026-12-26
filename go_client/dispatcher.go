@@ -398,7 +398,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		default:
 			for i := 1; i < nw; i++ {
 				alt := (idx + i) % nw
-				if d.workers[alt].suspect.Load() {
+				if d.workers[alt].suspect.Load() && !d.workers[idx].suspect.Load() {
 					continue
 				}
 				select {
@@ -451,7 +451,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		// Текущий worker перегружен — ищем свободный, начинаем новый chunk
 		for i := 1; i < nw; i++ {
 			altIdx := (idx + i) % nw
-			if d.workers[altIdx].suspect.Load() {
+			if d.workers[altIdx].suspect.Load() && !d.workers[idx].suspect.Load() {
 				continue
 			}
 			select {

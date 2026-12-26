@@ -251,6 +251,9 @@ func installLocalProxyRules(sources []string) error {
 		// entry node for this packet: TPROXY here would take it into the local
 		// SOCKS5 and drop the client's per-domain route.
 		{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-m", "mark", "!", "--mark", "0x0/0xffff0000", "-j", "RETURN"},
+		// The VPS's own addresses, the public one included: the SOCKS5 would connect
+		// from the VPS itself, past blockRawHostInput and a firewall that trusts lo.
+		{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"},
 	}
 	for _, cidr := range localProxyBypass {
 		commands = append(commands, []string{"iptables", "-w", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})

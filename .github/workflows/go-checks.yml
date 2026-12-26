@@ -50,6 +50,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test -race -ldflags=-checklinkname=0 ${{ matrix.packages }}
 
+      - name: Local proxy in a real kernel
+        if: ${{ !cancelled() && matrix.name == 'server' }}
+        run: |
+          go test -c -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/server.test" ./server
+          sudo MRTT_TPROXY_TEST=1 "$RUNNER_TEMP/server.test" -test.run TestLocalProxyInterceptsClientTraffic -test.count=1 -test.v
+
       - name: Check deployment scripts
         if: ${{ !cancelled() && matrix.name == 'server' }}
         run: for script in app/src/main/assets/*.sh; do bash -n "$script"; done

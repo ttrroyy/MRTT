@@ -154,6 +154,10 @@ func nftNodeRoutingContext(ctx context.Context, body string) error {
 // left, less than a client needs to open its connections.
 const minRouteTTL = 60
 
+// routeAnswersMax bounds the learned addresses of all clients. The kernel sets
+// hold twice as many: an element that expired there counts until it is collected.
+const routeAnswersMax = 16384
+
 type routingDNSQuery struct {
 	client, resolver netip.Addr
 	port, id         uint16
@@ -300,7 +304,7 @@ func buildNodeRoutes(settings exitSettings, sourceProfiles map[netip.Addr]string
 				}
 				fmt.Fprintf(&body, "# Domains %x\n", sha256.Sum256([]byte(strings.Join(rule.Domains, "\x00"))))
 				set := routeSet(profile.ID, index)
-				fmt.Fprintf(&body, "add set ip %s %s { type ipv4_addr . ipv4_addr; flags timeout; size 16384; }\n",
+				fmt.Fprintf(&body, "add set ip %s %s { type ipv4_addr . ipv4_addr; flags timeout; size 32768; }\n",
 					nodeRoutingTable, set)
 				fmt.Fprintf(&body, "add rule ip %s %s ip saddr . ip daddr @%s %s\n",
 					nodeRoutingTable, chain, set, action)
@@ -539,20 +543,25 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) (deliver bool
 	defer r.nftMu.Unlock()
 	r.mu.Lock()
 	locked = true
+	room, evicted := r.makeRoomLocked(len(message.Answers), time.Now())
 	batch, added := r.dnsBatchLocked(key.client, host, message.Answers, time.Now())
 	r.mu.Unlock()
 	locked = false
-	if len(added) == 0 {
+	if len(added) == 0 && len(evicted) == 0 {
 		return
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	err := nftNodeRoutingContext(ctx, batch)
+	err := nftNodeRoutingContext(ctx, room+batch)
 	cancel()
-	if err != nil {
-		return false
-	}
 	r.mu.Lock()
 	locked = true
+	if err != nil {
+		// The kernel still holds them.
+		for key, until := range evicted {
+			r.answers[key] = until
+		}
+		return false
+	}
 	for key, until := range added {
 		r.answers[key] = until
 	}
@@ -572,6 +581,49 @@ func (r *nodeRoutingRuntime) ruleMatchesLocked(client netip.Addr, host string) b
 		}
 	}
 	return false
+}
+
+// makeRoomLocked frees places for need more addresses and returns the nft
+// commands that drop the evicted ones. A full table must not let new addresses
+// past their rule, and one client's flood of names must not push out the
+// others: the client with the most addresses loses those that end soonest.
+// Call with nftMu and r.mu held.
+func (r *nodeRoutingRuntime) makeRoomLocked(need int, now time.Time) (string, map[routingDNSAnswer]time.Time) {
+	if len(r.answers)+need <= routeAnswersMax {
+		return "", nil
+	}
+	for item, until := range r.answers {
+		if !until.After(now) {
+			delete(r.answers, item)
+		}
+	}
+	over := len(r.answers) + need - routeAnswersMax
+	if over <= 0 {
+		return "", nil
+	}
+	held := make(map[netip.Addr]int)
+	items := make([]routingDNSAnswer, 0, len(r.answers))
+	for item := range r.answers {
+		held[item.client]++
+		items = append(items, item)
+	}
+	slices.SortFunc(items, func(a, b routingDNSAnswer) int {
+		if order := held[b.client] - held[a.client]; order != 0 {
+			return order
+		}
+		return r.answers[a].Compare(r.answers[b])
+	})
+	// Some extra, so that a full table is not sorted for every reply.
+	items = items[:min(len(items), max(over, 256))]
+	var batch strings.Builder
+	evicted := make(map[routingDNSAnswer]time.Time, len(items))
+	for _, item := range items {
+		fmt.Fprintf(&batch, "add element ip %[1]s %[2]s { %[3]s . %[4]s }\ndelete element ip %[1]s %[2]s { %[3]s . %[4]s }\n",
+			nodeRoutingTable, item.set, item.client, item.address)
+		evicted[item] = r.answers[item]
+		delete(r.answers, item)
+	}
+	return batch.String(), evicted
 }
 
 // dnsBatchLocked returns the nft elements for a reply's A records in the set of
@@ -605,16 +657,6 @@ func (r *nodeRoutingRuntime) dnsBatchLocked(client netip.Addr, host string, answ
 			// ends sooner is renewed, or connections would leave the rule's exit.
 			if !until.Before(now.Add(time.Duration(ttl) * time.Second)) {
 				continue
-			}
-			if len(r.answers) >= 16384 {
-				for item, until := range r.answers {
-					if !until.After(now) {
-						delete(r.answers, item)
-					}
-				}
-			}
-			if len(r.answers)+len(added) >= 16384 {
-				break
 			}
 			if _, dup := added[key]; dup {
 				continue

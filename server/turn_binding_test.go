@@ -187,3 +187,63 @@ func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
 		t.Fatalf("budget heartbeat blocked by provider queue: %d", res.Code)
 	}
 }
+
+// One account of the config refuses, the other one is taken for a moment: the
+// request waits for it instead of passing the refusal on.
+func TestLeaseWaitsForBusyAccountAfterRefusal(t *testing.T) {
+	dir := t.TempDir()
+	path, socket := filepath.Join(dir, "registry.json"), filepath.Join(dir, "adapter.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived, release := make(chan struct{}, 16), make(chan struct{})
+	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if json.NewDecoder(r.Body).Decode(&request) != nil || request["account"] == "broken" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		arrived <- struct{}{}
+		<-release
+		json.NewEncoder(w).Encode(bindingLease{Username: "relay", Password: "temporary",
+			URLs: []string{"turn:example.test:3478"}, ExpiresAt: time.Now().Unix() + 60})
+	})}
+	go adapter.Serve(listener)
+	t.Cleanup(func() { _ = adapter.Close(); _ = listener.Close() })
+	registry := bindingRegistry{Sockets: map[string]string{"max": socket}, Grants: make(map[string]bindingGrant)}
+	secrets := make([]string, 2)
+	for id, accounts := range [][]string{{"taken"}, {"broken", "taken"}} {
+		secret := bytes.Repeat([]byte{byte(id + 1)}, sha256.Size)
+		digest := sha256.Sum256(secret)
+		secrets[id] = base64.RawURLEncoding.EncodeToString(secret)
+		registry.Grants[hex.EncodeToString(digest[:])] = bindingGrant{
+			Provider: "max", Account: accounts[0], Accounts: accounts, Peer: "vpn.test:56000",
+			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+		}
+	}
+	if err := writeBindingRegistry(path, registry); err != nil {
+		t.Fatal(err)
+	}
+	handle := turnBindingHandler(path, nil)
+	call := func(secret string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/turn-binding", strings.NewReader(`{"provider":"max","peer":"vpn.test:56000"}`))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		reply := httptest.NewRecorder()
+		handle.ServeHTTP(reply, req)
+		return reply.Code
+	}
+	for range leasesPerAccount {
+		go call(secrets[0])
+	}
+	for range leasesPerAccount {
+		<-arrived
+	}
+	code := make(chan int, 1)
+	go func() { code <- call(secrets[1]) }()
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	if got := <-code; got != http.StatusOK {
+		t.Fatalf("a free account was not waited for: %d", got)
+	}
+}

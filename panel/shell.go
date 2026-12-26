@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 const maxCommandOutput = 4 << 20
@@ -196,13 +197,26 @@ func (localShell) start(script string) (*process, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	var mu sync.Mutex
+	ended := false
 	kill := func() {
 		// The whole group, and the pipes too: a child that left it would keep the command from ending.
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		// Not once the command has ended: its number may belong to others by then.
+		mu.Lock()
+		if !ended {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		mu.Unlock()
 		stdout.Close()
 		stderr.Close()
 	}
 	return &process{stdin: stdin, stdout: stdout, stderr: stderr, kill: kill, wait: func() error {
+		// Until Wait collects the command its number stays taken, so kill cannot hit another one.
+		for unix.Waitid(unix.P_PID, cmd.Process.Pid, nil, unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+		}
+		mu.Lock()
+		ended = true
+		mu.Unlock()
 		err := cmd.Wait()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {

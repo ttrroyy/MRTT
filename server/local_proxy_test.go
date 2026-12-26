@@ -140,6 +140,34 @@ func TestLocalProxyInterceptsClientTraffic(t *testing.T) {
 	if udpCount.Load() == 0 || strings.TrimSpace(out) == "0" {
 		t.Fatalf("UDP did not go through the SOCKS5: %s, datagrams %d", out, udpCount.Load())
 	}
+	// The VPS's own public address must not be reached through the proxy, nor past the INPUT rule.
+	run("ip", "addr", "add", "198.51.100.7/32", "dev", "mrttlp0")
+	host, err := net.Listen("tcp", "198.51.100.7:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	var reached atomic.Int32
+	go func() {
+		for {
+			c, err := host.Accept()
+			if err != nil {
+				return
+			}
+			reached.Add(1)
+			c.Close()
+		}
+	}()
+	if err := blockRawHostInput(rawIfaceName); err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Command("iptables", "-w", "-D", "INPUT", "-i", rawIfaceName, "-m", "mark", "!", "--mark", localProxyMark+"/"+localProxyMark,
+		"-m", "comment", "--comment", "MRTT_RAW_MANAGED", "-j", "DROP").Run()
+	before := tcpCount.Load()
+	exec.Command("ip", "netns", "exec", "mrttlp", "curl", "-sS", "-m", "3", "http://"+host.Addr().String()+"/").Run()
+	if reached.Load() != 0 || tcpCount.Load() != before {
+		t.Fatalf("a client reached a service of the VPS: %d connections, %d through the SOCKS5", reached.Load(), tcpCount.Load()-before)
+	}
 	localProxyRuntime.apply(nil)
 	if exec.Command("iptables", "-t", "mangle", "-C", "PREROUTING", "-i", "mrttlp0", "-j", localProxyChain).Run() == nil {
 		t.Fatal("rules left after switching off")

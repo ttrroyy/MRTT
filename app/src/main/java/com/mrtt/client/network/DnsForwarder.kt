@@ -115,7 +115,8 @@ internal object DnsForwarder {
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val body = response.body ?: throw IOException("Пустой ответ DNS")
-            if (body.contentLength() > 65_535) throw IOException("Слишком большой ответ DNS")
+            // Длину сервер может и не назвать, поэтому считается прочитанное.
+            if (body.source().request(65_536)) throw IOException("Слишком большой ответ DNS")
             return body.bytes()
         }
     }

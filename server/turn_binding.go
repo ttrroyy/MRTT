@@ -300,6 +300,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		order := cooldowns.order(grant.Provider, grant.accountList(), request.CallSlot, time.Now())
 		var refusal error
 		for waitUntil := time.Now().Add(leaseWait); ; {
+			var busy []string
 			for i, id := range order {
 				err = issue(id, i == len(order)-1)
 				if err == nil {
@@ -310,6 +311,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					break
 				}
 				if errors.Is(err, errAccountBusy) {
+					busy = append(busy, id)
 					continue
 				}
 				refusal = err
@@ -318,11 +320,15 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
 				}
 			}
-			// Every account is taken by other requests: wait for a place.
-			if !errors.Is(err, errAccountBusy) || refusal != nil || r.Context().Err() != nil || time.Now().After(waitUntil) {
+			// The accounts left are taken by other requests: wait for a place.
+			if err == nil || len(busy) == 0 || r.Context().Err() != nil || time.Now().After(waitUntil) {
 				break
 			}
-			time.Sleep(50 * time.Millisecond)
+			order = busy
+			select {
+			case <-r.Context().Done():
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 		if errors.Is(err, errAccountBusy) && refusal == nil {
 			w.WriteHeader(http.StatusTooManyRequests)

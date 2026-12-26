@@ -252,4 +252,25 @@ func TestDispatcherAvoidsSuspectWorker(t *testing.T) {
 	if workerHolding(ws) == nil {
 		t.Fatal("a packet was dropped though the workers have room")
 	}
+	// Переполнен текущий — берут соседа, хоть и он подозрителен.
+	for _, size := range []int{60, 1300} {
+		for range 3*(cap(ws[0].SendCh)+cap(ws[0].PrioCh)) + 8 {
+			d.dispatchPacket(ipv4Packet(6, ipA, ipB, 50000, 443, size))
+		}
+	}
+	for _, w := range ws {
+		if len(w.SendCh) != cap(w.SendCh) || len(w.PrioCh) != cap(w.PrioCh) {
+			t.Fatalf("worker %d has room while packets are dropped", w.ID)
+		}
+	}
+	// Закреплённый поток при этом не скачет между ними.
+	drain(ws)
+	p.send(ws, game, 3)
+	pinned = workerHolding(ws)
+	for i := range 6 {
+		drain(ws)
+		if p.send(ws, game, int64(4+i)); workerHolding(ws) != pinned {
+			t.Fatal("a pinned flow hops while every worker is suspect")
+		}
+	}
 }
