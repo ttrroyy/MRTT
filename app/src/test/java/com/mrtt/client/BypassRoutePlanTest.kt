@@ -72,6 +72,30 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun serverListKeepsTheTunnelDns() {
+        val dns = ip(0x01010101)
+        val inside = ip(0x05060708)
+        val include = listOf(ip(0x05060700, 24))
+        fun kept(explicit: List<Ipv4Cidr>, geo: List<Ipv4Cidr>) =
+            BypassRoutes.planPanelRoutes(include, explicit, geo, native = true, protected = listOf(dns, inside)).kept
+        assertEquals(listOf(dns), kept(emptyList(), emptyList()))
+        assertEquals(listOf(dns), kept(emptyList(), listOf(ip(0x01000000, 8))))
+        // Адрес DNS исключён самим списком.
+        assertTrue(kept(listOf(ip(0x01010100, 24)), emptyList()).isEmpty())
+    }
+
+    @Test
+    fun refusalIsAnAnswerButGarbageIsNot() {
+        fun reply(id: Int, flags: Int) = ByteArray(12).also {
+            it[0] = (id shr 8).toByte(); it[1] = id.toByte(); it[2] = (flags shr 8).toByte(); it[3] = flags.toByte()
+        }
+        assertEquals(emptySet<Ipv4Cidr>(), AppDnsResolver.parseDnsARecords(reply(7, 0x8183), 12, 7))
+        assertEquals(null, AppDnsResolver.parseDnsARecords(reply(8, 0x8180), 12, 7))
+        assertEquals(null, AppDnsResolver.parseDnsARecords(reply(7, 0x0100), 12, 7))
+        assertEquals(null, AppDnsResolver.parseDnsARecords(ByteArray(5), 5, 7))
+    }
+
+    @Test
     fun serverListThatCannotBeUsedMeansFullTunnel() {
         val hole = ip(0x01020304)
         // Список недоступен, целиком исключён или не помещается: исключения при этом остаются.

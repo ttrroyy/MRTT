@@ -60,6 +60,8 @@ object BypassRoutes {
     private val lookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_PARALLEL_DNS))
     /** Когда у домена в последний раз не нашлось адреса. */
     private val failedAt = ConcurrentHashMap<String, Long>()
+    /** Домены, на последний запрос о которых не ответил ни один DNS. */
+    private val unanswered = ConcurrentHashMap.newKeySet<String>()
     private val diskLock = Any()
     private var diskLoaded = false
 
@@ -182,6 +184,8 @@ object BypassRoutes {
         val geoErrors: List<String>,
         val resolvedPreview: List<String>,
         val pending: Int,
+        /** Есть домены без адресов, о которых DNS промолчал. */
+        val silent: Boolean = false,
     ) {
         fun result(plan: RoutePlan): BuildResult {
             Log.d(TAG, "bypass explicit=${explicit.size} geo=${geo.size} applied=${plan.applied} allowed=${plan.allowed.size} " +
@@ -244,7 +248,8 @@ object BypassRoutes {
             }
         }
 
-        return Collected(explicit, geo, unresolved, geoErrors, resolvedPreview, pending.size)
+        val silent = hosts.any { host -> "$goDnsArg|$host".let { it in unanswered && resolveCache[it] == null } }
+        return Collected(explicit, geo, unresolved, geoErrors, resolvedPreview, pending.size, silent)
     }
 
     /**
@@ -254,7 +259,9 @@ object BypassRoutes {
     private suspend fun resolveMany(app: Context, goDnsArg: String, hosts: Set<String>, waitMs: Long): Set<String> {
         val now = System.currentTimeMillis()
         // Неудачи доменов из прежнего списка больше не нужны.
-        failedAt.keys.retainAll(hosts.mapTo(hashSetOf<String>()) { "$goDnsArg|$it" })
+        val current = hosts.mapTo(hashSetOf<String>()) { "$goDnsArg|$it" }
+        failedAt.keys.retainAll(current)
+        unanswered.retainAll(current)
         val stale = lookupOrder(hosts.filter { host ->
             resolveCache["$goDnsArg|$host"]?.let { now - it.first < RESOLVE_TTL_MS } != true
         }) { host -> "$goDnsArg|$host".let { key -> failedAt[key] ?: resolveCache[key]?.first ?: 0L } }
@@ -339,7 +346,11 @@ object BypassRoutes {
             val tunnel = if (include.isEmpty()) null else collect(include, app, CONNECT_DNS_WAIT_MS)
             // Иначе сайты из недостающей части молча пошли бы мимо VPN. Домен, у которого адреса
             // нет вовсе, не в счёт: один мёртвый домен отменял бы список навсегда.
-            val complete = tunnel?.takeIf { it.geoErrors.isEmpty() && it.pending == 0 }
+            // Но если DNS не отвечает вообще, адресов нет из-за сети, а не из-за домена.
+            val complete = tunnel?.takeIf {
+                it.geoErrors.isEmpty() && it.pending == 0 &&
+                    !(it.silent && !AppDnsResolver.answers(SettingsStore(app).resolveGoDnsArg()))
+            }
             val native = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
             val plan = planPanelRoutes(complete?.let { it.explicit + it.geo }.orEmpty(), direct.explicit, direct.geo,
                 native, protectedIps.mapNotNull(::parseCidr))
@@ -371,7 +382,9 @@ object BypassRoutes {
             if (wanted[a].second < open[b].second) a++ else b++
         }
         if (routes.isEmpty() || routes.size > MAX_ALLOWED_PREFIXES) return planRoutes(explicit, geo, native, protected)
-        return RoutePlan(routes, emptyList(), emptyList(), routes.size, false)
+        // Без своего маршрута запросы к DNS туннеля ушли бы мимо VPN.
+        val kept = protected.filter { ip -> explicit.none { it.contains(ip) } && routes.none { it.contains(ip) } }.distinct()
+        return RoutePlan(routes, emptyList(), kept, routes.size, false)
     }
 
     /** Правило-адрес (IP, подсеть, маска со звёздочкой), а не домен: для счётчиков на экране «Маршрут». */
@@ -424,8 +437,8 @@ object BypassRoutes {
                 AppDnsResolver.lookupAForBypass(goDnsArg, host)
             }.getOrElse {
                 Log.w(TAG, "bypass DNS resolve failed for $host: ${it.message}")
-                emptySet()
-            }
+                null
+            }.also { if (it == null) unanswered.add(cacheKey) else unanswered.remove(cacheKey) }.orEmpty()
             val effective = if (addrs.isNotEmpty()) {
                 addrs
             } else {

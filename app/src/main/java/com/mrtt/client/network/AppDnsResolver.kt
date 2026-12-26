@@ -43,65 +43,61 @@ object AppDnsResolver {
         if (cached != null && now - cached.first < UDP_PROBE_TTL_MS) return cached.second
 
         val reachable = runCatching {
-            queryUdpA(serverIp, PROBE_HOST, UDP_PROBE_TIMEOUT_MS).isNotEmpty()
+            !queryUdpA(serverIp, PROBE_HOST, UDP_PROBE_TIMEOUT_MS).isNullOrEmpty()
         }.getOrDefault(false)
 
         udpReachabilityCache[serverIp] = now to reachable
         return reachable
     }
 
-    fun lookupAForBypass(goDnsArg: String, hostname: String, timeoutMs: Int = 2500): Set<Ipv4Cidr> {
+    /** Работает ли DNS вообще: отвечает ли хоть один сервер о заведомо живом домене. */
+    fun answers(goDnsArg: String): Boolean = lookupAForBypass(goDnsArg, PROBE_HOST) != null
+
+    /** Пустой набор — серверы ответили, что адресов нет; null — не ответил никто. */
+    fun lookupAForBypass(goDnsArg: String, hostname: String, timeoutMs: Int = 2500): Set<Ipv4Cidr>? {
         val host = hostname.trim().trimEnd('.').lowercase()
         if (host.isEmpty()) return emptySet()
 
-        val out = linkedSetOf<Ipv4Cidr>()
+        val answers = mutableListOf<Set<Ipv4Cidr>>()
         val isDoh = SettingsStore.isDohGoDnsPreset(
             SettingsStore.goDnsDisplayFromArg(goDnsArg).preset
         ) || goDnsArg.trim().startsWith("doh:", ignoreCase = true)
 
         if (isDoh) {
-            out.addAll(lookupViaDoh(goDnsArg, host, timeoutMs))
+            answers += lookupViaDoh(goDnsArg, host, timeoutMs)
         } else {
-            out.addAll(lookupViaUdp(goDnsArg, host, timeoutMs))
+            answers += lookupViaUdp(goDnsArg, host, timeoutMs)
         }
 
         for (server in bypassExtraUdpServers) {
             if (!isUdpServerReachable(server)) continue
-            val addrs = runCatching { queryUdpA(server, host, timeoutMs) }
+            runCatching { queryUdpA(server, host, timeoutMs) }
                 .onFailure { Log.w(TAG, "bypass UDP $server failed for $host: ${it.message}") }
-                .getOrDefault(emptySet())
-            out.addAll(addrs)
+                .getOrNull()?.let { answers += it }
         }
 
+        val out = answers.flatten().toSet()
         Log.d(TAG, "bypass $host → ${out.joinToString { it.toString() }.ifEmpty { "(empty)" }}")
-        return out
+        return out.takeIf { answers.isNotEmpty() }
     }
 
-    private fun lookupViaUdp(goDnsArg: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr> {
+    private fun lookupViaUdp(goDnsArg: String, hostname: String, timeoutMs: Int): List<Set<Ipv4Cidr>> {
         val servers = SettingsStore.goDnsDisplayFromArg(goDnsArg).servers
             .ifEmpty { SettingsStore.goDnsDisplay("yandex").servers }
-        val out = linkedSetOf<Ipv4Cidr>()
-        for (server in servers) {
-            if (!isUdpServerReachable(server)) continue
-            val addrs = runCatching { queryUdpA(server, hostname, timeoutMs) }
+        return servers.mapNotNull { server ->
+            if (!isUdpServerReachable(server)) return@mapNotNull null
+            runCatching { queryUdpA(server, hostname, timeoutMs) }
                 .onFailure { Log.w(TAG, "UDP DNS $server failed for $hostname: ${it.message}") }
-                .getOrDefault(emptySet())
-            out.addAll(addrs)
+                .getOrNull()
         }
-        return out
     }
 
-    private fun lookupViaDoh(goDnsArg: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr> {
-        val endpoints = dohEndpoints(goDnsArg)
-        val out = linkedSetOf<Ipv4Cidr>()
-        for (endpoint in endpoints) {
-            val addrs = runCatching { queryDohA(endpoint, hostname, timeoutMs) }
+    private fun lookupViaDoh(goDnsArg: String, hostname: String, timeoutMs: Int): List<Set<Ipv4Cidr>> =
+        dohEndpoints(goDnsArg).mapNotNull { endpoint ->
+            runCatching { queryDohA(endpoint, hostname, timeoutMs) }
                 .onFailure { Log.w(TAG, "DoH $endpoint failed for $hostname: ${it.message}") }
-                .getOrDefault(emptySet())
-            out.addAll(addrs)
+                .getOrNull()
         }
-        return out
-    }
 
     private fun dohEndpoints(goDnsArg: String): List<String> {
         val display = SettingsStore.goDnsDisplayFromArg(goDnsArg)
@@ -137,7 +133,7 @@ object AppDnsResolver {
         }
     }
 
-    private fun queryUdpA(serverIp: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr> {
+    private fun queryUdpA(serverIp: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr>? {
         val txId = Random.nextInt(0, 0x10000)
         val query = buildDnsQuery(txId, hostname)
         DatagramSocket().use { socket ->
@@ -151,7 +147,7 @@ object AppDnsResolver {
         }
     }
 
-    private fun queryDohA(endpoint: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr> {
+    private fun queryDohA(endpoint: String, hostname: String, timeoutMs: Int): Set<Ipv4Cidr>? {
         val txId = Random.nextInt(0, 0x10000)
         val query = buildDnsQuery(txId, hostname)
         val timeout = timeoutMs.coerceIn(500, 8000).toLong()
@@ -170,8 +166,8 @@ object AppDnsResolver {
         dohHostHeader(endpoint)?.let { requestBuilder.header("Host", it) }
 
         client.newCall(requestBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful) return emptySet()
-            val data = response.body?.bytes() ?: return emptySet()
+            if (!response.isSuccessful) return null
+            val data = response.body?.bytes() ?: return null
             return parseDnsARecords(data, data.size, txId)
         }
     }
@@ -217,14 +213,14 @@ object AppDnsResolver {
         return packet
     }
 
-    /** Разбор DNS-ответа: только A (type=1). */
-    private fun parseDnsARecords(data: ByteArray, length: Int, txId: Int): Set<Ipv4Cidr> {
-        if (length < 12) return emptySet()
+    /** Разбор DNS-ответа: только A (type=1); null — это не ответ на наш запрос. */
+    internal fun parseDnsARecords(data: ByteArray, length: Int, txId: Int): Set<Ipv4Cidr>? {
+        if (length < 12) return null
         val respId = ((data[0].toInt() and 0xff) shl 8) or (data[1].toInt() and 0xff)
-        if (respId != txId) return emptySet()
+        if (respId != txId) return null
 
         val flags = ((data[2].toInt() and 0xff) shl 8) or (data[3].toInt() and 0xff)
-        if ((flags and 0x8000) == 0) return emptySet()
+        if ((flags and 0x8000) == 0) return null
         val rcode = flags and 0x000F
         if (rcode != 0) return emptySet()
 
