@@ -58,7 +58,9 @@ func nativeConnection(ctx context.Context, packet net.PacketConn, peer net.Addr,
 	conn, err := dtls.ServerWithOptions(first, peer, dtls.WithCertificates(cert),
 		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
 		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-		dtls.WithConnectionIDGenerator(dtls.RandomCIDGenerator(8)), dtls.WithMTU(1100))
+		dtls.WithConnectionIDGenerator(dtls.RandomCIDGenerator(8)), dtls.WithMTU(1100),
+		// The default window of 64 drops packets that a relay delivers late.
+		dtls.WithReplayProtectionWindow(1024))
 	if err != nil {
 		return
 	}

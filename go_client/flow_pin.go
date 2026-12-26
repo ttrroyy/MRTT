@@ -139,7 +139,7 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 		return udpBulk
 	}
 
-	if !containsWorker(workers, f.worker) {
+	if !containsWorker(workers, f.worker) || f.worker.suspect.Load() {
 		f.worker = p.leastLoaded(workers)
 	}
 	if trySendWorker(f.worker, pkt) {
@@ -177,10 +177,10 @@ func (p *flowPinner) leastLoaded(workers []*WorkerSlot) *WorkerSlot {
 	start := p.rr % n
 	p.rr++
 	best := workers[start]
-	bestLoad := len(best.SendCh) + len(best.PrioCh)
+	bestLoad := best.load()
 	for i := 1; i < n && bestLoad > 0; i++ {
 		w := workers[(start+i)%n]
-		if load := len(w.SendCh) + len(w.PrioCh); load < bestLoad {
+		if load := w.load(); load < bestLoad {
 			best, bestLoad = w, load
 		}
 	}

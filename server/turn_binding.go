@@ -144,9 +144,17 @@ var (
 	errInvalidLease = errors.New("unusable TURN parameters")
 )
 
+const (
+	// leasesPerAccount bounds the provider exchanges of one account at a time.
+	leasesPerAccount = 4
+	// leaseWait — how long a request waits for a place. Phones that share an
+	// account often start together; a refusal costs each of them three seconds.
+	leaseWait = 2 * time.Second
+)
+
 func turnBindingHandler(path string, accountProvider *accountBindingProvider) http.HandlerFunc {
-	requestAdmission := make(chan struct{}, 64)
-	requestSlots := make(chan struct{}, 16)
+	requestAdmission := make(chan struct{}, 128)
+	requestSlots := make(chan struct{}, 48)
 	var accountMu sync.Mutex
 	inFlight := make(map[string]int)
 	var budgets bindingWorkerBudgets
@@ -250,7 +258,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		issue := func(id string, last bool) error {
 			key := grant.Provider + ":" + id
 			accountMu.Lock()
-			if inFlight[key] >= 4 {
+			if inFlight[key] >= leasesPerAccount {
 				accountMu.Unlock()
 				return errAccountBusy
 			}
@@ -291,23 +299,30 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		order := cooldowns.order(grant.Provider, grant.accountList(), request.CallSlot, time.Now())
 		var refusal error
-		for i, id := range order {
-			err = issue(id, i == len(order)-1)
-			if err == nil {
-				cooldowns.note(grant.Provider+":"+id, false, time.Now())
+		for waitUntil := time.Now().Add(leaseWait); ; {
+			for i, id := range order {
+				err = issue(id, i == len(order)-1)
+				if err == nil {
+					cooldowns.note(grant.Provider+":"+id, false, time.Now())
+					break
+				}
+				if r.Context().Err() != nil {
+					break
+				}
+				if errors.Is(err, errAccountBusy) {
+					continue
+				}
+				refusal = err
+				if len(order) > 1 {
+					cooldowns.note(grant.Provider+":"+id, true, time.Now())
+					fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
+				}
+			}
+			// Every account is taken by other requests: wait for a place.
+			if !errors.Is(err, errAccountBusy) || refusal != nil || r.Context().Err() != nil || time.Now().After(waitUntil) {
 				break
 			}
-			if r.Context().Err() != nil {
-				break
-			}
-			if errors.Is(err, errAccountBusy) {
-				continue
-			}
-			refusal = err
-			if len(order) > 1 {
-				cooldowns.note(grant.Provider+":"+id, true, time.Now())
-				fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
-			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		if errors.Is(err, errAccountBusy) && refusal == nil {
 			w.WriteHeader(http.StatusTooManyRequests)

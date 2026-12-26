@@ -219,3 +219,43 @@ func TestLivenessWakeToleratesLostFirstProbes(t *testing.T) {
 		}
 	}
 }
+
+// Один relay замолчал, соседние живы: поток обходят через секунды, а не через 15 с.
+func TestLivenessSuspectsOnlyTheSilentFlow(t *testing.T) {
+	s := newSim(t)
+	s.run(10*time.Second, false, true)
+	tick := func(neighbours, answer bool) livenessStep {
+		s.now = s.now.Add(livenessTick)
+		if neighbours {
+			s.l.tunnelRx.Store(s.now.UnixMilli())
+		}
+		st := s.p.step(s.now, false)
+		if st.sendKeepalive && answer {
+			s.l.notePong(s.now)
+		}
+		return st
+	}
+	// Молчат все: дело в сети, обходить некого.
+	for i := range 12 {
+		if tick(false, false).suspect {
+			t.Fatalf("a flow became suspect at +%d s while the whole network is silent", i+1)
+		}
+	}
+	s.l.notePong(s.now)
+	suspectAt := 0
+	for i := range 12 {
+		if tick(true, false).suspect && suspectAt == 0 {
+			suspectAt = i + 1
+		}
+	}
+	if suspectAt == 0 || suspectAt > 8 {
+		t.Fatalf("a silent flow became suspect at +%d s, want within 8 s", suspectAt)
+	}
+	// Подозрительный поток проверяется каждую секунду и возвращается с первым ответом.
+	if st := tick(true, true); !st.suspect || !st.sendKeepalive {
+		t.Fatalf("a suspect flow is not probed: %+v", st)
+	}
+	if tick(true, true).suspect {
+		t.Fatal("a flow that answered is still suspect")
+	}
+}

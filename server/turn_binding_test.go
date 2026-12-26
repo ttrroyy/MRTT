@@ -166,8 +166,22 @@ func TestWorkerBudgetSurvivesSaturatedLeaseQueue(t *testing.T) {
 			t.Fatal("provider queue did not fill")
 		}
 	}
-	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000"}`); res.Code != http.StatusServiceUnavailable {
-		t.Fatalf("provider queue exceeded its configured limit: %d", res.Code)
+	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000"}`); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("account queue exceeded its configured limit: %d", res.Code)
+	}
+	// A place that frees up in time goes to the waiting request.
+	waiting := make(chan int, 1)
+	go func() { waiting <- call(secrets[0], `{"provider":"max","peer":"vpn.test:56000"}`).Code }()
+	time.Sleep(200 * time.Millisecond)
+	for range 16 {
+		release <- struct{}{}
+	}
+	select {
+	case <-arrived:
+	case code := <-waiting:
+		t.Fatalf("a waiting request was refused: %d", code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting request never reached the provider")
 	}
 	if res := call(secrets[0], `{"provider":"max","peer":"vpn.test:56000","worker_device":"a","worker_demand":10,"worker_budget_only":true}`); res.Code != http.StatusOK {
 		t.Fatalf("budget heartbeat blocked by provider queue: %d", res.Code)

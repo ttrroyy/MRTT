@@ -84,6 +84,32 @@ type WorkerSlot struct {
 	ID     int
 	SendCh chan []byte
 	PrioCh chan []byte
+	// suspect — не отвечает на keepalive, хотя соседние потоки живы (liveness.go).
+	suspect atomic.Bool
+}
+
+// suspectLoad больше любой настоящей очереди: такой поток берут, только когда
+// подозрительны все.
+const suspectLoad = 1 << 20
+
+func (w *WorkerSlot) load() int {
+	n := len(w.SendCh) + len(w.PrioCh)
+	if w.suspect.Load() {
+		n += suspectLoad
+	}
+	return n
+}
+
+// nextWorker — номер первого неподозрительного потока начиная с from; если
+// подозрительны все, сам from. Вызывается под d.mu.
+func (d *Dispatcher) nextWorker(from int) int {
+	n := len(d.workers)
+	for i := range n {
+		if idx := (from + i) % n; !d.workers[idx].suspect.Load() {
+			return idx
+		}
+	}
+	return from % n
 }
 
 type packetDevice interface {
@@ -341,9 +367,11 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	if lastTime > 0 && now-lastTime > 10 {
 		// Была пауза >10мс — предыдущий chunk уже не даёт выгоды от
 		// affinity, начинаем новый со следующего worker'а.
-		d.rrIndex = (d.rrIndex + 1) % nw
+		d.rrIndex = d.nextWorker(d.rrIndex + 1)
 		d.rrCount = 0
 		d.chunkStartTs = now
+	} else if next := d.nextWorker(d.rrIndex); next != d.rrIndex%nw {
+		d.rrIndex, d.rrCount, d.chunkStartTs = next, 0, now
 	}
 
 	// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
@@ -370,6 +398,9 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		default:
 			for i := 1; i < nw; i++ {
 				alt := (idx + i) % nw
+				if d.workers[alt].suspect.Load() {
+					continue
+				}
 				select {
 				case d.workers[alt].PrioCh <- pkt:
 					sentPrio = true
@@ -397,7 +428,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	} else if now-d.chunkStartTs >= maxDwellMS {
 		// Текущий relay слишком долго держит chunk — переключаемся,
 		// не дожидаясь конца chunk'а по счётчику.
-		d.rrIndex = (d.rrIndex + 1) % nw
+		d.rrIndex = d.nextWorker(d.rrIndex + 1)
 		d.rrCount = 0
 		d.chunkStartTs = now
 	}
@@ -412,7 +443,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		sent = true
 		d.rrCount++
 		if d.rrCount >= chunk {
-			d.rrIndex = (idx + 1) % nw
+			d.rrIndex = d.nextWorker(idx + 1)
 			d.rrCount = 0
 			d.chunkStartTs = now
 		}
@@ -420,6 +451,9 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		// Текущий worker перегружен — ищем свободный, начинаем новый chunk
 		for i := 1; i < nw; i++ {
 			altIdx := (idx + i) % nw
+			if d.workers[altIdx].suspect.Load() {
+				continue
+			}
 			select {
 			case d.workers[altIdx].SendCh <- pkt:
 				sent = true
@@ -440,7 +474,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		}
 	} else {
 		// Все workers перегружены — сдвигаем указатель, пакет дропается
-		d.rrIndex = (idx + 1) % nw
+		d.rrIndex = d.nextWorker(idx + 1)
 		d.rrCount = 0
 		putPktBuf(pkt)
 		if d.tunFile != nil {

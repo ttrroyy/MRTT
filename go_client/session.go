@@ -436,6 +436,8 @@ func RunSession(
 			ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 			MTU:                   1100,
 			FlightInterval:        dtlsFlightInterval,
+			// The default window of 64 drops packets that a relay delivers late.
+			ReplayProtectionWindow: 1024,
 			// No ServerName (SNI) — less detectable by DPI
 		}
 
@@ -480,6 +482,15 @@ func RunSession(
 		wantsRouting := getConfig && configCh != nil && tp.NativeSRTP != ""
 		ip, dnsCSV, mtu, rule, err := requestRawConfig(activeConn, deviceID, password, wantsRouting)
 		if err != nil {
+			// Сервер мог принять воркер, а потерялся только ответ: без прощания он
+			// слал бы в этот поток часть трафика, пока не заметит тишину.
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				if !stopConn() {
+					<-deadlineApplied
+				}
+				closeRawWorker(activeConn, deviceID)
+			}
 			return false, err
 		}
 		if ip == "" {
@@ -565,6 +576,7 @@ func RunSession(
 				return
 			case now := <-t.C:
 				st := planner.step(now, lowPowerMode.Load())
+				slot.suspect.Store(st.suspect)
 				if st.dead {
 					log.Printf("[ВОРКЕР #%d] Сервер не отвечает %d с — поток мёртв, переподключаем", sessionID, int(st.silent.Seconds()))
 					select {
@@ -690,6 +702,7 @@ func RunSession(
 			// Ответ сервера на keepalive — пульс для проверки живости.
 			if n == 1 && b[0] == keepaliveByte {
 				liveness.notePong(time.Now())
+				slot.suspect.Store(false)
 				continue
 			}
 			if tp.RawMode && (n < 20 || b[0]>>4 != 4) {
@@ -751,18 +764,27 @@ func RunSession(
 	return configDelivered, nil
 }
 
+// closeRawWorker прощается с сервером. Пакет может потеряться, поэтому без ответа
+// он уходит до трёх раз.
 func closeRawWorker(conn net.Conn, deviceID string) {
-	_ = conn.SetDeadline(time.Now().Add(350 * time.Millisecond))
-	if _, err := conn.Write([]byte("DISCONNECT_RAW:" + deviceID)); err != nil {
-		return
-	}
-	// A new server acknowledges the request; an old DTLS server closes the
-	// connection. Wait briefly so the bridge can send the queued packet.
 	var reply [1600]byte
-	for {
-		n, err := conn.Read(reply[:])
-		if err != nil || string(reply[:n]) == "RAW_DISCONNECTED" {
+	for range 3 {
+		_ = conn.SetDeadline(time.Now().Add(150 * time.Millisecond))
+		if _, err := conn.Write([]byte("DISCONNECT_RAW:" + deviceID)); err != nil {
 			return
+		}
+		// A new server acknowledges the request; an old DTLS server closes the
+		// connection. Wait briefly so the bridge can send the queued packet.
+		for {
+			n, err := conn.Read(reply[:])
+			if err == nil && string(reply[:n]) != "RAW_DISCONNECTED" {
+				continue
+			}
+			var timeout net.Error
+			if err == nil || !errors.As(err, &timeout) || !timeout.Timeout() {
+				return
+			}
+			break
 		}
 	}
 }
@@ -958,6 +980,8 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 		MTU:                   1100,
 		FlightInterval:        dtlsFlightInterval,
+		// The default window of 64 drops packets that a relay delivers late.
+		ReplayProtectionWindow: 1024,
 	}
 
 	dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)

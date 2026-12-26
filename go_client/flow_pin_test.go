@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 func ipv4Packet(proto byte, src, dst [4]byte, sport, dport uint16, size int) []byte {
@@ -218,5 +219,37 @@ func TestFlowPinnerStripesSustainedSmallPacketsAndRepinsAfterQuiet(t *testing.T)
 	}
 	if p.send(ws, bulk, 300) != udpPinned {
 		t.Fatal("flow should regain affinity once the backlog drains")
+	}
+}
+
+func TestDispatcherAvoidsSuspectWorker(t *testing.T) {
+	ws := newTestWorkers(3)
+	d := &Dispatcher{workers: ws, started: time.Now()}
+	game := ipv4Packet(17, ipA, ipB, 40000, 27015, 120)
+	var p flowPinner
+	p.send(ws, game, 1)
+	pinned := workerHolding(ws)
+	drain(ws)
+	pinned.suspect.Store(true)
+	if p.send(ws, game, 2) != udpPinned || workerHolding(ws) == pinned {
+		t.Fatal("a call stays on a worker whose relay is silent")
+	}
+	drain(ws)
+	for range 200 {
+		for _, size := range []int{60, 1300} {
+			d.dispatchPacket(ipv4Packet(6, ipA, ipB, 50000, 443, size))
+			if len(pinned.SendCh)+len(pinned.PrioCh) != 0 {
+				t.Fatal("a packet went to a worker whose relay is silent")
+			}
+			drain(ws)
+		}
+	}
+	// Молчат все: выбирать не из кого, пакеты идут как раньше.
+	for _, w := range ws {
+		w.suspect.Store(true)
+	}
+	d.dispatchPacket(ipv4Packet(6, ipA, ipB, 50000, 443, 1300))
+	if workerHolding(ws) == nil {
+		t.Fatal("a packet was dropped though the workers have room")
 	}
 }

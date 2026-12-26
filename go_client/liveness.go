@@ -47,6 +47,11 @@ const (
 	// потерянный пакет не решал судьбу потока.
 	livenessWakeProbe = 2 * time.Second
 
+	// livenessSuspectAfter — столько без ответа на keepalive, хотя соседние потоки
+	// что-то получают: виноват relay этого потока, и до ответа пакеты идут мимо
+	// него. Иначе звонок или игра, закреплённые за ним, молчали бы до livenessTimeout.
+	livenessSuspectAfter = 2 * time.Second
+
 	// livenessFreezeGap — если между двумя тиками прошло больше, процесс
 	// был заморожен (сон телефона, Doze, заморозка фоновых приложений).
 	livenessFreezeGap = 5 * time.Second
@@ -62,24 +67,37 @@ var lowPowerMode atomic.Bool
 // него не включалась, и мёртвые потоки висели как живые.
 var serverAnswersKeepalive atomic.Bool
 
+// tunnelLastRx — когда хоть один поток последний раз что-то получил (unix ms):
+// по нему видно, молчит вся сеть или только один relay.
+var tunnelLastRx atomic.Int64
+
 type sessionLiveness struct {
+	tunnelRx *atomic.Int64
 	lastRx   atomic.Int64 // unix ms последнего пакета от сервера (данные или ответ)
 	pongSeen *atomic.Bool // сервер умеет отвечать на keepalive (общий признак)
 }
 
 func newSessionLiveness(now time.Time) *sessionLiveness {
-	return newSessionLivenessShared(now, &serverAnswersKeepalive)
+	l := newSessionLivenessShared(now, &serverAnswersKeepalive)
+	l.tunnelRx = &tunnelLastRx
+	return l
 }
 
 // newSessionLivenessShared — с явным общим признаком (для тестов).
 func newSessionLivenessShared(now time.Time, pongSeen *atomic.Bool) *sessionLiveness {
-	l := &sessionLiveness{pongSeen: pongSeen}
+	l := &sessionLiveness{pongSeen: pongSeen, tunnelRx: new(atomic.Int64)}
 	l.lastRx.Store(now.UnixMilli())
 	return l
 }
 
 // noteRx — пришёл любой пакет от сервера.
-func (l *sessionLiveness) noteRx(now time.Time) { l.lastRx.Store(now.UnixMilli()) }
+func (l *sessionLiveness) noteRx(now time.Time) {
+	ms := now.UnixMilli()
+	l.lastRx.Store(ms)
+	if l.tunnelRx.Load() != ms {
+		l.tunnelRx.Store(ms)
+	}
+}
 
 // notePong — пришёл ответ на keepalive.
 func (l *sessionLiveness) notePong(now time.Time) {
@@ -113,6 +131,7 @@ type livenessPlanner struct {
 	nextKeepalive time.Time
 	wakeUntil     time.Time // до какого момента идёт окно проверки после пробуждения
 	wasSleeping   bool
+	askedAt       int64 // unix ms самого раннего keepalive без ответа, 0 — такого нет
 }
 
 func newLivenessPlanner(l *sessionLiveness, now time.Time) *livenessPlanner {
@@ -124,6 +143,7 @@ type livenessStep struct {
 	dead          bool
 	silent        time.Duration
 	woke          bool // процесс вышел из заморозки или включился экран
+	suspect       bool // молчит только этот поток: пакеты лучше отдать соседним
 }
 
 // step — один тик. Время берётся по настенным часам, как и lastRx: они
@@ -154,8 +174,20 @@ func (p *livenessPlanner) step(now time.Time, sleeping bool) livenessStep {
 	if st.dead {
 		return st
 	}
+	if sleeping || st.woke || p.l.lastRx.Load() >= p.askedAt {
+		p.askedAt = 0
+	}
+	if p.askedAt != 0 && !now.Before(p.wakeUntil) && p.l.pongSeen.Load() &&
+		now.UnixMilli()-p.askedAt >= livenessSuspectAfter.Milliseconds() && p.l.tunnelRx.Load() > p.askedAt {
+		// Проверяем каждый тик: потерянный пакет не должен надолго выключить поток.
+		st.suspect = true
+		p.nextKeepalive = now
+	}
 	if !now.Before(p.nextKeepalive) {
 		st.sendKeepalive = true
+		if p.askedAt == 0 && !sleeping {
+			p.askedAt = now.UnixMilli()
+		}
 		if now.Before(p.wakeUntil) && p.l.lastRx.Load() < p.wakeUntil.Add(-livenessWakeWindow).UnixMilli() {
 			// Окно пробуждения, а ответа с момента пробуждения ещё не было —
 			// пробуем чаще.
