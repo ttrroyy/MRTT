@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -179,6 +180,7 @@ func (localShell) Close() error { return nil }
 
 func (localShell) start(script string) (*process, error) {
 	cmd := exec.Command("bash", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -194,7 +196,13 @@ func (localShell) start(script string) (*process, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &process{stdin: stdin, stdout: stdout, stderr: stderr, kill: func() { cmd.Process.Kill() }, wait: func() error {
+	kill := func() {
+		// The whole group, and the pipes too: a child that left it would keep the command from ending.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		stdout.Close()
+		stderr.Close()
+	}
+	return &process{stdin: stdin, stdout: stdout, stderr: stderr, kill: kill, wait: func() error {
 		err := cmd.Wait()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {

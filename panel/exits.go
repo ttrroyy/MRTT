@@ -785,5 +785,6 @@ func (p *panel) localProxy(ctx context.Context, server managedServer, path strin
 		method = http.MethodGet
 	}
 	var reply json.RawMessage
-	return reply, p.admin(ctx, server, method, "/admin/local-proxy"+path, body, &reply)
+	err := p.admin(ctx, server, method, "/admin/local-proxy"+path, body, &reply)
+	return reply, err
 }

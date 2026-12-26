@@ -189,7 +189,8 @@ func (p *panel) createPassword(ctx context.Context, server managedServer, label 
 	if label != "" {
 		form.Set("label", label)
 	}
-	return entry, p.admin(ctx, server, http.MethodPost, "/admin/passwords", form, &entry)
+	err := p.admin(ctx, server, http.MethodPost, "/admin/passwords", form, &entry)
+	return entry, err
 }
 
 func (p *panel) deletePassword(ctx context.Context, server managedServer, password string) error {

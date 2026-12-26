@@ -128,7 +128,8 @@ func (s *store) readLocked() (panelState, error) {
 	if err != nil {
 		return state, err
 	}
-	return state, json.Unmarshal(data, &state)
+	err = json.Unmarshal(data, &state)
+	return state, err
 }
 
 func (s *store) servers() ([]managedServer, error) {
@@ -220,7 +221,8 @@ func (s *store) tokens() ([]accessToken, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tokens, json.Unmarshal(data, &tokens)
+	err = json.Unmarshal(data, &tokens)
+	return tokens, err
 }
 
 func (s *store) createToken(name, scope string) (accessToken, string, error) {

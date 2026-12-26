@@ -146,7 +146,7 @@ export function segments(options, selected, onSelect) {
  * build(view) returns {body, actions}; view.update() redraws, view.run(work)
  * blocks the dialog while work runs and shows its error.
  */
-export function openDialog(title, build) {
+export function openDialog(title, build, onClose) {
   const heading = h('h2', {}, title);
   const body = h('section', {});
   const actions = h('footer', {});
@@ -159,6 +159,7 @@ export function openDialog(title, build) {
       view.open = false;
       element.close();
       element.remove();
+      onClose?.();
     },
     update() {
       if (!view.open) return;

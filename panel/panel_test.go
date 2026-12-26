@@ -881,6 +881,17 @@ func TestGeoRules(t *testing.T) {
 	}
 }
 
+// A command on the panel's own VPS ends in time even if its children hold the output.
+func TestLocalCommandTimeout(t *testing.T) {
+	for _, script := range []string{"sleep 20; true", "setsid sleep 20; true"} {
+		start := time.Now()
+		_, err := runCommand(context.Background(), localShell{}, command{script: script, timeout: 300 * time.Millisecond})
+		if err == nil || time.Since(start) > 10*time.Second {
+			t.Fatalf("%q ended after %v: %v", script, time.Since(start), err)
+		}
+	}
+}
+
 func TestCommandOutput(t *testing.T) {
 	if quoted("a'b") != `'a'"'"'b'` {
 		t.Fatal(quoted("a'b"))

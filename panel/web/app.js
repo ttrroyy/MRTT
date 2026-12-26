@@ -44,14 +44,14 @@ function trustKey(error) {
         h('code', { class: 'block mono' }, fingerprint),
       ],
       actions: [
-        button('Отмена', 'text', () => { view.close(); resolve(false); }),
+        button('Отмена', 'text', () => view.close()),
         button('Доверять', 'filled', () => view.run(async () => {
           await post(`/servers/${id}/host-key`, { fingerprint });
-          view.close();
           resolve(true);
+          view.close();
         })),
       ],
-    }));
+    }), () => resolve(false)); // Esc closes the dialog too
   });
 }
 

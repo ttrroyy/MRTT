@@ -536,7 +536,6 @@ func RunSession(
 		PrioCh: make(chan []byte, prioBuf),
 	}
 	d.Register(slot)
-	defer d.Unregister(slot)
 	stats.ActiveConnections.Add(1)
 	defer stats.ActiveConnections.Add(-1)
 
@@ -725,6 +724,10 @@ func RunSession(
 		}
 	}()
 
+	// Closing the relay below takes up to a second: a worker that has ended must
+	// not collect packets that nobody will send.
+	<-sessCtx.Done()
+	d.Unregister(slot)
 	proxyWg.Wait()
 	if !stopConn() {
 		<-deadlineApplied
