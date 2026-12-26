@@ -17,6 +17,18 @@ class VkTokenCacheTest {
     }
 
     @Test
+    fun renewedSessionStaysTheSameAccount() {
+        val keys = VkCallHashGenerator.AccountKeys()
+        assertEquals("a", keys.current("a"))
+        keys.rename("a", "b")
+        keys.rename("b", "c")
+        assertEquals("c", keys.current("a"))
+        assertEquals("other", keys.current("other"))
+        keys.rename("c", "a")
+        for (key in listOf("a", "b", "c")) assertEquals("a", keys.current(key))
+    }
+
+    @Test
     fun renewedCookiesAreKeptButTheLoginIsNeverDropped() {
         val url = "https://login.vk.ru/?act=web_token".toHttpUrl()
         val renewed = listOf("remixsid=new; Domain=.vk.ru; Path=/; Max-Age=1000", "p=1; Path=/", "s=; Max-Age=0")

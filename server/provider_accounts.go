@@ -144,21 +144,32 @@ func (s *maxAccountStore) waitLock(ctx context.Context, id string) (*os.File, er
 	return lock, err
 }
 
-// renewCookies stores the cookies VK renewed, unless the owner has signed in anew meanwhile.
-func (s *maxAccountStore) renewCookies(id, old, renewed string) error {
+// lockToEdit waits as long as a lease may hold the account: the owner's change must not fail because of one.
+func (s *maxAccountStore) lockToEdit(id string) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	return s.waitLock(ctx, id)
+}
+
+// renewCookies stores the newest cookies of the session in the record, unless the owner has signed in anew meanwhile.
+func (p *accountBindingProvider) renewCookies(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	lock, err := s.waitLock(ctx, id)
+	lock, err := p.store.waitLock(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	account, err := s.load(id)
-	if err != nil || account.Cookies != old {
+	account, err := p.store.load(id)
+	if err != nil {
 		return err
 	}
-	account.Cookies = renewed
-	return s.save(id, account)
+	newest := p.vkTokens.newest(id, account.Cookies)
+	if newest == account.Cookies {
+		return nil
+	}
+	account.Cookies = newest
+	return p.store.save(id, account)
 }
 
 func (s *maxAccountStore) load(id string) (maxAccount, error) {
@@ -210,7 +221,7 @@ func (s *maxAccountStore) save(id string, account maxAccount) error {
 }
 
 func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
-	lock, err := s.lock(id)
+	lock, err := s.lockToEdit(id)
 	if err != nil {
 		return err
 	}
@@ -335,7 +346,7 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		defer func() {
 			// If this fails, the next lease finds the renewed cookies in memory and stores them.
 			if account.Cookies != stored {
-				if err := p.store.renewCookies(grant.Account, stored, account.Cookies); err != nil {
+				if err := p.renewCookies(grant.Account); err != nil {
 					log.Printf("VK: renewed session is not saved yet: %v", err)
 				}
 			}

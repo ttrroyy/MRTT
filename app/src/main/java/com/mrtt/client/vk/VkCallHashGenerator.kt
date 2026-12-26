@@ -56,7 +56,7 @@ object VkCallHashGenerator {
                 if (account.isEmpty() || hashes.isEmpty()) return
                 runCatching {
                     val calls = JSONArray(hashes.distinct().take(SettingsStore.MAX_VK_HASHES))
-                    prefs.edit().putString("calls_account", account)
+                    prefs.edit().putString("calls_account", accountKeys.current(account))
                         .putString("calls", secrets.encrypt(calls.toString()))
                         .putLong("calls_until", System.currentTimeMillis() + CALLS_CACHE_MS).apply()
                 }
@@ -151,17 +151,50 @@ object VkCallHashGenerator {
     internal fun tokenUsable(savedAccount: String, savedUntil: Long, account: String, now: Long): Boolean =
         savedAccount == account && now < savedUntil
 
-    private fun cachedToken(context: Context, account: String): String? {
-        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
-        val token = prefs.getString("token", null)?.takeIf { it.isNotBlank() } ?: return null
-        return token.takeIf {
-            tokenUsable(prefs.getString("account", null).orEmpty(), prefs.getLong("until", 0), account, System.currentTimeMillis())
+    /** Without VK's user id an account is known by its session, and VK renews that one: the new key stands for the old. */
+    internal class AccountKeys {
+        private val renamed = HashMap<String, String>()
+
+        @Synchronized
+        fun rename(old: String, new: String) {
+            if (old == new) return
+            renamed.remove(new) // no cycles
+            renamed[old] = new
+        }
+
+        @Synchronized
+        fun current(account: String): String {
+            var key = account
+            while (true) key = renamed[key] ?: return key
         }
     }
 
+    private val accountKeys = AccountKeys()
+
+    private fun renameAccount(context: Context, old: String, new: String) {
+        accountKeys.rename(old, new)
+        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+        for (name in listOf("account", "calls_account")) if (prefs.getString(name, null) == old) edit.putString(name, new)
+        edit.apply()
+    }
+
+    private fun cachedToken(context: Context, account: String): String? {
+        val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+        val saved = prefs.getString("token", null)?.takeIf { it.isNotBlank() } ?: return null
+        if (!saved.startsWith("v1:")) { // versions up to 2.6 kept it unencrypted
+            forgetToken(context)
+            return null
+        }
+        if (!tokenUsable(prefs.getString("account", null).orEmpty(), prefs.getLong("until", 0),
+                accountKeys.current(account), System.currentTimeMillis())) return null
+        return SecureStringStore(context).decrypt(saved)?.takeIf { it.isNotBlank() }
+    }
+
     private fun saveToken(context: Context, account: String, token: String) {
+        val encrypted = runCatching { SecureStringStore(context).encrypt(token) }.getOrNull() ?: return forgetToken(context)
         context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE).edit()
-            .putString("token", token).putString("account", account)
+            .putString("token", encrypted).putString("account", accountKeys.current(account))
             .putLong("until", System.currentTimeMillis() + TOKEN_LIFETIME_MS).apply()
     }
 
@@ -199,7 +232,7 @@ object VkCallHashGenerator {
         }
         val id = cachedToken(context, account)?.let(::fetchId)
             ?: webSession(context)?.first?.let(::fetchId)
-        if (VkAuthWebViewManager.callCacheAccount() == account) id else VkAuthWebViewManager.accountId()
+        if (VkAuthWebViewManager.callCacheAccount() == accountKeys.current(account)) id else VkAuthWebViewManager.accountId()
     }
 
     internal fun accountIdFrom(body: String): String? =
@@ -243,7 +276,7 @@ object VkCallHashGenerator {
             }
             val token = webTokenFrom(body)
             if (token != null) {
-                keepCookies(session, listOf(request.url to renewed))
+                keepCookies(context, session, listOf(request.url to renewed))
                 val current = cm.getCookie("https://login.$domain/")?.takeIf { it.isNotBlank() && it.length <= 16_384 }
                 return@withContext token to (current ?: cookies)
             }
@@ -260,11 +293,14 @@ object VkCallHashGenerator {
         }
 
     /** These requests go past the WebView, so its cookies are renewed by hand; [session] tells that the account is still the same. */
-    private fun keepCookies(session: String, answers: List<Pair<HttpUrl, List<String>>>) {
+    private fun keepCookies(context: Context, session: String, answers: List<Pair<HttpUrl, List<String>>>) {
         if (answers.all { it.second.isEmpty() } || VkAuthWebViewManager.buildVkCookieHeader() != session) return
+        val account = VkAuthWebViewManager.callCacheAccount()
         val cm = android.webkit.CookieManager.getInstance()
         for ((url, headers) in answers) headers.forEach { cm.setCookie(url.toString(), it) }
         cm.flush()
+        val renewed = VkAuthWebViewManager.callCacheAccount()
+        if (account != null && renewed != null) renameAccount(context, account, renewed)
     }
 
     internal fun webTokenFrom(body: String): String? =
@@ -313,7 +349,7 @@ object VkCallHashGenerator {
 
             val token = hop.token
             if (token != null) {
-                keepCookies(session, answers)
+                keepCookies(context, session, answers)
                 return token
             }
             val next = hop.nextUrl

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,20 +34,32 @@ type vkSessionTokens struct {
 
 type vkSessionToken struct {
 	value string
-	// stored is the session the account record held, cookies the same one as VK renewed it since.
-	stored  [sha256.Size]byte
+	// cookies is the newest state of the session, known are its states since the sign-in, that one included.
+	// Leases run side by side, so the record or a lease may still hold any of them.
+	known   [][sha256.Size]byte
 	cookies string
 	at      time.Time
 }
 
-func (t vkSessionToken) of(session [sha256.Size]byte) bool {
-	return t.stored == session || t.cookies != "" && sha256.Sum256([]byte(t.cookies)) == session
+const vkSessionStates = 32
+
+func (t vkSessionToken) of(session [sha256.Size]byte) bool { return slices.Contains(t.known, session) }
+
+// newest returns the cookies VK gave last for the session that had the given ones.
+func (c *vkSessionTokens) newest(id, cookies string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached := c.tokens[id]; cached.of(sha256.Sum256([]byte(cookies))) {
+		return cached.cookies
+	}
+	return cookies
 }
 
 // vkSessionToken returns the token and the session's newest cookies. VK renews them in its answers as it does for
 // a browser; the caller stores them when they differ from its own, or the account would end with the old ones.
 func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies string, fresh bool) (string, string, error) {
 	cache, session := &p.vkTokens, sha256.Sum256([]byte(cookies))
+	var known [][sha256.Size]byte
 	for {
 		cache.mu.Lock()
 		if cache.tokens == nil {
@@ -64,8 +77,9 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 			}
 		}
 		cached := cache.tokens[id]
+		known = [][sha256.Size]byte{session}
 		if cached.of(session) {
-			cookies = cached.cookies
+			cookies, known = cached.cookies, cached.known
 			if !fresh && cached.value != "" && time.Since(cached.at) < vkSessionTokenTTL {
 				cache.mu.Unlock()
 				return cached.value, cookies, nil
@@ -93,8 +107,12 @@ func (p *accountBindingProvider) vkSessionToken(ctx context.Context, id, cookies
 	for _, domain := range vkWebDomains {
 		token, renewed, err := p.vkWebToken(ctx, domain, cookies)
 		if err == nil {
+			if state := sha256.Sum256([]byte(renewed)); !slices.Contains(known, state) {
+				known = append(slices.Clone(known), state)
+				known = known[max(0, len(known)-vkSessionStates):]
+			}
 			cache.mu.Lock()
-			cache.tokens[id] = vkSessionToken{token, session, renewed, time.Now()}
+			cache.tokens[id] = vkSessionToken{token, known, renewed, time.Now()}
 			cache.mu.Unlock()
 			return token, renewed, nil
 		}

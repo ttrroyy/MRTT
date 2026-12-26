@@ -340,6 +340,12 @@ func TestRawDownlinkSleepingAfterReplacement(t *testing.T) {
 	if share := downlinkShare(r, 60); len(share) != 3 {
 		t.Fatalf("%d of 3 workers are used after the phone woke up", len(share))
 	}
+	// Everyone is silent for long, but the first two were replaced before that.
+	r, workers = agedDownlinkWorkers(downlinkAges{5 * time.Minute, 3 * time.Minute}, downlinkAges{5 * time.Minute, 3 * time.Minute},
+		downlinkAges{2 * time.Minute, time.Minute}, downlinkAges{2 * time.Minute, time.Minute})
+	if share := downlinkShare(r, 60); len(share) != 2 || share[workers[2]] == 0 || share[workers[3]] == 0 {
+		t.Fatalf("a sleeping client gets packets on %d workers, want its 2 new ones", len(share))
+	}
 	for _, w := range workers {
 		w.noteRx(time.Now().Add(-time.Minute))
 		w.since = w.lastRx.Load()

@@ -184,10 +184,33 @@ func TestVKSessionCookiesAreRenewed(t *testing.T) {
 			// The owner's new sign-in wins over the renewed old session.
 			bind("remixsid=7")
 			lease("remixsid=70")
-			if err := store.renewCookies("owner", "remixsid=100", "remixsid=1000"); err != nil {
+			// Two renewals ran side by side: whichever of their states the record holds, the newest replaces it.
+			expire()
+			lease("remixsid=700")
+			for _, state := range []string{"remixsid=7", "remixsid=70", "remixsid=700"} {
+				bind(state)
+				if err := p.renewCookies("owner"); err != nil {
+					t.Fatal(err)
+				}
+				if saved, err := store.load("owner"); err != nil || saved.Cookies != "remixsid=700" {
+					t.Fatalf("a record with %q became %q (%v)", state, saved.Cookies, err)
+				}
+			}
+			// A late save of the old session leaves a new sign-in alone.
+			bind("remixsid=5")
+			if err := p.renewCookies("owner"); err != nil {
 				t.Fatal(err)
 			}
-			lease("remixsid=70")
+			if saved, err := store.load("owner"); err != nil || saved.Cookies != "remixsid=5" {
+				t.Fatalf("the new sign-in became %q (%v)", saved.Cookies, err)
+			}
+			// The owner's change waits for a lease that holds the account.
+			held, err := store.lock("owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.AfterFunc(200*time.Millisecond, func() { held.Close() })
+			bind("remixsid=6")
 		})
 	}
 }

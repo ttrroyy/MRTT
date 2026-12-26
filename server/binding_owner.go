@@ -290,7 +290,7 @@ func listConfigBindings(path string, input io.Reader) ([]map[string]string, erro
 }
 
 func (s *maxAccountStore) removeAccount(path, id string) error {
-	accountLock, err := s.lock(id)
+	accountLock, err := s.lockToEdit(id)
 	if err != nil {
 		return err
 	}

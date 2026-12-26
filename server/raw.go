@@ -494,6 +494,9 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 				break
 			}
 		}
+		if cs.rrIndex < cs.replaced { // молчат и новые: прежние потоки клиент уже закрыл
+			cs.rrIndex, cs.rrCount, cs.chunkStartTs = cs.replaced, 0, now
+		}
 	}
 	w := cs.workers[cs.rrIndex]
 	cs.rrCount++
